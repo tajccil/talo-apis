@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import re
 
-from app.extensions import db
 from app.models import AuditLog
 
 MAX_SUMMARY_LEN = 2000
@@ -90,7 +89,7 @@ def record(
     commit: bool = True,
 ) -> AuditLog:
     entry = AuditLog(
-        user_id=user_id,
+        user_id=str(user_id),
         action_name=action_name,
         connector=connector,
         request_summary=summarize(request),
@@ -98,7 +97,5 @@ def record(
         confirmation_required=confirmation_required,
         confirmed_by_user=confirmed_by_user,
     )
-    db.session.add(entry)
-    if commit:
-        db.session.commit()
+    entry.save()
     return entry

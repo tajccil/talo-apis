@@ -51,10 +51,7 @@ class MapsNotConfiguredError(IntegrationError):
 
 
 def get_connected_account(user, provider: str = "google") -> ConnectedAccount | None:
-    for account in user.connected_accounts:
-        if account.provider == provider:
-            return account
-    return None
+    return ConnectedAccount.objects(user_id=str(user.id), provider=provider).first()
 
 
 def has_service(user, service_key: str) -> bool:

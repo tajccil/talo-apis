@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 from flask import Flask, jsonify
-from werkzeug.exceptions import HTTPException
 
 from app.config import Config
-from app.extensions import cors, db, limiter, migrate
+from app.extensions import cors, db, limiter
 from app.integrations.core.permission_policy import IntegrationError
 
 
@@ -15,16 +14,12 @@ def create_app(config_object=Config) -> Flask:
 
     # Extensions
     db.init_app(app)
-    migrate.init_app(app, db)
     cors.init_app(
         app,
         resources={r"/api/*": {"origins": app.config["ALLOWED_ORIGINS"]}},
         supports_credentials=True,
     )
     limiter.init_app(app)
-
-    # Register models on metadata (needed for migrations + create_all in tests).
-    from app import models  # noqa: F401
 
     _register_blueprints(app)
     _register_health(app)
@@ -73,15 +68,15 @@ def _register_error_handlers(app: Flask) -> None:
     def handle_integration_error(err: IntegrationError):
         return jsonify(err.to_dict()), err.status_code
 
-    @app.errorhandler(HTTPException)
-    def handle_http_exception(err: HTTPException):
-        return (
-            jsonify({"error": (err.name or "error").lower().replace(" ", "_"), "message": err.description}),
-            err.code or 500,
-        )
-
-    if not app.config.get("TESTING"):
-        @app.errorhandler(Exception)
-        def handle_unexpected(err: Exception):  # pragma: no cover - safety net
+    @app.errorhandler(Exception)
+    def handle_http_exception(err):
+        from werkzeug.exceptions import HTTPException
+        if isinstance(err, HTTPException):
+            return (
+                jsonify({"error": (err.name or "error").lower().replace(" ", "_"), "message": err.description}),
+                err.code or 500,
+            )
+        if not app.config.get("TESTING"):
             app.logger.exception("Unhandled error: %s", err)
             return jsonify({"error": "internal_error", "message": "An unexpected error occurred."}), 500
+        raise err

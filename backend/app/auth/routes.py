@@ -14,7 +14,7 @@ from app.auth.session import (
     login_required,
     set_session_cookie,
 )
-from app.extensions import db, limiter
+from app.extensions import limiter
 from app.integrations.core import scope_registry, token_manager
 from app.integrations.google import auth as gauth
 from app.models import User
@@ -104,7 +104,7 @@ def _handle_signin(tokens: dict, granted: list[str]):
         return _frontend_redirect("/", auth_error="invalid_id_token")
 
     sub = claims["sub"]
-    user = User.query.filter_by(google_subject_id=sub).first()
+    user = User.objects(google_subject_id=sub).first()
     if user is None:
         user = User(
             google_subject_id=sub,
@@ -112,13 +112,12 @@ def _handle_signin(tokens: dict, granted: list[str]):
             display_name=claims.get("name"),
             avatar_url=claims.get("picture"),
         )
-        db.session.add(user)
     else:
         user.email = claims.get("email", user.email)
         user.display_name = claims.get("name", user.display_name)
         user.avatar_url = claims.get("picture", user.avatar_url)
     user.last_login_at = utcnow()
-    db.session.commit()
+    user.save()
 
     resp = _frontend_redirect("/dashboard", signed_in="1")
     return set_session_cookie(resp, issue_session_token(user))

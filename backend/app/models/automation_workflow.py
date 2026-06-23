@@ -1,37 +1,34 @@
 """A saved, generic automation. Not coupled to any business domain.
 
-`trigger_config` and `action_config` are free-form JSON so any connector/tool
-can be referenced without schema changes to this table.
+`trigger_config` and `action_config` are free-form dicts so any connector/tool
+can be referenced without schema changes to this collection.
 """
 from __future__ import annotations
 
-import uuid
+from mongoengine import BooleanField, DateTimeField, DictField, Document, StringField
 
-from app.extensions import db
-from app.models.types import GUID, utcnow
+from app.models.types import utcnow
 
 TRIGGER_MANUAL = "manual"
 TRIGGER_SCHEDULE = "schedule"
 TRIGGER_EVENT = "event"
 
 
-class AutomationWorkflow(db.Model):
-    __tablename__ = "automation_workflows"
+class AutomationWorkflow(Document):
+    meta = {
+        "collection": "automation_workflows",
+        "indexes": ["user_id", "-created_at"],
+    }
 
-    id = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
-    user_id = db.Column(GUID(), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    name = db.Column(db.String(255), nullable=False)
-    natural_language_goal = db.Column(db.Text)
-    enabled = db.Column(db.Boolean, nullable=False, default=False)
-    trigger_type = db.Column(db.String(50), nullable=False, default=TRIGGER_MANUAL)
-    trigger_config = db.Column(db.JSON, nullable=False, default=dict)
-    action_config = db.Column(db.JSON, nullable=False, default=dict)
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
-
-    runs = db.relationship(
-        "AutomationRun", backref="workflow", cascade="all, delete-orphan", lazy="selectin"
-    )
+    user_id = StringField(required=True)
+    name = StringField(required=True, max_length=255)
+    natural_language_goal = StringField()
+    enabled = BooleanField(required=True, default=False)
+    trigger_type = StringField(required=True, default=TRIGGER_MANUAL, max_length=50)
+    trigger_config = DictField(default=dict)
+    action_config = DictField(default=dict)
+    created_at = DateTimeField(default=utcnow)
+    updated_at = DateTimeField(default=utcnow)
 
     def to_public_dict(self) -> dict:
         return {

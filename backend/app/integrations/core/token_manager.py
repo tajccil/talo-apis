@@ -16,7 +16,6 @@ from datetime import timedelta
 import requests
 from flask import current_app
 
-from app.extensions import db
 from app.integrations.core import crypto, scope_registry
 from app.integrations.core.permission_policy import NotConnectedError
 from app.models import CONNECTION_ACTIVE, CONNECTION_REVOKED, ConnectedAccount
@@ -41,20 +40,19 @@ def save_connection(
     provider: str = "google",
 ) -> ConnectedAccount:
     """Create or update the user's connected account, merging granted scopes."""
-    account = None
-    for existing in user.connected_accounts:
-        if existing.provider == provider and existing.provider_account_id == provider_account_id:
-            account = existing
-            break
+    account = ConnectedAccount.objects(
+        user_id=str(user.id),
+        provider=provider,
+        provider_account_id=provider_account_id,
+    ).first()
 
     if account is None:
         account = ConnectedAccount(
-            user_id=user.id,
+            user_id=str(user.id),
             provider=provider,
             provider_account_id=provider_account_id,
             granted_scopes=[],
         )
-        db.session.add(account)
 
     if refresh_token:
         account.encrypted_refresh_token = crypto.encrypt(refresh_token)
@@ -68,7 +66,8 @@ def save_connection(
         expiry = utcnow() + timedelta(seconds=int(expires_in))
         account.token_expiry = expiry
 
-    db.session.commit()
+    account.updated_at = utcnow()
+    account.save()
 
     if access_token and expiry:
         with _cache_lock:
@@ -110,7 +109,7 @@ def _refresh_access_token(account: ConnectedAccount) -> tuple[str, object]:
 
     if resp.status_code == 400 and "invalid_grant" in resp.text:
         account.connection_status = CONNECTION_REVOKED
-        db.session.commit()
+        account.save()
         _drop_cache(account)
         raise NotConnectedError("Google connection was revoked or expired; please reconnect.")
     resp.raise_for_status()
@@ -119,7 +118,8 @@ def _refresh_access_token(account: ConnectedAccount) -> tuple[str, object]:
     token = data["access_token"]
     expiry = utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)))
     account.token_expiry = expiry
-    db.session.commit()
+    account.updated_at = utcnow()
+    account.save()
     return token, expiry
 
 
@@ -133,8 +133,7 @@ def revoke_account(account: ConnectedAccount) -> None:
             # Best-effort: even if remote revoke fails, we still delete locally.
             pass
     _drop_cache(account)
-    db.session.delete(account)
-    db.session.commit()
+    account.delete()
 
 
 def forget_service_scopes(account: ConnectedAccount, service_key: str) -> ConnectedAccount | None:
@@ -152,7 +151,8 @@ def forget_service_scopes(account: ConnectedAccount, service_key: str) -> Connec
         return None
 
     account.granted_scopes = sorted(remaining)
-    db.session.commit()
+    account.updated_at = utcnow()
+    account.save()
     return account
 
 

@@ -6,14 +6,12 @@ clients (and tests) a `Authorization: Bearer <jwt>` header is also accepted.
 """
 from __future__ import annotations
 
-import uuid
 from datetime import timedelta
 from functools import wraps
 
 import jwt
 from flask import current_app, g, jsonify, request
 
-from app.extensions import db
 from app.models import User
 from app.models.types import utcnow
 
@@ -54,11 +52,13 @@ def get_current_user() -> User | None:
     data = decode_session_token(token)
     if not data:
         return None
-    try:
-        user_id = uuid.UUID(str(data["sub"]))
-    except (ValueError, KeyError):
+    user_id = data.get("sub")
+    if not user_id:
         return None
-    return db.session.get(User, user_id)
+    try:
+        return User.objects(id=user_id).first()
+    except Exception:
+        return None
 
 
 def login_required(fn):

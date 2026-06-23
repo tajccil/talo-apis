@@ -2,13 +2,10 @@
 # Pinned for reproducible installs. Python 3.11+ recommended.
 
 Flask==3.0.3
-Flask-SQLAlchemy==3.1.1
-Flask-Migrate==4.0.7
+mongoengine==0.29.3
+pymongo==4.17.0
 Flask-Cors==4.0.1
 Flask-Limiter==3.8.0
-SQLAlchemy==2.0.35
-alembic==1.13.3
-psycopg2-binary==2.9.9
 python-dotenv==1.0.1
 
 # Auth / crypto
@@ -26,6 +23,9 @@ mcp==1.2.0
 
 # Serving
 gunicorn==23.0.0
+
+# Testing (in-memory MongoDB mock)
+mongomock==4.3.0
 
 # Tests
 pytest==8.3.3

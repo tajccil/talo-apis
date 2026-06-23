@@ -63,7 +63,7 @@ def test_per_service_disconnect_keeps_other_scopes(app, make_user, connect_accou
     connect_account(user, [CAL, TASKS])
     get_connector("tasks", user).disconnect()
 
-    account = ConnectedAccount.query.filter_by(user_id=user.id).first()
+    account = ConnectedAccount.objects(user_id=str(user.id)).first()
     assert account is not None
     assert TASKS not in account.granted_scopes
     assert CAL in account.granted_scopes
@@ -76,7 +76,7 @@ def test_disconnect_last_service_revokes(app, make_user, connect_account, monkey
     connect_account(user, [TASKS])
     monkeypatch.setattr(tm.requests, "post", _ok_post)
     get_connector("tasks", user).disconnect()
-    assert ConnectedAccount.query.filter_by(user_id=user.id).first() is None
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
 
 
 def test_account_revoke_cleanup(client, app, make_user, auth_headers, connect_account, monkeypatch):
@@ -85,4 +85,4 @@ def test_account_revoke_cleanup(client, app, make_user, auth_headers, connect_ac
     monkeypatch.setattr(tm.requests, "post", _ok_post)
     r = client.post("/api/connections/account/revoke", headers=auth_headers(user))
     assert r.status_code == 200
-    assert ConnectedAccount.query.filter_by(user_id=user.id).first() is None
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None

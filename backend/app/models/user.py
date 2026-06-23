@@ -1,32 +1,26 @@
 """Application user, identified by their Google subject id (never a password)."""
 from __future__ import annotations
 
-import uuid
+from mongoengine import DateTimeField, Document, StringField
 
-from app.extensions import db
-from app.models.types import GUID, utcnow
+from app.models.types import utcnow
 
 
-class User(db.Model):
-    __tablename__ = "users"
+class User(Document):
+    meta = {
+        "collection": "users",
+        "indexes": [
+            {"fields": ["google_subject_id"], "unique": True},
+            {"fields": ["email"], "unique": True},
+        ],
+    }
 
-    id = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
-    google_subject_id = db.Column(db.String(255), unique=True, nullable=False, index=True)
-    email = db.Column(db.String(320), unique=True, nullable=False, index=True)
-    display_name = db.Column(db.String(255))
-    avatar_url = db.Column(db.Text)
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    last_login_at = db.Column(db.DateTime(timezone=True))
-
-    connected_accounts = db.relationship(
-        "ConnectedAccount", backref="user", cascade="all, delete-orphan", lazy="selectin"
-    )
-    workflows = db.relationship(
-        "AutomationWorkflow", backref="user", cascade="all, delete-orphan", lazy="selectin"
-    )
-    audit_logs = db.relationship(
-        "AuditLog", backref="user", cascade="all, delete-orphan", lazy="selectin"
-    )
+    google_subject_id = StringField(required=True, unique=True, max_length=255)
+    email = StringField(required=True, unique=True, max_length=320)
+    display_name = StringField(max_length=255)
+    avatar_url = StringField()
+    created_at = DateTimeField(default=utcnow)
+    last_login_at = DateTimeField()
 
     def to_public_dict(self) -> dict:
         return {

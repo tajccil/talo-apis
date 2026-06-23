@@ -1,20 +1,16 @@
 # Full local stack for the Google Automation Hub.
 #   docker compose up --build
-# Backend on :5000, frontend on :8080, Postgres on :5432.
+# Backend on :5000, frontend on :8080, MongoDB on :27017.
 # Put your Google credentials in backend/.env first (see backend/.env.example).
 services:
   db:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: automation_hub
+    image: mongo:7
     ports:
-      - "5432:5432"
+      - "27017:27017"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - mongodata:/data/db
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -24,7 +20,7 @@ services:
     env_file:
       - ./backend/.env
     environment:
-      DATABASE_URL: postgresql+psycopg2://postgres:postgres@db:5432/automation_hub
+      MONGODB_URI: mongodb://db:27017/automation_hub
       FRONTEND_URL: http://localhost:8080
       GOOGLE_ALLOWED_ORIGINS: http://localhost:8080
       GOOGLE_OAUTH_REDIRECT_URI: http://localhost:5000/api/google/oauth/callback
@@ -42,4 +38,4 @@ services:
       - backend
 
 volumes:
-  pgdata:
+  mongodata:

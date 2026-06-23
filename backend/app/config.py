@@ -31,13 +31,10 @@ class Config:
     # --- Core Flask ---
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-change-me")
 
-    # --- Database ---
-    SQLALCHEMY_DATABASE_URI = os.getenv(
-        "DATABASE_URL",
-        "postgresql+psycopg2://postgres:postgres@localhost:5432/automation_hub",
-    )
-    SQLALCHEMY_TRACK_MODIFICATIONS = False
-    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
+    # --- Database (MongoDB) ---
+    MONGODB_SETTINGS = {
+        "host": os.getenv("MONGODB_URI", "mongodb://localhost:27017/automation_hub"),
+    }
 
     # --- Product identity / frontend ---
     GOOGLE_APP_NAME = os.getenv("GOOGLE_APP_NAME", "Google Automation Hub")
@@ -58,9 +55,6 @@ class Config:
     GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
-    # When GEMINI_API_KEY is set, /api/automation/interpret asks the model to pick a
-    # tool and fill its JSON parameters. Without a key it silently falls back to the
-    # deterministic keyword router. The key is server-side only; never sent to the browser.
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
@@ -100,13 +94,15 @@ class Config:
 
 class TestConfig(Config):
     TESTING = True
-    SQLALCHEMY_DATABASE_URI = os.getenv(
-        "TEST_DATABASE_URL", "sqlite+pysqlite:///:memory:"
-    )
+    # mongo_client_class is resolved at test time to avoid importing mongomock in production.
+    MONGODB_SETTINGS = {
+        "host": "localhost",
+        "port": 27017,
+        "db": "test_automation_hub",
+        "_use_mock": True,
+    }
     RATELIMIT_STORAGE_URI = "memory://"
     RATELIMIT_ENABLED = False
-    # The test fixture (tests/conftest.py) generates a valid Fernet key and
-    # exports GOOGLE_TOKEN_ENCRYPTION_KEY before the app is created.
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
     GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "test-client-id")
     GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "test-secret")

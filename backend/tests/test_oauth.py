@@ -49,7 +49,7 @@ def test_signin_creates_user_and_session(client, app, monkeypatch):
     assert r.status_code == 302
     assert "/dashboard" in r.headers["Location"]
 
-    user = User.query.filter_by(google_subject_id="google-sub-123").first()
+    user = User.objects(google_subject_id="google-sub-123").first()
     assert user is not None and user.email == "alice@example.com"
 
     cookie = _session_cookie_value(r)
@@ -76,7 +76,7 @@ def test_connect_saves_encrypted_token(client, app, make_user, auth_headers, mon
     assert r.status_code == 302
     assert "connected=calendar" in r.headers["Location"]
 
-    account = ConnectedAccount.query.filter_by(user_id=user.id).first()
+    account = ConnectedAccount.objects(user_id=str(user.id)).first()
     assert account is not None
     assert set(scopes).issubset(set(account.granted_scopes))
     # token stored encrypted, never in plaintext
@@ -100,4 +100,4 @@ def test_connect_rejects_session_mismatch(client, app, make_user, auth_headers, 
         headers=auth_headers(attacker),
     )
     assert "connect_error=session_mismatch" in r.headers["Location"]
-    assert ConnectedAccount.query.filter_by(user_id=owner.id).first() is None
+    assert ConnectedAccount.objects(user_id=str(owner.id)).first() is None

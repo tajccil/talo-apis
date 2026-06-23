@@ -1,6 +1,6 @@
 """A user's OAuth connection to an external provider (Google for now).
 
-One row per (user, provider, provider_account_id). With Google incremental
+One document per (user, provider, provider_account_id). With Google incremental
 authorization, the single refresh token accumulates scopes over time, so
 per-service "connected" status is derived from `granted_scopes`.
 
@@ -9,33 +9,33 @@ never returned through any API response.
 """
 from __future__ import annotations
 
-import uuid
+from mongoengine import DateTimeField, Document, ListField, StringField
 
-from app.extensions import db
-from app.models.types import GUID, utcnow
+from app.models.types import utcnow
 
 CONNECTION_ACTIVE = "active"
 CONNECTION_EXPIRED = "expired"
 CONNECTION_REVOKED = "revoked"
 
 
-class ConnectedAccount(db.Model):
-    __tablename__ = "connected_accounts"
+class ConnectedAccount(Document):
+    meta = {
+        "collection": "connected_accounts",
+        "indexes": [
+            "user_id",
+            {"fields": ["user_id", "provider", "provider_account_id"], "unique": True},
+        ],
+    }
 
-    id = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
-    user_id = db.Column(GUID(), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    provider = db.Column(db.String(50), nullable=False, default="google")
-    provider_account_id = db.Column(db.String(255), nullable=False)
-    granted_scopes = db.Column(db.JSON, nullable=False, default=list)
-    connection_status = db.Column(db.String(20), nullable=False, default=CONNECTION_ACTIVE)
-    encrypted_refresh_token = db.Column(db.Text)
-    token_expiry = db.Column(db.DateTime(timezone=True))
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
-
-    __table_args__ = (
-        db.UniqueConstraint("user_id", "provider", "provider_account_id", name="uq_user_provider_account"),
-    )
+    user_id = StringField(required=True)
+    provider = StringField(required=True, default="google", max_length=50)
+    provider_account_id = StringField(required=True, max_length=255)
+    granted_scopes = ListField(StringField(), default=list)
+    connection_status = StringField(required=True, default=CONNECTION_ACTIVE, max_length=20)
+    encrypted_refresh_token = StringField()
+    token_expiry = DateTimeField()
+    created_at = DateTimeField(default=utcnow)
+    updated_at = DateTimeField(default=utcnow)
 
     def has_scopes(self, required: list[str]) -> bool:
         granted = set(self.granted_scopes or [])

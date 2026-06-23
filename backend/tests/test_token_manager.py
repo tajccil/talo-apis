@@ -48,4 +48,4 @@ def test_revoke_account_deletes_row(app, make_user, connect_account, monkeypatch
     connect_account(user, [CAL_SCOPE], refresh_token="r1")
     monkeypatch.setattr(tm.requests, "post", lambda *a, **k: _Resp(200))
     tm.revoke_account(pp.get_connected_account(user))
-    assert ConnectedAccount.query.filter_by(user_id=user.id).first() is None
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None

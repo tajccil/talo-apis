@@ -1,6 +1,4 @@
-"""Model package. Importing this registers every model on the shared db
-metadata so Flask-Migrate/Alembic can autogenerate and create tables.
-"""
+"""Model package. Import all documents so MongoEngine registers them."""
 from __future__ import annotations
 
 from app.models.audit_log import AuditLog

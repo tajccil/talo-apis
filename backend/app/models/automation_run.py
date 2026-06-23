@@ -1,10 +1,9 @@
 """One execution of an automation workflow, for history and debugging."""
 from __future__ import annotations
 
-import uuid
+from mongoengine import DateTimeField, Document, StringField
 
-from app.extensions import db
-from app.models.types import GUID, utcnow
+from app.models.types import utcnow
 
 RUN_PENDING = "pending"
 RUN_RUNNING = "running"
@@ -14,24 +13,24 @@ RUN_FAILED = "failed"
 RUN_REJECTED = "rejected"
 
 
-class AutomationRun(db.Model):
-    __tablename__ = "automation_runs"
+class AutomationRun(Document):
+    meta = {
+        "collection": "automation_runs",
+        "indexes": ["workflow_id", "-started_at"],
+    }
 
-    id = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
-    workflow_id = db.Column(
-        GUID(), db.ForeignKey("automation_workflows.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    status = db.Column(db.String(30), nullable=False, default=RUN_PENDING)
-    input_summary = db.Column(db.Text)
-    output_summary = db.Column(db.Text)
-    started_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    completed_at = db.Column(db.DateTime(timezone=True))
-    error_message = db.Column(db.Text)
+    workflow_id = StringField(required=True)
+    status = StringField(required=True, default=RUN_PENDING, max_length=30)
+    input_summary = StringField()
+    output_summary = StringField()
+    started_at = DateTimeField(default=utcnow)
+    completed_at = DateTimeField()
+    error_message = StringField()
 
     def to_public_dict(self) -> dict:
         return {
             "id": str(self.id),
-            "workflow_id": str(self.workflow_id),
+            "workflow_id": self.workflow_id,
             "status": self.status,
             "input_summary": self.input_summary,
             "output_summary": self.output_summary,

@@ -5,24 +5,25 @@ secrets, no raw email bodies).
 """
 from __future__ import annotations
 
-import uuid
+from mongoengine import BooleanField, DateTimeField, Document, StringField
 
-from app.extensions import db
-from app.models.types import GUID, utcnow
+from app.models.types import utcnow
 
 
-class AuditLog(db.Model):
-    __tablename__ = "audit_logs"
+class AuditLog(Document):
+    meta = {
+        "collection": "audit_logs",
+        "indexes": ["user_id", "-created_at"],
+    }
 
-    id = db.Column(GUID(), primary_key=True, default=uuid.uuid4)
-    user_id = db.Column(GUID(), db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    action_name = db.Column(db.String(120), nullable=False)
-    connector = db.Column(db.String(50), nullable=False)
-    request_summary = db.Column(db.Text)
-    result_summary = db.Column(db.Text)
-    confirmation_required = db.Column(db.Boolean, nullable=False, default=False)
-    confirmed_by_user = db.Column(db.Boolean, nullable=False, default=False)
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    user_id = StringField(required=True)
+    action_name = StringField(required=True, max_length=120)
+    connector = StringField(required=True, max_length=50)
+    request_summary = StringField()
+    result_summary = StringField()
+    confirmation_required = BooleanField(required=True, default=False)
+    confirmed_by_user = BooleanField(required=True, default=False)
+    created_at = DateTimeField(default=utcnow)
 
     def to_public_dict(self) -> dict:
         return {

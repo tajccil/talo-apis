@@ -46,7 +46,7 @@ def test_gmail_search_reads_and_audits_without_body(app, make_user, connect_acco
     assert result["count"] == 1
     assert result["messages"][0]["subject"] == "Hello"
 
-    log = AuditLog.query.filter_by(connector="gmail").first()
+    log = AuditLog.objects(connector="gmail").first()
     assert log is not None
     assert log.action_name == "gmail.search_messages"
     assert "TOP-SECRET-BODY" not in (log.result_summary or "")
