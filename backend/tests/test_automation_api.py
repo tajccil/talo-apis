@@ -1,4 +1,5 @@
 from app.integrations.core import scope_registry
+from app.automation import clarifier
 
 
 class _Exec:
@@ -15,6 +16,59 @@ def test_interpret_suggests_tool(client, app, make_user, auth_headers):
                     json={"instruction": "find my unread emails"}, headers=auth_headers(user))
     tools = [s["tool"] for s in r.get_json()["suggestions"]]
     assert "gmail_list_unread" in tools
+
+
+def test_interpret_asks_for_missing_meeting_details(client, app, make_user, auth_headers):
+    user = make_user()
+    r = client.post(
+        "/api/automation/interpret",
+        json={"instruction": "I have a meeting with Taj tomorrow, schedule it and send the email"},
+        headers=auth_headers(user),
+    )
+    suggestions = r.get_json()["suggestions"]
+    meeting = next(s for s in suggestions if s["tool"] == "meet_create_meeting")
+    assert meeting["clarification"]["complete"] is False
+    assert {"start", "end", "attendees"} <= set(meeting["clarification"]["missing_fields"])
+
+
+def test_interpret_asks_for_missing_email_details(client, app, make_user, auth_headers):
+    user = make_user()
+    r = client.post(
+        "/api/automation/interpret",
+        json={"instruction": "send an email about the deployment"},
+        headers=auth_headers(user),
+    )
+    suggestions = r.get_json()["suggestions"]
+    email = next(s for s in suggestions if s["tool"] == "gmail_send_message")
+    assert {"to", "subject", "body"} <= set(email["clarification"]["missing_fields"])
+
+
+def test_clarifier_asks_for_time_when_instruction_only_says_tomorrow():
+    result = clarifier.describe(
+        "meet_create_meeting",
+        {
+            "title": "Deployment meeting",
+            "start": "2026-06-24T09:00:00",
+            "end": "2026-06-24T09:30:00",
+            "attendees": ["taj@example.com"],
+        },
+        "I have a meeting with Taj tomorrow; schedule it",
+    )
+    assert {"start", "end"} <= set(result["missing_fields"])
+
+
+def test_clarifier_asks_for_attendee_email_when_only_name_is_known():
+    result = clarifier.describe(
+        "calendar_create_event",
+        {
+            "title": "Meeting with Talo",
+            "start": "2026-06-24T09:00:00",
+            "end": "2026-06-24T10:00:00",
+            "attendees": ["talo"],
+        },
+        "I need to add a calendar tomorrow, I have a meeting with Talo",
+    )
+    assert "attendees" in result["missing_fields"]
 
 
 def test_tools_catalog_lists_modes(client, app, make_user, auth_headers):

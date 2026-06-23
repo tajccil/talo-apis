@@ -9,7 +9,7 @@ from __future__ import annotations
 from flask import Blueprint, abort, current_app, g, jsonify, request
 
 from app.auth.session import login_required
-from app.automation import execution_policy, intent_router, llm_extractor, tool_registry, workflow_service
+from app.automation import clarifier, execution_policy, intent_router, llm_extractor, tool_registry, workflow_service
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
 from app.models import RUN_AWAITING_APPROVAL, RUN_FAILED, RUN_SUCCEEDED
@@ -81,6 +81,9 @@ def interpret():
             suggestion["mode"] = spec.mode
             suggestion["requires_confirmation"] = spec.requires_confirmation
             suggestion["connected"] = pp.has_service(g.current_user, spec.connector_key)
+            suggestion["clarification"] = clarifier.describe(
+                suggestion["tool"], suggestion.get("params") or {}, instruction
+            )
     return jsonify(routed)
 
 
