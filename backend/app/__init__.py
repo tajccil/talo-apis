@@ -1,0 +1,87 @@
+"""Flask application factory."""
+from __future__ import annotations
+
+from flask import Flask, jsonify
+from werkzeug.exceptions import HTTPException
+
+from app.config import Config
+from app.extensions import cors, db, limiter, migrate
+from app.integrations.core.permission_policy import IntegrationError
+
+
+def create_app(config_object=Config) -> Flask:
+    app = Flask(__name__)
+    app.config.from_object(config_object)
+
+    # Extensions
+    db.init_app(app)
+    migrate.init_app(app, db)
+    cors.init_app(
+        app,
+        resources={r"/api/*": {"origins": app.config["ALLOWED_ORIGINS"]}},
+        supports_credentials=True,
+    )
+    limiter.init_app(app)
+
+    # Register models on metadata (needed for migrations + create_all in tests).
+    from app import models  # noqa: F401
+
+    _register_blueprints(app)
+    _register_health(app)
+    _register_error_handlers(app)
+
+    return app
+
+
+def _register_blueprints(app: Flask) -> None:
+    from app.api.audit import audit_bp
+    from app.api.automation import automation_bp
+    from app.api.connections import connections_bp
+    from app.api.maps import maps_bp
+    from app.auth.routes import auth_bp, google_oauth_bp
+
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(google_oauth_bp)
+    app.register_blueprint(connections_bp)
+    app.register_blueprint(maps_bp)
+    app.register_blueprint(automation_bp)
+    app.register_blueprint(audit_bp)
+
+
+def _register_health(app: Flask) -> None:
+    @app.get("/api/health")
+    def health():
+        required = {
+            "GOOGLE_OAUTH_CLIENT_ID": app.config.get("GOOGLE_OAUTH_CLIENT_ID"),
+            "GOOGLE_OAUTH_CLIENT_SECRET": app.config.get("GOOGLE_OAUTH_CLIENT_SECRET"),
+            "GOOGLE_OAUTH_REDIRECT_URI": app.config.get("GOOGLE_OAUTH_REDIRECT_URI"),
+            "GOOGLE_TOKEN_ENCRYPTION_KEY": app.config.get("GOOGLE_TOKEN_ENCRYPTION_KEY"),
+        }
+        return jsonify({
+            "status": "ok",
+            "app": app.config.get("GOOGLE_APP_NAME"),
+            "automation_enabled": app.config.get("GOOGLE_AUTOMATION_ENABLED"),
+            "mcp_enabled": app.config.get("GOOGLE_MCP_ENABLED"),
+            "maps_configured": bool(app.config.get("GOOGLE_MAPS_API_KEY")),
+            "llm_assist": bool(app.config.get("LLM_ASSIST_ENABLED") and app.config.get("GEMINI_API_KEY")),
+            "missing_config": [k for k, v in required.items() if not v],
+        })
+
+
+def _register_error_handlers(app: Flask) -> None:
+    @app.errorhandler(IntegrationError)
+    def handle_integration_error(err: IntegrationError):
+        return jsonify(err.to_dict()), err.status_code
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(err: HTTPException):
+        return (
+            jsonify({"error": (err.name or "error").lower().replace(" ", "_"), "message": err.description}),
+            err.code or 500,
+        )
+
+    if not app.config.get("TESTING"):
+        @app.errorhandler(Exception)
+        def handle_unexpected(err: Exception):  # pragma: no cover - safety net
+            app.logger.exception("Unhandled error: %s", err)
+            return jsonify({"error": "internal_error", "message": "An unexpected error occurred."}), 500

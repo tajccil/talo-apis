@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "google-calendar-automation": {
+      "command": "node",
+      "args": ["/home/rizwan/mcp/dist/src/index.js"],
+      "env": {
+        "GOOGLE_OAUTH_CREDENTIALS": "/absolute/path/to/google-oauth-credentials.json",
+        "GOOGLE_TOKEN_PATH": "/home/rizwan/mcp/data/google-token.json",
+        "GOOGLE_CALENDAR_ID": "primary",
+        "DEFAULT_TIMEZONE": "Asia/Kolkata",
+        "AUTOMATION_MODE": "dry-run"
+      }
+    }
+  }
+}

@@ -1,0 +1,128 @@
+"""Google OAuth 2.0 Authorization Code flow with PKCE and tamper-proof state.
+
+Security properties:
+- PKCE (S256) on every authorization request.
+- `state` is a Fernet-encrypted JSON blob. Because only the backend holds the
+  key, clients/attackers cannot forge or read it -> strong CSRF protection. The
+  PKCE code_verifier is carried inside the encrypted state, so it never appears
+  in plaintext in URLs or logs.
+- A short TTL bounds the OAuth transaction.
+- Only the server-configured redirect URI is ever used.
+- Incremental authorization (`include_granted_scopes=true`) so each service adds
+  only its own scopes to one accumulating grant.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import time
+from urllib.parse import urlencode
+
+import requests
+from flask import current_app
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+
+from app.integrations.core import crypto
+
+AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+FLOW_SIGNIN = "signin"
+FLOW_CONNECT = "connect"
+
+REQUIRED_OAUTH_CONFIG = (
+    "GOOGLE_OAUTH_CLIENT_ID",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GOOGLE_OAUTH_REDIRECT_URI",
+    "GOOGLE_TOKEN_ENCRYPTION_KEY",
+)
+
+
+def missing_oauth_config() -> list[str]:
+    """Settings required before we can start a Google OAuth flow."""
+    return [name for name in REQUIRED_OAUTH_CONFIG if not current_app.config.get(name)]
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = base64.urlsafe_b64encode(os.urandom(64)).rstrip(b"=").decode("ascii")
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def create_state(payload: dict) -> str:
+    enriched = {**payload, "nonce": secrets.token_urlsafe(16), "ts": int(time.time())}
+    return crypto.encrypt(json.dumps(enriched))
+
+
+def read_state(state: str) -> dict:
+    # Raises EncryptionError on a forged/tampered state (CSRF protection).
+    data = json.loads(crypto.decrypt(state))
+    ttl = int(current_app.config.get("OAUTH_STATE_TTL_SECONDS", 600))
+    if int(time.time()) - int(data.get("ts", 0)) > ttl:
+        raise ValueError("OAuth state has expired; please start again.")
+    return data
+
+
+def build_authorization_url(
+    *,
+    flow: str,
+    scopes: list[str],
+    user_id: str | None = None,
+    service: str | None = None,
+    login_hint: str | None = None,
+) -> tuple[str, str]:
+    verifier, challenge = _pkce_pair()
+    state = create_state(
+        {"flow": flow, "scopes": scopes, "user_id": user_id, "service": service, "cv": verifier}
+    )
+    params = {
+        "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
+        "redirect_uri": current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
+        "response_type": "code",
+        "scope": " ".join(scopes),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "access_type": "offline",
+        "include_granted_scopes": "true",
+        "prompt": "consent",
+    }
+    if login_hint:
+        params["login_hint"] = login_hint
+    return f"{AUTH_URI}?{urlencode(params)}", state
+
+
+def exchange_code(code: str, code_verifier: str) -> dict:
+    resp = requests.post(
+        TOKEN_URI,
+        data={
+            "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
+            "client_secret": current_app.config["GOOGLE_OAUTH_CLIENT_SECRET"],
+            "code": code,
+            "code_verifier": code_verifier,
+            "grant_type": "authorization_code",
+            "redirect_uri": current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def verify_id_token(token: str) -> dict:
+    """Verify the Google-signed ID token and return its claims (sub/email/...)."""
+    info = google_id_token.verify_oauth2_token(
+        token, google_requests.Request(), current_app.config["GOOGLE_OAUTH_CLIENT_ID"]
+    )
+    if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise ValueError("Invalid token issuer.")
+    return info
+
+
+def granted_scope_list(token_response: dict) -> list[str]:
+    return [s for s in token_response.get("scope", "").split(" ") if s]

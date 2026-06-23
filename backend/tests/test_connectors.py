@@ -1,0 +1,179 @@
+import pytest
+
+from app.integrations.core import scope_registry
+from app.integrations.core.permission_policy import ConfirmationRequiredError, MapsNotConfiguredError
+from app.models import AuditLog
+
+
+class _Exec:
+    def __init__(self, data):
+        self._data = data
+
+    def execute(self):
+        return self._data
+
+
+# ---------------- Gmail (read + audit redaction) ----------------
+def test_gmail_search_reads_and_audits_without_body(app, make_user, connect_account, monkeypatch):
+    from app.integrations.google.gmail_connector import GmailConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+
+    class Messages:
+        def list(self, **k):
+            return _Exec({"messages": [{"id": "m1"}]})
+
+        def get(self, **k):
+            return _Exec({
+                "id": "m1", "snippet": "TOP-SECRET-BODY",
+                "payload": {"headers": [
+                    {"name": "From", "value": "a@b.com"},
+                    {"name": "Subject", "value": "Hello"},
+                ]},
+            })
+
+    class Svc:
+        def users(self):
+            class U:
+                def messages(_self):
+                    return Messages()
+            return U()
+
+    monkeypatch.setattr(GmailConnector, "_service", lambda self: Svc())
+    result = GmailConnector(user).execute_read_action("search_messages", {"query": "is:unread"})
+
+    assert result["count"] == 1
+    assert result["messages"][0]["subject"] == "Hello"
+
+    log = AuditLog.query.filter_by(connector="gmail").first()
+    assert log is not None
+    assert log.action_name == "gmail.search_messages"
+    assert "TOP-SECRET-BODY" not in (log.result_summary or "")
+
+
+# ---------------- Calendar (free/busy read) ----------------
+def test_calendar_free_busy(app, make_user, connect_account, monkeypatch):
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("calendar"))
+
+    class Svc:
+        def freebusy(self):
+            class F:
+                def query(_self, body=None):
+                    return _Exec({"calendars": {"primary": {"busy": [{"start": "s", "end": "e"}]}}})
+            return F()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    res = CalendarConnector(user).execute_read_action(
+        "find_free_time", {"time_min": "2026-06-24T09:00:00Z", "time_max": "2026-06-24T17:00:00Z"}
+    )
+    assert "busy" in res and "primary" in res["busy"]
+
+
+# ---------------- Calendar create event (preview + approval) ----------------
+def test_create_event_preview_and_approval(app, make_user, connect_account, monkeypatch):
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("calendar"))
+    conn = CalendarConnector(user)
+    params = {"title": "Sync", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:30:00Z"}
+
+    preview = conn.prepare_write_action("create_event", params)
+    assert preview["requires_confirmation"] is True
+
+    with pytest.raises(ConfirmationRequiredError):
+        conn.execute_approved_action("create_event", params, confirmed=False)
+
+    class Svc:
+        def events(self):
+            class E:
+                def insert(_self, **k):
+                    return _Exec({"id": "evt1", "htmlLink": "http://x", "hangoutLink": None})
+            return E()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    res = conn.execute_approved_action("create_event", params, confirmed=True)
+    assert res["status"] == "created" and res["event_id"] == "evt1"
+
+
+# ---------------- Tasks create (preview + approval) ----------------
+def test_create_task_preview_and_approval(app, make_user, connect_account, monkeypatch):
+    from app.integrations.google.tasks_connector import TasksConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("tasks"))
+    conn = TasksConnector(user)
+
+    preview = conn.prepare_write_action("create_task", {"title": "Buy milk"})
+    assert preview["requires_confirmation"] is True
+
+    class Svc:
+        def tasks(self):
+            class T:
+                def insert(_self, tasklist=None, body=None):
+                    return _Exec({"id": "t1", "title": body["title"]})
+            return T()
+
+    monkeypatch.setattr(TasksConnector, "_service", lambda self: Svc())
+    res = conn.execute_approved_action("create_task", {"title": "Buy milk"}, confirmed=True)
+    assert res["status"] == "created" and res["task_id"] == "t1"
+
+
+# ---------------- Meet (creates link, requires approval) ----------------
+def test_meet_requires_approval(app, make_user, connect_account, monkeypatch):
+    from app.integrations.google.meet_connector import MeetConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("meet"))
+    conn = MeetConnector(user)
+    params = {"title": "Standup", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:15:00Z"}
+
+    with pytest.raises(ConfirmationRequiredError):
+        conn.execute_approved_action("create_meeting", params, confirmed=False)
+
+    class Svc:
+        def events(self):
+            class E:
+                def insert(_self, **k):
+                    return _Exec({"id": "e1", "hangoutLink": "https://meet.google.com/abc",
+                                  "htmlLink": "http://x", "start": {}, "end": {}, "attendees": []})
+            return E()
+
+    monkeypatch.setattr(MeetConnector, "_service", lambda self: Svc())
+    res = conn.execute_approved_action("create_meeting", params, confirmed=True)
+    assert res["meeting_url"] == "https://meet.google.com/abc"
+
+
+# ---------------- Maps (api key configured / not configured) ----------------
+def test_maps_search_with_api_key(app, make_user, monkeypatch):
+    import app.integrations.google.maps_connector as mc
+    from app.integrations.google.maps_connector import MapsConnector
+
+    user = make_user()
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"places": [{"id": "p1", "displayName": {"text": "Cafe"},
+                                "formattedAddress": "Main St", "location": {}, "rating": 4.5}]}
+
+    monkeypatch.setattr(mc.requests, "post", lambda *a, **k: Resp())
+    res = MapsConnector(user).execute_read_action("search_places", {"query": "cafe"})
+    assert res["count"] == 1 and res["places"][0]["name"] == "Cafe"
+
+
+def test_maps_not_configured(app, make_user, monkeypatch):
+    from app.integrations.google.maps_connector import MapsConnector
+
+    user = make_user()
+    monkeypatch.setitem(app.config, "GOOGLE_MAPS_API_KEY", "")
+    with pytest.raises(MapsNotConfiguredError):
+        MapsConnector(user).execute_read_action("search_places", {"query": "cafe"})

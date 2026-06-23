@@ -1,0 +1,95 @@
+"""Authorization checks shared by REST, automation, and MCP layers.
+
+Enforces: the user owns the resource, the service is connected, and the
+required scopes were granted. Write actions are gated by an explicit
+confirmation flag enforced at the call sites (API / automation / MCP).
+"""
+from __future__ import annotations
+
+from app.integrations.core import scope_registry
+from app.models import CONNECTION_ACTIVE, ConnectedAccount
+
+
+class IntegrationError(Exception):
+    """Base for connector/permission errors. Carries an HTTP-ish status."""
+
+    status_code = 400
+    code = "integration_error"
+
+    def __init__(self, message: str, **extra):
+        super().__init__(message)
+        self.message = message
+        self.extra = extra
+
+    def to_dict(self) -> dict:
+        return {"error": self.code, "message": self.message, **self.extra}
+
+
+class NotConnectedError(IntegrationError):
+    status_code = 409
+    code = "not_connected"
+
+
+class MissingScopeError(IntegrationError):
+    status_code = 403
+    code = "missing_scope"
+
+
+class ConfirmationRequiredError(IntegrationError):
+    status_code = 412
+    code = "confirmation_required"
+
+
+class OwnershipError(IntegrationError):
+    status_code = 404  # do not reveal existence of other users' resources
+    code = "not_found"
+
+
+class MapsNotConfiguredError(IntegrationError):
+    status_code = 503
+    code = "maps_not_configured"
+
+
+def get_connected_account(user, provider: str = "google") -> ConnectedAccount | None:
+    for account in user.connected_accounts:
+        if account.provider == provider:
+            return account
+    return None
+
+
+def has_service(user, service_key: str) -> bool:
+    svc = scope_registry.get_service(service_key)
+    if svc is None:
+        return False
+    if not svc.requires_oauth:
+        return True  # e.g. maps (api-key based); availability checked elsewhere
+    account = get_connected_account(user)
+    if not account or account.connection_status != CONNECTION_ACTIVE:
+        return False
+    return account.has_scopes(scope_registry.required_scopes_for(service_key))
+
+
+def require_connected_service(user, service_key: str) -> ConnectedAccount | None:
+    svc = scope_registry.get_service(service_key)
+    if svc is None:
+        raise IntegrationError(f"Unknown service '{service_key}'.")
+    if not svc.requires_oauth:
+        return None
+    account = get_connected_account(user)
+    if not account or account.connection_status != CONNECTION_ACTIVE:
+        raise NotConnectedError(f"{svc.label} is not connected.", service=service_key)
+    required = scope_registry.required_scopes_for(service_key)
+    if not account.has_scopes(required):
+        missing = [s for s in required if s not in set(account.granted_scopes or [])]
+        raise MissingScopeError(
+            f"{svc.label} is connected but missing required permissions. Reconnect to grant them.",
+            service=service_key,
+            missing=missing,
+        )
+    return account
+
+
+def ensure_owner(user, resource_user_id) -> None:
+    """Raise if the resource does not belong to the current user."""
+    if str(getattr(resource_user_id, "id", resource_user_id)) != str(user.id):
+        raise OwnershipError("Resource not found.")

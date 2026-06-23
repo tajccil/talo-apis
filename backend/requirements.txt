@@ -1,0 +1,31 @@
+# Google Automation Hub - Flask backend
+# Pinned for reproducible installs. Python 3.11+ recommended.
+
+Flask==3.0.3
+Flask-SQLAlchemy==3.1.1
+Flask-Migrate==4.0.7
+Flask-Cors==4.0.1
+Flask-Limiter==3.8.0
+SQLAlchemy==2.0.35
+alembic==1.13.3
+psycopg2-binary==2.9.9
+python-dotenv==1.0.1
+
+# Auth / crypto
+PyJWT==2.9.0
+cryptography==43.0.1
+
+# Google + HTTP
+requests==2.32.3
+google-auth==2.35.0
+google-auth-oauthlib==1.2.1
+google-api-python-client==2.149.0
+
+# Optional MCP server interface
+mcp==1.2.0
+
+# Serving
+gunicorn==23.0.0
+
+# Tests
+pytest==8.3.3

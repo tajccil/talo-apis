@@ -1,0 +1,40 @@
+{
+  "name": "google-calendar-automation-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Google Calendar with smart event automation and webhook booking connectors.",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "bin": {
+    "google-calendar-automation-mcp": "dist/src/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/src/index.js",
+    "oauth": "tsx scripts/google-oauth.ts",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "mcp",
+    "google-calendar",
+    "automation",
+    "calendar"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "dotenv": "^17.4.2",
+    "googleapis": "^173.0.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3"
+  }
+}
