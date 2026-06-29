@@ -1,0 +1,197 @@
+"""Requirement-collection flow tests (deterministic; LLM assist is off here).
+
+These exercise the spec's acceptance criteria: extract every field from each
+reply, never re-ask for a known date, and jump straight to the approval preview
+when one message already contains everything.
+"""
+from datetime import date, datetime, timedelta
+
+from app.automation import collect_service, intent_schemas, slot_filler
+
+
+# --- low-level parser units ------------------------------------------------
+
+def test_parse_times_and_duration():
+    assert slot_filler.find_times("tomorrow evening at 4 pm") == ["16:00"]
+    assert slot_filler.find_times("4 pm to 5 pm") == ["16:00", "17:00"]
+    assert slot_filler.find_times("from 16:00 to 17:30") == ["16:00", "17:30"]
+    assert slot_filler.parse_duration("for 1 hour") == 60
+    assert slot_filler.parse_duration("30 minutes") == 30
+    assert slot_filler.parse_duration("half an hour") == 30
+    assert slot_filler.parse_duration("1 hour 30 minutes") == 90
+
+
+def test_resolve_relative_date():
+    now = datetime(2026, 6, 24, 9, 0)
+    assert slot_filler.resolve_date("tomorrow", now) == "2026-06-25"
+    assert slot_filler.resolve_date("today", now) == "2026-06-24"
+    assert slot_filler.resolve_date("2026-07-01", now) == "2026-07-01"
+
+
+def test_calendar_compile_from_duration():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 6, 24, 9, 0)
+    payload = schema.compile(
+        {"title": "Client meeting", "startDate": "2026-06-25", "startTime": "16:00", "duration": 60}, now)
+    assert payload == {
+        "title": "Client meeting",
+        "start": "2026-06-25T16:00:00",
+        "end": "2026-06-25T17:00:00",
+    }
+
+
+# --- end-to-end flow via the API ------------------------------------------
+
+def _collect(client, headers, message, state=None):
+    return client.post("/api/automation/collect",
+                       json={"message": message, "state": state}, headers=headers).get_json()
+
+
+def test_example1_asks_only_missing_fields_and_never_reasks_date(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+    r1 = _collect(client, headers, "I need to add a calendar event.")
+    assert r1["matched"] is True
+    assert r1["intent"] == "create_calendar_event"
+    assert r1["complete"] is False
+    assert "title" in r1["missing_fields"]
+
+    r2 = _collect(client, headers, "client meeting", r1["state"])
+    assert r2["collected"]["title"] == "Client meeting"
+    # Next it should ask for the date + start time together.
+    assert any(q["field"] in ("start", "startTime") for q in r2["questions"])
+
+    r3 = _collect(client, headers, "tomorrow evening at 4 pm", r2["state"])
+    assert r3["collected"]["startDate"] == tomorrow
+    assert r3["collected"]["startTime"] == "16:00"
+    assert r3["complete"] is False
+    # MUST ask only for the end time / duration — never the date again.
+    assert len(r3["questions"]) == 1
+    assert r3["questions"][0]["field"] == "end"
+
+    r4 = _collect(client, headers, "1 hour", r3["state"])
+    assert r4["complete"] is True
+    assert r4["tool"] == "calendar_create_event"
+    assert r4["payload"]["start"] == f"{tomorrow}T16:00:00"
+    assert r4["payload"]["end"] == f"{tomorrow}T17:00:00"
+
+
+def test_example2_full_request_goes_straight_to_preview(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    r = _collect(client, headers, "Create a calendar event called client meeting tomorrow at 4 pm for 1 hour.")
+    assert r["complete"] is True
+    assert r["collected"]["title"] == "Client meeting"
+    assert r["payload"]["start"] == f"{tomorrow}T16:00:00"
+    assert r["payload"]["end"] == f"{tomorrow}T17:00:00"
+    assert r["payload"]["timezone"] == client.application.config["DEFAULT_TIMEZONE"]
+
+
+def test_example3_explicit_end_time_goes_straight_to_preview(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    r = _collect(client, headers, "Schedule client meeting tomorrow 4 pm to 5 pm.")
+    assert r["complete"] is True
+    assert r["collected"]["title"] == "Client meeting"
+    assert r["payload"]["end"] == f"{tomorrow}T17:00:00"
+
+
+def test_end_time_answer_reuses_start_date(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    r1 = _collect(client, headers, "add a calendar event called standup tomorrow at 9 am")
+    assert r1["complete"] is False
+    assert r1["questions"][0]["field"] == "end"
+    r2 = _collect(client, headers, "10 am", r1["state"])
+    assert r2["complete"] is True
+    assert r2["payload"]["start"] == f"{tomorrow}T09:00:00"
+    assert r2["payload"]["end"] == f"{tomorrow}T10:00:00"
+
+
+def test_read_intent_completes_from_first_message(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "what's the weather in Bengaluru?")
+    assert r["intent"] == "weather_current"
+    assert r["complete"] is True
+    assert r["mode"] == "read"
+    assert r["payload"]["location"].lower().startswith("bengaluru")
+
+
+def test_list_events_today_completes_from_first_message(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    today = date.today().isoformat()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    r = _collect(client, headers, "what do I have on my calendar today")
+    assert r["matched"] is True
+    assert r["intent"] == "list_events"
+    assert r["tool"] == "calendar_list_events"
+    assert r["mode"] == "read"
+    assert r["complete"] is True
+    assert r["payload"]["time_min"][:10] == today
+    assert r["payload"]["time_max"][:10] == tomorrow
+
+
+def test_list_events_defaults_to_today_without_a_date(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    today = date.today().isoformat()
+    r = _collect(client, headers, "what's on my agenda")
+    assert r["intent"] == "list_events"
+    assert r["complete"] is True
+    assert r["payload"]["time_min"][:10] == today
+
+
+def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    day_after = (date.today() + timedelta(days=2)).isoformat()
+    r = _collect(client, headers, "what do I have tomorrow")
+    assert r["intent"] == "list_events"
+    assert r["complete"] is True
+    assert r["payload"]["time_min"][:10] == tomorrow
+    assert r["payload"]["time_max"][:10] == day_after
+
+
+def test_list_events_this_week_spans_seven_days(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    today = date.today()
+    r = _collect(client, headers, "what's on my calendar this week")
+    assert r["intent"] == "list_events"
+    assert r["complete"] is True
+    assert r["payload"]["time_min"][:10] == today.isoformat()
+    assert r["payload"]["time_max"][:10] == (today + timedelta(days=7)).isoformat()
+
+
+def test_list_events_compile_window_is_timezone_aware():
+    schema = intent_schemas.for_tool("calendar_list_events")
+    now = datetime(2026, 6, 24, 9, 0)  # naive -> compile must still emit RFC3339 (UTC)
+    payload = schema.compile({"startDate": "2026-06-24"}, now)
+    assert payload["time_min"] == "2026-06-24T00:00:00+00:00"
+    assert payload["time_max"] == "2026-06-25T00:00:00+00:00"
+    assert payload["max_results"] == 20
+
+
+def test_directions_extracts_origin_and_destination(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "directions from Mumbai Airport to Gateway of India")
+    assert r["intent"] == "get_directions"
+    assert r["complete"] is True
+    assert r["payload"]["origin"].lower().startswith("mumbai")
+    assert "gateway" in r["payload"]["destination"].lower()
+
+
+def test_email_flow_collects_remaining_fields(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "send an email about the launch")
+    assert r1["intent"] == "send_email"
+    assert {"to", "subject", "body"} >= set(r1["missing_fields"]) or "to" in r1["missing_fields"]
+    r2 = _collect(client, headers, "to bob@example.com", r1["state"])
+    assert r2["collected"]["to"] == ["bob@example.com"]
+    assert r2["complete"] is False  # subject + body still needed
+
+
+def test_no_match_returns_friendly_message(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "asdkfjhasdkjfh qwpoeiu")
+    assert r["matched"] is False
+    assert "couldn't match" in r["message"].lower()

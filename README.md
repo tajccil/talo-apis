@@ -440,3 +440,15 @@ git push
 ```
 
 Do not commit real credentials, tokens, API keys, or local database files.
+
+# how to run the aplication with the commands
+cd /home/rizwan/mcp/backend && ../venv/bin/flask --app wsgi run --host 127.0.0.1 --port 5000
+
+||
+
+source ../venv/bin/activate
+flask --app wsgi run --host 127.0.0.1 --port 5000
+
+
+
+cd /home/rizwan/mcp/frontend && npm run dev

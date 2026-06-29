@@ -40,17 +40,100 @@ _SYSTEM = (
     "schema. Pick the ONE best tool and produce its parameters.\n"
     "Rules:\n"
     "- Respond with JSON ONLY, shaped exactly as: "
-    '{"tool": "<tool_name or null>", "params": { ... }, "reason": "<one short sentence>"}.\n'
+    '{"tool": "<tool_name or null>", "params": { ... }, "reason": "<one short sentence>", '
+    '"suggestions": {"<param>": ["example", ...]}}.\n'
     "- Use only parameter names that appear in the chosen tool's schema. Omit any you cannot infer.\n"
     "- Use ISO 8601 for date-times (e.g. 2026-06-24T10:00:00) and YYYY-MM-DD for all-day dates.\n"
     "- Resolve relative dates ('today', 'tomorrow', 'next monday') against the current date given below.\n"
-    "- If no tool is a good fit, return {\"tool\": null, \"params\": {}}.\n"
+    "- Even if the user has NOT given every detail (for example a calendar event with no title or no "
+    "time), STILL choose the tool that matches their intent and simply omit the parameters you cannot "
+    "infer. Do NOT return null just because details are missing.\n"
+    "- Only return {\"tool\": null} when the request does not map to ANY tool in the catalog.\n"
+    "- When a useful text parameter is missing (especially a title/summary, a search query, or a "
+    "location), add it to \"suggestions\": map that parameter name to 4-6 short, realistic example "
+    "values the user could pick from (e.g. for a calendar event title: "
+    '["Interview", "Project meeting", "1:1", "Standup", "Client call"]). Tailor them to any context in '
+    "the request. Use {} for suggestions when you have nothing useful to offer.\n"
+)
+
+
+_EXTRACT_SYSTEM = (
+    "You extract structured fields from a user's message for an automation that is "
+    "collecting the details it needs. You are given the intent, the list of fields "
+    "(with descriptions), the values already collected, and which fields were just "
+    "asked for. Read the NEW message and return EVERY field you can infer from it — "
+    "not only the field that was asked.\n"
+    "Rules:\n"
+    "- Respond with JSON ONLY: an object mapping field names to values. Use {} if you "
+    "can infer nothing.\n"
+    "- Only use field names from the provided list. Omit fields you cannot infer.\n"
+    "- Normalise values: dates as YYYY-MM-DD, times as 24-hour HH:MM, a duration as a "
+    "whole number of MINUTES (integer), email lists as an array of addresses.\n"
+    "- Resolve relative dates ('today', 'tomorrow', 'next monday') against the current "
+    "date given below.\n"
+    "- A message like 'tomorrow evening at 4 pm' fills BOTH startDate and startTime. A "
+    "lone time when a startTime is already collected is the endTime. 'for 1 hour' is a "
+    "duration of 60.\n"
+    "- Do not invent a title from filler words; only set a title when the message names "
+    "the event."
 )
 
 
 def is_enabled(config) -> bool:
     """True only when the feature flag is on AND a Gemini key is configured."""
     return bool(config.get("LLM_ASSIST_ENABLED") and config.get("GEMINI_API_KEY"))
+
+
+def _post_json(config, system: str, prompt: str) -> dict | None:
+    """Shared Gemini call; returns parsed JSON dict or None on any failure."""
+    api_key = config.get("GEMINI_API_KEY")
+    model = config.get("GEMINI_MODEL") or "gemini-2.5-pro"
+    timeout = config.get("LLM_TIMEOUT_SECONDS") or 20
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
+    }
+    try:
+        resp = requests.post(_ENDPOINT.format(model=model), params={"key": api_key}, json=body, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Gemini request failed: %s", exc)
+        return None
+    if resp.status_code != 200:
+        log.warning("Gemini HTTP %s: %s", resp.status_code, resp.text[:400])
+        return None
+    try:
+        data = resp.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(text)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Gemini returned unparseable output: %s", exc)
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_fields(config, intent: str, fields: list[dict], collected: dict,
+                   asked: list[str], message: str) -> dict | None:
+    """Extract any inferable fields from ``message`` for the given intent.
+
+    ``fields`` is a list of ``{"name","question","input_type"}`` descriptors.
+    Returns a dict of field -> normalised value, or None on any failure.
+    """
+    if not is_enabled(config) or not (message or "").strip():
+        return None
+    allowed = {f["name"] for f in fields}
+    prompt = (
+        f"{_now_context(config)}\n\n"
+        f"Intent: {intent}\n"
+        f"Fields (JSON): {json.dumps(fields, ensure_ascii=False)}\n"
+        f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
+        f"Fields just asked: {json.dumps(asked or [], ensure_ascii=False)}\n\n"
+        f"New message: {message}"
+    )
+    parsed = _post_json(config, _EXTRACT_SYSTEM, prompt)
+    if parsed is None:
+        return None
+    return {k: v for k, v in parsed.items() if k in allowed and v not in (None, "", [], {})}
 
 
 def _now_context(config) -> str:
@@ -136,8 +219,10 @@ def route(config, instruction: str, catalog) -> dict | None:
     if not isinstance(parsed, dict):
         return None
     params = parsed.get("params")
+    suggestions = parsed.get("suggestions")
     return {
         "tool": parsed.get("tool"),
         "params": params if isinstance(params, dict) else {},
         "reason": parsed.get("reason", ""),
+        "suggestions": suggestions if isinstance(suggestions, dict) else {},
     }

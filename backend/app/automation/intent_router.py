@@ -13,10 +13,28 @@ import re
 _RULES = [
     (("unread",), "gmail_list_unread"),
     (("draft",), "gmail_create_draft"),
+    # Reading the calendar ("what do I have today", "my agenda") must be matched
+    # BEFORE the create/schedule rules below, so "my schedule today" lists events
+    # instead of trying to create one. Kept specific to avoid false positives
+    # (e.g. NOT ("what","today"), which would steal "what's the weather today").
+    (("agenda",), "calendar_list_events"),
+    (("upcoming",), "calendar_list_events"),
+    (("my", "schedule"), "calendar_list_events"),
+    (("schedule", "today"), "calendar_list_events"),
+    (("what", "have"), "calendar_list_events"),
+    (("list", "event"), "calendar_list_events"),
+    (("show", "event"), "calendar_list_events"),
+    (("on", "my", "calendar"), "calendar_list_events"),
+    (("calendar", "today"), "calendar_list_events"),
     (("schedule", "meeting"), "meet_create_meeting"),
     (("meeting",), "meet_create_meeting"),
     (("meet",), "meet_create_meeting"),
     (("create", "event"), "calendar_create_event"),
+    (("add", "event"), "calendar_create_event"),
+    (("new", "event"), "calendar_create_event"),
+    (("calendar", "event"), "calendar_create_event"),
+    (("book", "event"), "calendar_create_event"),
+    (("set", "event"), "calendar_create_event"),
     (("schedule",), "calendar_create_event"),
     (("send", "email"), "gmail_send_message"),
     (("send", "mail"), "gmail_send_message"),

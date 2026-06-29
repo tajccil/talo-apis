@@ -9,7 +9,15 @@ from __future__ import annotations
 from flask import Blueprint, abort, current_app, g, jsonify, request
 
 from app.auth.session import login_required
-from app.automation import clarifier, execution_policy, intent_router, llm_extractor, tool_registry, workflow_service
+from app.automation import (
+    clarifier,
+    collect_service,
+    execution_policy,
+    intent_router,
+    llm_extractor,
+    tool_registry,
+    workflow_service,
+)
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
 from app.models import RUN_AWAITING_APPROVAL, RUN_FAILED, RUN_SUCCEEDED
@@ -69,10 +77,14 @@ def interpret():
     # When a Gemini key is configured, let the model choose the tool and fill its
     # parameters from the catalog's schemas. Falls back silently to the rule-based
     # result on any error (no key, bad model, network, malformed output).
+    llm = None
     if llm_extractor.is_enabled(current_app.config):
         llm = llm_extractor.route(current_app.config, instruction, tool_registry.catalog())
         if llm and llm.get("tool") and tool_registry.get_spec(llm["tool"]):
             routed = _apply_llm_suggestion(routed, llm)
+
+    llm_tool = (llm or {}).get("tool")
+    llm_field_suggestions = (llm or {}).get("suggestions") or {}
 
     # Annotate each suggestion with connectivity + confirmation requirements.
     for suggestion in routed["suggestions"]:
@@ -82,9 +94,32 @@ def interpret():
             suggestion["requires_confirmation"] = spec.requires_confirmation
             suggestion["connected"] = pp.has_service(g.current_user, spec.connector_key)
             suggestion["clarification"] = clarifier.describe(
-                suggestion["tool"], suggestion.get("params") or {}, instruction
+                suggestion["tool"],
+                suggestion.get("params") or {},
+                instruction,
+                llm_field_suggestions if suggestion["tool"] == llm_tool else None,
             )
     return jsonify(routed)
+
+
+@automation_bp.post("/collect")
+@login_required
+@limiter.limit(_automation_limit)
+def collect():
+    """Drive the requirement-collection flow for one user message.
+
+    Body: ``{"message": str, "state": <prior state | null>}``. Returns the
+    detected intent, the merged ``collected`` fields, the questions for any
+    still-missing required fields, and — once complete — the compiled tool
+    payload to approve. Nothing is executed here; approval goes through
+    ``/execute`` (read) or ``/approve`` (write).
+    """
+    data = request.get_json(silent=True) or {}
+    message = data.get("message", "")
+    state = data.get("state")
+    if not str(message).strip():
+        return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
+    return jsonify(collect_service.collect(g.current_user, current_app.config, message, state))
 
 
 @automation_bp.post("/execute")

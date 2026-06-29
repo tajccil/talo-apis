@@ -94,6 +94,10 @@ class Config:
 
 class TestConfig(Config):
     TESTING = True
+    # Tests assert the deterministic router + clarifier behavior and must never
+    # make live LLM network calls (results would be non-deterministic/flaky).
+    LLM_ASSIST_ENABLED = False
+    GEMINI_API_KEY = ""
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
     MONGODB_SETTINGS = {
         "host": "localhost",

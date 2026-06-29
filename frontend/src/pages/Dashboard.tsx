@@ -35,7 +35,7 @@ export default function Dashboard() {
           <div className="row">
             <Link className="navlink" to="/automation">Automation</Link>
             {user?.avatar_url && <img className="avatar" src={user.avatar_url} alt="" />}
-            <span className="muted">{user?.email}</span>
+            <span className="muted email hide-sm">{user?.email}</span>
             <button className="btn" onClick={logout}>Sign out</button>
           </div>
         </div>
@@ -45,7 +45,7 @@ export default function Dashboard() {
         {connected && <div className="banner ok">Connected {connected}. You can now use it in Automation.</div>}
         {connectError && <div className="banner err">Could not connect ({connectError}). Please try again.</div>}
 
-        <div className="row spread" style={{ marginBottom: 16 }}>
+        <div className="row spread" style={{ marginBottom: 16, flexWrap: "wrap", rowGap: 8 }}>
           <h2 style={{ margin: 0 }}>Your connections</h2>
           <Link className="btn primary" to="/automation">Open Automation Chat →</Link>
         </div>

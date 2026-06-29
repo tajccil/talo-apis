@@ -12,9 +12,12 @@ Action handler naming convention on subclasses:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import json
 
 from google.oauth2.credentials import Credentials
+from googleapiclient.errors import HttpError
 from googleapiclient.discovery import build
+import requests
 
 from app.integrations.core import audit_service, scope_registry, token_manager
 from app.integrations.core import permission_policy as pp
@@ -133,6 +136,48 @@ class GoogleConnector(BaseConnector):
             raise pp.IntegrationError(f"Action '{action}' has no {prefix} handler.")
         return handler
 
+    def _run_handler(self, prefix: str, action: str, params: dict) -> dict:
+        try:
+            return self._handler(prefix, action)(params)
+        except pp.IntegrationError:
+            raise
+        except HttpError as exc:
+            raise self._upstream_error(exc) from exc
+        except requests.RequestException as exc:
+            raise pp.UpstreamServiceError(
+                f"{self.label} could not reach Google. Please try again.",
+                provider=self.provider,
+                service=self.service_key,
+            ) from exc
+
+    def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        detail = None
+        try:
+            raw = exc.content.decode("utf-8") if isinstance(exc.content, bytes) else str(exc.content)
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                error = parsed.get("error")
+                if isinstance(error, dict):
+                    detail = error.get("message")
+        except Exception:
+            detail = None
+
+        message = f"{self.label} returned an error"
+        if status:
+            message += f" ({status})"
+        if detail:
+            message += f": {str(detail)[:300]}"
+        else:
+            message += ". Please try again."
+
+        return pp.UpstreamServiceError(
+            message,
+            provider=self.provider,
+            service=self.service_key,
+            upstream_status=status,
+        )
+
     # Build a compact, content-free summary for the audit log. Never stores
     # email bodies, snippets, or raw payloads -- only counts, ids, and scalars.
     _AUDIT_SKIP_KEYS = {"body", "snippet", "raw", "html", "text", "content", "messages_full"}
@@ -161,7 +206,7 @@ class GoogleConnector(BaseConnector):
         if self._capability(action)["mode"] != READ:
             raise pp.IntegrationError(f"Action '{action}' is not a read action.")
         self.validate_permissions()
-        result = self._handler("read", action)(params)
+        result = self._run_handler("read", action, params)
         audit_service.record(
             user_id=self.user.id,
             action_name=f"{self.key}.{action}",
@@ -178,7 +223,7 @@ class GoogleConnector(BaseConnector):
         if self._capability(action)["mode"] != WRITE:
             raise pp.IntegrationError(f"Action '{action}' is not a write action.")
         self.validate_permissions()
-        preview = self._handler("preview", action)(params)
+        preview = self._run_handler("preview", action, params)
         preview_meta = {"preview_fields": sorted(preview.keys())} if isinstance(preview, dict) else {"preview": "generated"}
         audit_service.record(
             user_id=self.user.id,
@@ -206,7 +251,7 @@ class GoogleConnector(BaseConnector):
                 f"Action '{action}' requires explicit user confirmation before execution."
             )
         self.validate_permissions()
-        result = self._handler("execute", action)(params)
+        result = self._run_handler("execute", action, params)
         audit_service.record(
             user_id=self.user.id,
             action_name=f"{self.key}.{action}",

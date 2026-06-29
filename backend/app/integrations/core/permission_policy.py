@@ -50,6 +50,11 @@ class MapsNotConfiguredError(IntegrationError):
     code = "maps_not_configured"
 
 
+class UpstreamServiceError(IntegrationError):
+    status_code = 502
+    code = "upstream_service_error"
+
+
 def get_connected_account(user, provider: str = "google") -> ConnectedAccount | None:
     return ConnectedAccount.objects(user_id=str(user.id), provider=provider).first()
 

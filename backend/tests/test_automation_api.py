@@ -136,6 +136,43 @@ def test_execute_write_returns_preview_then_approve(client, app, make_user, auth
     assert body2["result"]["event_id"] == "evt9"
 
 
+def test_approve_google_api_error_returns_json_not_500(client, app, make_user, auth_headers, connect_account, monkeypatch):
+    from googleapiclient.errors import HttpError
+    from httplib2 import Response
+
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("calendar"))
+    params = {"title": "Sync", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:30:00Z"}
+
+    class BrokenExec:
+        def execute(self):
+            raise HttpError(
+                Response({"status": "403", "reason": "Forbidden"}),
+                b'{"error":{"message":"Calendar API has not been enabled for this project."}}',
+            )
+
+    class Svc:
+        def events(self):
+            class E:
+                def insert(_self, **k):
+                    return BrokenExec()
+            return E()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    response = client.post(
+        "/api/automation/approve",
+        json={"tool": "calendar_create_event", "params": params},
+        headers=auth_headers(user),
+    )
+
+    body = response.get_json()
+    assert response.status_code == 502
+    assert body["error"] == "upstream_service_error"
+    assert "Calendar API has not been enabled" in body["message"]
+
+
 def test_workflow_crud(client, app, make_user, auth_headers):
     user = make_user()
     created = client.post("/api/automation/workflows",

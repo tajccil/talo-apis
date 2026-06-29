@@ -1,107 +1,210 @@
-# API Documentation
+# Google Automation Hub — Frontend API Guide
 
-This document lists the REST APIs exposed by the Google Automation Hub backend
-and how a frontend should call them.
+A complete reference for every REST endpoint, written for a frontend developer
+connecting a React (or any JS/TS) app to this Flask backend.
 
-## Base URL
+---
 
-Development defaults:
+## Table of Contents
 
-```text
-Frontend: http://localhost:5173
-Backend:  http://localhost:5000
-```
+1. [Project Overview](#1-project-overview)
+2. [Setup & Base URL](#2-setup--base-url)
+3. [API Client (copy-paste ready)](#3-api-client-copy-paste-ready)
+4. [Authentication System](#4-authentication-system)
+5. [Auth APIs](#5-auth-apis)
+6. [Connection APIs](#6-connection-apis)
+7. [Automation APIs — Chat Flow](#7-automation-apis--chat-flow)
+8. [Automation APIs — Direct Execute/Approve](#8-automation-apis--direct-executeapprove)
+9. [Workflow APIs](#9-workflow-apis)
+10. [Maps APIs](#10-maps-apis)
+11. [Audit Log API](#11-audit-log-api)
+12. [All Tool Names Reference](#12-all-tool-names-reference)
+13. [Error Reference](#13-error-reference)
+14. [Complete Application Wiring Guide](#14-complete-application-wiring-guide)
 
-From the Vite frontend, API requests can use relative paths like
-`/api/auth/me` when the Vite proxy is configured. Otherwise use the backend
-base URL directly, for example `http://localhost:5000/api/auth/me`.
+---
 
-## Frontend Fetch Setup
+## 1. Project Overview
 
-The app authenticates browser users with an httpOnly cookie. JavaScript should
-not read or store tokens. Always send cookies with API calls:
+This backend is a Google Automation Hub. It lets signed-in users:
+
+- Connect Google services (Gmail, Calendar, Tasks, Contacts, Meet, Maps, Weather)
+- Type a plain-English instruction ("add a meeting tomorrow at 4pm") and have the
+  backend collect any missing details, then run the action after explicit approval
+- Save automations as named Workflows and run them on demand
+
+**Key rules the frontend must respect:**
+
+- Every **write** action (create event, send email, create task, etc.) must be
+  previewed to the user and explicitly approved before anything runs.
+- Auth is cookie-based. JavaScript never sees or stores the session token.
+- The user must be signed in (`GET /api/auth/me`) and have the relevant Google
+  service connected (`GET /api/connections`) before running automations.
+
+---
+
+## 2. Setup & Base URL
+
+| Environment | Frontend | Backend |
+|---|---|---|
+| Development | `http://localhost:5173` | `http://localhost:5000` |
+
+**The easy way (recommended for development):** Use Vite's built-in proxy so
+all `/api/*` calls are forwarded automatically and cookies work without CORS
+issues. Add this to your `vite.config.ts`:
 
 ```ts
-async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
-    ...options,
-    credentials: "include",
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
+// vite.config.ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      "/api": {
+        target: "http://localhost:5000",
+        changeOrigin: true,
+      },
     },
-  });
+  },
+});
+```
 
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+With the proxy, every API call in your frontend uses a **relative path** like
+`/api/auth/me`. No need to hardcode `http://localhost:5000` anywhere.
 
-  if (!res.ok) {
-    throw Object.assign(new Error(data.message || data.error || "Request failed"), {
-      status: res.status,
-      payload: data,
+**Without the proxy (production or other frameworks):**
+
+```ts
+const BASE_URL = "http://localhost:5000"; // or your deployed backend URL
+fetch(`${BASE_URL}/api/auth/me`, { credentials: "include" });
+```
+
+---
+
+## 3. API Client (copy-paste ready)
+
+Create `src/api/client.ts`. This thin wrapper handles cookies, JSON parsing,
+and errors in one place. Use it everywhere instead of calling `fetch` directly.
+
+```ts
+// src/api/client.ts
+
+export interface ApiError {
+  error: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: "include",          // always send the session cookie
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
+      status: 0,
+      payload: { error: "backend_unreachable" },
     });
   }
 
+  const text = await res.text();
+  let data: unknown = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: "non_json_response", message: "Backend returned an unexpected response." };
+  }
+
+  if (!res.ok) {
+    const err = data as ApiError;
+    throw Object.assign(
+      new Error(err.message || err.error || `Request failed (${res.status})`),
+      { status: res.status, payload: err }
+    );
+  }
   return data as T;
 }
+
+export const api = {
+  get:   <T>(path: string)              => request<T>("GET",    path),
+  post:  <T>(path: string, body?: unknown) => request<T>("POST",   path, body),
+  patch: <T>(path: string, body?: unknown) => request<T>("PATCH",  path, body),
+  del:   <T>(path: string)              => request<T>("DELETE", path),
+};
 ```
 
-For tests or non-browser clients, the backend also accepts:
+**Usage examples:**
 
-```http
-Authorization: Bearer <app-session-jwt>
-```
+```ts
+import { api } from "./api/client";
 
-## Common Error Responses
+// GET
+const { user } = await api.get<{ user: User }>("/api/auth/me");
 
-Most errors are JSON:
+// POST with body
+const { workflows } = await api.get<{ workflows: Workflow[] }>("/api/automation/workflows");
 
-```json
-{
-  "error": "unauthorized",
-  "message": "Sign in required."
+// POST with body
+const result = await api.post<CollectResponse>("/api/automation/collect", {
+  message: "add a meeting tomorrow at 4pm",
+  state: null,
+});
+
+// Error handling
+try {
+  await api.post("/api/automation/approve", { tool, params });
+} catch (e: any) {
+  console.error(e.message);   // human-readable message
+  console.error(e.status);    // HTTP status code
+  console.error(e.payload);   // raw JSON error body
 }
 ```
 
-Common statuses:
+---
 
-| Status | Meaning |
-| --- | --- |
-| `400` | Bad request or invalid/missing fields |
-| `401` | User is not signed in |
-| `403` | Missing Google scope or permission |
-| `404` | Resource or service not found |
-| `409` | Google service is not connected |
-| `412` | Write action needs explicit approval |
-| `502` | Upstream Google/API call failed |
-| `503` | Backend feature or config is unavailable |
+## 4. Authentication System
 
-## Service Keys
+This backend uses **httpOnly session cookies**. Here's what that means for you:
 
-Use these service keys in connection APIs:
+- The cookie is set by the backend after Google OAuth and sent automatically
+  with every request. You never see, store, or manage it.
+- Always include `credentials: "include"` in every fetch call (the `api` client
+  above does this for you).
+- To check if a user is logged in: call `GET /api/auth/me`. If it returns
+  `401`, redirect to the login page.
 
-| Service Key | What It Connects |
-| --- | --- |
-| `gmail` | Gmail read/search, draft, send |
-| `contacts` | Google Contacts / People API |
-| `calendar` | Google Calendar |
-| `tasks` | Google Tasks |
-| `meet` | Google Meet links through Calendar |
-| `maps` | Google Maps, Places, Routes via server API key |
-| `weather` | Google Weather via server API key |
+**Full sign-in flow:**
 
-`maps` and `weather` do not use per-user OAuth. They depend on server-side API
-key configuration.
+```
+1. User clicks "Sign in with Google"
+2. Frontend calls GET /api/auth/login/google
+3. Backend returns { authorization_url: "https://accounts.google.com/..." }
+4. Frontend redirects browser to that URL:   window.location.href = data.authorization_url
+5. Google shows the consent screen
+6. Google redirects back to the backend callback (GET /api/google/oauth/callback)
+7. Backend sets the session cookie and redirects frontend to /dashboard?signed_in=1
+8. Frontend reads the URL param and calls GET /api/auth/me to get the user object
+```
 
-## Auth APIs
+---
+
+## 5. Auth APIs
 
 ### `GET /api/health`
 
-Checks backend status and important configuration.
+Health check. Call this on app startup to verify the backend is running and
+properly configured.
 
-Auth: No
+**Auth required:** No
 
-Response:
+**Response:**
 
 ```json
 {
@@ -115,14 +218,27 @@ Response:
 }
 ```
 
+If `missing_config` is not empty, the backend is misconfigured (missing
+`GOOGLE_OAUTH_CLIENT_ID`, etc.). Show an admin error.
+
+**Frontend usage:**
+
+```ts
+const health = await api.get<{ status: string; missing_config: string[] }>("/api/health");
+if (health.status !== "ok" || health.missing_config.length > 0) {
+  showError("Backend configuration error");
+}
+```
+
+---
+
 ### `GET /api/auth/login/google`
 
-Starts Google sign-in. The frontend should call this, then redirect the browser
-to `authorization_url`.
+Starts the Google sign-in flow. Returns the URL to redirect the browser to.
 
-Auth: No
+**Auth required:** No
 
-Response:
+**Response:**
 
 ```json
 {
@@ -130,74 +246,160 @@ Response:
 }
 ```
 
-Frontend usage:
+**Frontend usage:**
 
 ```ts
-const data = await api<{ authorization_url: string }>("/api/auth/login/google");
-window.location.href = data.authorization_url;
+async function loginWithGoogle() {
+  const data = await api.get<{ authorization_url: string }>("/api/auth/login/google");
+  window.location.href = data.authorization_url; // full browser redirect
+}
 ```
+
+---
 
 ### `GET /api/google/oauth/callback`
 
-Google redirects here after OAuth. The frontend should not call this manually.
-On success, the backend sets the session cookie and redirects to the frontend.
+Google redirects here after the user approves. **Do not call this manually.**
+The backend handles the token exchange, creates/updates the user, sets the
+session cookie, and redirects back to your frontend.
 
-Auth: Google OAuth redirect
+**Possible redirect targets:**
 
-Typical redirects:
+| URL | Meaning |
+|---|---|
+| `/dashboard?signed_in=1` | Successful sign-in |
+| `/dashboard?connected=calendar` | Successful service connection |
+| `/?auth_error=token_exchange_failed` | OAuth failed |
+| `/dashboard?connect_error=session_mismatch` | User changed mid-flow |
 
-```text
-/dashboard?signed_in=1
-/dashboard?connected=calendar
-/?auth_error=token_exchange_failed
-/dashboard?connect_error=session_mismatch
+**Frontend handling:**
+
+```ts
+// In your dashboard/callback page, read the URL params on mount:
+const params = new URLSearchParams(window.location.search);
+
+if (params.get("signed_in")) {
+  // fetch the user and redirect to app
+  const { user } = await api.get("/api/auth/me");
+}
+
+if (params.get("connected")) {
+  const service = params.get("connected"); // e.g. "calendar"
+  showToast(`${service} connected!`);
+  refreshConnections();
+}
+
+if (params.get("auth_error") || params.get("connect_error")) {
+  showError("Authentication failed. Please try again.");
+}
 ```
+
+---
 
 ### `GET /api/auth/me`
 
-Returns the signed-in user.
+Returns the currently signed-in user. Use this on every page load to check
+auth state.
 
-Auth: Yes
+**Auth required:** Yes (returns `401` if not signed in)
 
-Response:
+**Response:**
 
 ```json
 {
   "user": {
-    "id": "665f...",
+    "id": "665f1234abcd",
     "email": "user@example.com",
     "display_name": "Test User",
-    "avatar_url": "https://...",
+    "avatar_url": "https://lh3.googleusercontent.com/...",
     "created_at": "2026-06-25T10:30:00",
     "last_login_at": "2026-06-25T10:35:00"
   }
 }
 ```
 
+**Frontend usage — auth guard hook:**
+
+```ts
+// src/auth/useAuth.ts
+import { createContext, useContext, useEffect, useState } from "react";
+import { api } from "../api/client";
+
+interface User {
+  id: string;
+  email: string;
+  display_name: string;
+  avatar_url: string;
+}
+
+interface AuthState {
+  user: User | null;
+  loading: boolean;
+}
+
+const AuthContext = createContext<AuthState>({ user: null, loading: true });
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [state, setState] = useState<AuthState>({ user: null, loading: true });
+
+  useEffect(() => {
+    api.get<{ user: User }>("/api/auth/me")
+      .then(({ user }) => setState({ user, loading: false }))
+      .catch(() => setState({ user: null, loading: false }));
+  }, []);
+
+  return <AuthContext.Provider value={state}>{children}</AuthContext.Provider>;
+}
+
+export const useAuth = () => useContext(AuthContext);
+```
+
+```tsx
+// Usage in any component:
+const { user, loading } = useAuth();
+if (loading) return <Spinner />;
+if (!user) return <Navigate to="/login" />;
+```
+
+---
+
 ### `POST /api/auth/logout`
 
-Clears the app session cookie.
+Clears the session cookie. The user is signed out immediately.
 
-Auth: No
+**Auth required:** No
 
-Response:
+**Response:**
 
 ```json
-{
-  "ok": true
+{ "ok": true }
+```
+
+**Frontend usage:**
+
+```ts
+async function logout() {
+  await api.post("/api/auth/logout");
+  window.location.href = "/"; // hard redirect to clear any cached state
 }
 ```
 
-## Connection APIs
+---
+
+## 6. Connection APIs
+
+Google services must be individually connected before automations can use them.
+Each service uses incremental OAuth — connecting Calendar doesn't give access
+to Gmail. These endpoints manage which services are connected.
 
 ### `GET /api/connections`
 
-Lists connection status for every available service. Use this for dashboard
-cards.
+Lists all available services and their current connection status. Use this to
+render your dashboard connection cards.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
@@ -211,24 +413,76 @@ Response:
       "status": "active",
       "granted_scopes": ["https://www.googleapis.com/auth/calendar.events"],
       "last_synced_at": "2026-06-25T10:40:00"
+    },
+    {
+      "service": "gmail",
+      "label": "Gmail",
+      "description": "Search and read emails. Send/draft require explicit approval.",
+      "requires_oauth": true,
+      "connected": false,
+      "status": "disconnected",
+      "granted_scopes": [],
+      "last_synced_at": null
+    },
+    {
+      "service": "maps",
+      "label": "Google Maps",
+      "description": "Search places, get directions and distance matrix.",
+      "requires_oauth": false,
+      "connected": true,
+      "status": "available",
+      "granted_scopes": [],
+      "last_synced_at": null
     }
   ]
 }
 ```
 
+**Service keys:**
+
+| `service` | Label | OAuth? |
+|---|---|---|
+| `gmail` | Gmail | Yes |
+| `contacts` | Google Contacts | Yes |
+| `calendar` | Google Calendar | Yes |
+| `tasks` | Google Tasks | Yes |
+| `meet` | Google Meet | Yes (via Calendar) |
+| `maps` | Google Maps | No (server API key) |
+| `weather` | Weather | No (server API key) |
+
+**Frontend usage — dashboard cards:**
+
+```tsx
+const { connections } = await api.get<{ connections: Connection[] }>("/api/connections");
+
+return connections.map(conn => (
+  <div key={conn.service} className="card">
+    <h3>{conn.label}</h3>
+    <p>{conn.description}</p>
+    <span className={conn.connected ? "badge green" : "badge gray"}>
+      {conn.connected ? "Connected" : "Not connected"}
+    </span>
+    {conn.requires_oauth && !conn.connected && (
+      <button onClick={() => connectService(conn.service)}>Connect</button>
+    )}
+    {conn.connected && (
+      <button onClick={() => disconnectService(conn.service)}>Disconnect</button>
+    )}
+  </div>
+));
+```
+
+---
+
 ### `GET /api/connections/{service}/capabilities`
 
-Lists actions a service connector supports.
+Lists what actions a specific service connector supports, with its parameters.
 
-Auth: Yes
+**Auth required:** Yes
 
-Path params:
+**Path params:** `service` — one of `gmail`, `calendar`, `tasks`, `contacts`, `meet`, `maps`, `weather`
 
-| Name | Example |
-| --- | --- |
-| `service` | `calendar`, `gmail`, `maps` |
-
-Response:
+**Response:**
 
 ```json
 {
@@ -244,19 +498,33 @@ Response:
         "end": "ISO8601",
         "timezone": "IANA"
       }
+    },
+    {
+      "name": "list_events",
+      "mode": "read",
+      "description": "List upcoming calendar events.",
+      "params": {
+        "max_results": "integer",
+        "time_min": "ISO8601"
+      }
     }
   ]
 }
 ```
 
+---
+
 ### `POST /api/connections/{service}/connect`
 
-Starts incremental OAuth for one Google service. For OAuth services, redirect
-the browser to `authorization_url`.
+Starts the OAuth flow for one service. For OAuth services, redirect the browser
+to the returned `authorization_url`. For non-OAuth services (maps, weather),
+returns the current availability status immediately.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response for OAuth service:
+**Request body:** None
+
+**Response (OAuth service):**
 
 ```json
 {
@@ -265,7 +533,7 @@ Response for OAuth service:
 }
 ```
 
-Response for API-key service:
+**Response (API-key service like maps):**
 
 ```json
 {
@@ -278,27 +546,33 @@ Response for API-key service:
 }
 ```
 
-Frontend usage:
+**Frontend usage:**
 
 ```ts
-const data = await api<{ requires_oauth: boolean; authorization_url?: string }>(
-  "/api/connections/calendar/connect",
-  { method: "POST" }
-);
+async function connectService(service: string) {
+  const data = await api.post<{ requires_oauth: boolean; authorization_url?: string }>(
+    `/api/connections/${service}/connect`
+  );
 
-if (data.requires_oauth && data.authorization_url) {
-  window.location.href = data.authorization_url;
+  if (data.requires_oauth && data.authorization_url) {
+    window.location.href = data.authorization_url; // browser redirect to Google
+  } else {
+    // Non-OAuth service — refresh the connections list
+    refreshConnections();
+  }
 }
 ```
 
+---
+
 ### `POST /api/connections/{service}/disconnect`
 
-Disconnects one service by removing its scopes from the saved Google grant.
-If it was the last connected service, the Google grant is revoked.
+Disconnects one service by removing its OAuth scopes. If it was the last
+connected service, the entire Google grant is revoked.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
@@ -307,13 +581,25 @@ Response:
 }
 ```
 
+**Frontend usage:**
+
+```ts
+async function disconnectService(service: string) {
+  await api.post(`/api/connections/${service}/disconnect`);
+  refreshConnections(); // re-fetch and update the UI
+}
+```
+
+---
+
 ### `POST /api/connections/account/revoke`
 
-Fully disconnects the Google account and deletes stored tokens.
+Fully disconnects the Google account and deletes all stored tokens. Use this
+for a "Sign out of Google" / "Remove all data" button.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
@@ -322,19 +608,303 @@ Response:
 }
 ```
 
-## Automation APIs
+---
 
-Important rule: write tools do not run immediately. Calendar create/update,
-Gmail send, Tasks create, Contacts create, etc. always use preview then
-explicit in-app approval.
+## 7. Automation APIs — Chat Flow
+
+This is the **recommended flow** for the main automation chat page. The user
+types a natural-language request, the backend collects any missing details over
+multiple turns, then the frontend shows a preview and the user approves.
+
+### How the chat flow works (step by step)
+
+```
+User types: "Create a calendar event called client meeting tomorrow at 4pm"
+    │
+    ▼
+POST /api/automation/collect  { message, state: null }
+    │
+    ├── complete: false  →  Show questions to the user
+    │       "What should be the end time or duration?"
+    │           │
+    │           ▼
+    │   POST /api/automation/collect  { message: "1 hour", state: <prev state> }
+    │
+    └── complete: true  →  Show preview panel
+            payload: { title, start, end, timezone }
+            mode: "write"  →  Show "Approve and Run" button
+                │
+                ▼
+        POST /api/automation/approve  { tool, params: payload }
+                │
+                ▼
+            result: { status: "created", event_id: "...", html_link: "..." }
+```
+
+---
+
+### `POST /api/automation/collect`
+
+The main chat endpoint. Drives the requirement-collection flow.
+Call it on every user message. Pass the `state` returned by the previous
+response back in — this is how the backend remembers what it already knows.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "message": "Create a calendar event called client meeting tomorrow at 4pm",
+  "state": null
+}
+```
+
+> For follow-up turns, pass the `state` object returned by the previous response.
+
+**Response — more information needed (`complete: false`):**
+
+```json
+{
+  "matched": true,
+  "intent": "create_calendar_event",
+  "action": "create_calendar_event",
+  "tool": "calendar_create_event",
+  "function": "calendar_create_event",
+  "mode": "write",
+  "collected": {
+    "title": "Client meeting",
+    "startDate": "2026-06-30",
+    "startTime": "16:00"
+  },
+  "connected": true,
+  "complete": false,
+  "missing_fields": ["end"],
+  "questions": [
+    {
+      "field": "end",
+      "fields": ["endTime", "duration"],
+      "question": "What should be the end time or duration?",
+      "input_type": "text",
+      "placeholder": "5 pm, or 1 hour",
+      "suggestions": ["30 minutes", "1 hour", "2 hours"]
+    }
+  ],
+  "state": {
+    "intent": "create_calendar_event",
+    "collected": {
+      "title": "Client meeting",
+      "startDate": "2026-06-30",
+      "startTime": "16:00"
+    },
+    "asked": ["endTime", "duration"]
+  }
+}
+```
+
+**Response — all information collected (`complete: true`):**
+
+```json
+{
+  "matched": true,
+  "intent": "create_calendar_event",
+  "action": "create_calendar_event",
+  "tool": "calendar_create_event",
+  "function": "calendar_create_event",
+  "mode": "write",
+  "collected": {
+    "title": "Client meeting",
+    "startDate": "2026-06-30",
+    "startTime": "16:00",
+    "duration": 60
+  },
+  "connected": true,
+  "complete": true,
+  "missing_fields": [],
+  "questions": [],
+  "payload": {
+    "title": "Client meeting",
+    "start": "2026-06-30T16:00:00",
+    "end": "2026-06-30T17:00:00",
+    "timezone": "Asia/Kolkata"
+  },
+  "state": {
+    "intent": "create_calendar_event",
+    "collected": {},
+    "asked": []
+  }
+}
+```
+
+**Response — no match:**
+
+```json
+{
+  "matched": false,
+  "message": "I couldn't match that to an automation yet. Try naming what you'd like to do..."
+}
+```
+
+**TypeScript types:**
+
+```ts
+interface Question {
+  field: string;
+  fields?: string[];
+  question: string;
+  input_type: "text" | "textarea" | "email_list" | "email" | "datetime";
+  placeholder?: string;
+  suggestions?: string[];
+}
+
+interface CollectResponse {
+  matched: boolean;
+  message?: string;       // shown to user when matched: false
+  intent?: string;        // e.g. "create_calendar_event"
+  action?: string;        // same as intent
+  tool?: string;          // e.g. "calendar_create_event"
+  function?: string;      // same as tool
+  mode?: "read" | "write";
+  collected?: Record<string, unknown>;  // fields collected so far
+  connected?: boolean;    // is the required Google service connected?
+  complete?: boolean;     // true = ready to approve/execute
+  missing_fields?: string[];
+  questions?: Question[];
+  payload?: Record<string, unknown>;   // final params to pass to approve/execute
+  state?: unknown;        // opaque — pass back unchanged on next turn
+}
+```
+
+**Complete React component example:**
+
+```tsx
+// AutomationChat.tsx
+import { useState } from "react";
+import { api } from "../api/client";
+
+export function AutomationChat() {
+  const [input, setInput] = useState("");
+  const [flow, setFlow] = useState<CollectResponse | null>(null);
+  const [reply, setReply] = useState("");
+  const [result, setResult] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // First message — starts a new request
+  async function startRequest() {
+    if (!input.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    setFlow(null);
+    setResult(null);
+    try {
+      const data = await api.post<CollectResponse>("/api/automation/collect", {
+        message: input.trim(),
+        state: null,
+      });
+      setFlow(data);
+      setInput("");
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Follow-up turn — answer a question
+  async function sendReply() {
+    if (!reply.trim() || busy || !flow) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api.post<CollectResponse>("/api/automation/collect", {
+        message: reply.trim(),
+        state: flow.state,   // ← always pass the previous state back
+      });
+      setReply("");
+      setFlow(data);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Final step — user approves the action
+  async function approveAndRun() {
+    if (!flow?.complete || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const path = flow.mode === "write"
+        ? "/api/automation/approve"
+        : "/api/automation/execute";
+      const data = await api.post<{ result?: unknown }>(path, {
+        tool: flow.tool,
+        params: flow.payload,
+      });
+      setResult(data.result);
+      setFlow(null);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      {/* Main input */}
+      <input value={input} onChange={e => setInput(e.target.value)} placeholder="What would you like to do?" />
+      <button onClick={startRequest} disabled={busy}>Start</button>
+
+      {/* Questions (collecting phase) */}
+      {flow && !flow.complete && flow.matched && (
+        <div>
+          {flow.questions?.map(q => <p key={q.field}>{q.question}</p>)}
+          {/* Optional suggestion chips */}
+          {flow.questions?.[0]?.suggestions?.map(s => (
+            <button key={s} onClick={() => { setReply(s); }}>
+              {s}
+            </button>
+          ))}
+          <input value={reply} onChange={e => setReply(e.target.value)} placeholder="Your answer..." />
+          <button onClick={sendReply} disabled={busy}>Answer</button>
+        </div>
+      )}
+
+      {/* Preview + approve (complete phase) */}
+      {flow?.complete && (
+        <div>
+          <h3>Review & Approve</h3>
+          <p>Action: {flow.intent}</p>
+          <pre>{JSON.stringify(flow.payload, null, 2)}</pre>
+          {flow.connected === false && <p>⚠ Connect {flow.tool?.split("_")[0]} first.</p>}
+          <button onClick={approveAndRun} disabled={busy}>Approve and Run</button>
+        </div>
+      )}
+
+      {/* Result */}
+      {result && <pre>{JSON.stringify(result, null, 2)}</pre>}
+      {error && <p style={{ color: "red" }}>{error}</p>}
+
+      {/* No match */}
+      {flow && !flow.matched && <p>{flow.message}</p>}
+    </div>
+  );
+}
+```
+
+---
 
 ### `GET /api/automation/tools`
 
-Returns the full internal automation tool catalog.
+Returns the complete tool catalog — every action the system can perform. Use
+this to display available actions or build a custom automation builder.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
@@ -348,21 +918,29 @@ Response:
       "description": "Create a calendar event (optionally with a Meet link). Requires approval.",
       "input_schema": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "title": { "type": "string" },
+          "start": { "type": "string", "format": "date-time" },
+          "end": { "type": "string", "format": "date-time" },
+          "timezone": { "type": "string" }
+        }
       }
     }
   ]
 }
 ```
 
+---
+
 ### `POST /api/automation/interpret`
 
-Takes a natural-language instruction and returns possible matching tools plus
-clarification info. This is useful for an advanced/manual automation builder.
+Takes a natural-language instruction and returns matching tool suggestions with
+clarification info. Useful for an advanced automation builder UI where you want
+to show the user which tool will be used without starting the collect flow.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
@@ -370,7 +948,7 @@ Request:
 }
 ```
 
-Response:
+**Response:**
 
 ```json
 {
@@ -379,6 +957,9 @@ Response:
     {
       "tool": "calendar_create_event",
       "params": {},
+      "matched_keywords": [],
+      "source": "ai",
+      "reason": "User wants to create a calendar event.",
       "mode": "write",
       "requires_confirmation": true,
       "connected": true,
@@ -391,93 +972,22 @@ Response:
 }
 ```
 
-### `POST /api/automation/collect`
+---
 
-Recommended API for the chat-like automation flow. It collects missing
-requirements over multiple turns, then returns a final payload for approval.
+## 8. Automation APIs — Direct Execute/Approve
 
-Auth: Yes
-
-Request for first message:
-
-```json
-{
-  "message": "Create a calendar event called client meeting tomorrow at 4 pm for 1 hour",
-  "state": null
-}
-```
-
-Response when more information is needed:
-
-```json
-{
-  "matched": true,
-  "intent": "create_calendar_event",
-  "tool": "calendar_create_event",
-  "mode": "write",
-  "collected": {
-    "title": "Client meeting",
-    "startDate": "2026-06-26",
-    "startTime": "16:00"
-  },
-  "connected": true,
-  "complete": false,
-  "missing_fields": ["end"],
-  "questions": [
-    {
-      "field": "end",
-      "fields": ["endTime", "duration"],
-      "question": "What should be the end time or duration?",
-      "input_type": "text",
-      "placeholder": "5 pm, or 1 hour",
-      "suggestions": []
-    }
-  ],
-  "state": {
-    "intent": "create_calendar_event",
-    "collected": {},
-    "asked": ["endTime", "duration"]
-  }
-}
-```
-
-Response when complete:
-
-```json
-{
-  "matched": true,
-  "intent": "create_calendar_event",
-  "tool": "calendar_create_event",
-  "function": "calendar_create_event",
-  "mode": "write",
-  "connected": true,
-  "complete": true,
-  "missing_fields": [],
-  "questions": [],
-  "payload": {
-    "title": "Client meeting",
-    "start": "2026-06-26T16:00:00",
-    "end": "2026-06-26T17:00:00",
-    "timezone": "Asia/Kolkata"
-  },
-  "state": {
-    "intent": "create_calendar_event",
-    "collected": {},
-    "asked": []
-  }
-}
-```
-
-If `matched` is `false`, show the returned `message` to the user.
+Use these when you already know the exact tool and params (e.g., from the
+collect flow or a workflow builder), and do not need the multi-turn chat.
 
 ### `POST /api/automation/execute`
 
-Executes read tools immediately. For write tools, it only returns a preview and
-does not perform the write.
+- For **read** tools: runs immediately and returns the result.
+- For **write** tools: returns a preview only. **Nothing is written.** The user
+  must then call `/approve` to confirm.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request for a read tool:
+**Request (read tool):**
 
 ```json
 {
@@ -489,7 +999,7 @@ Request for a read tool:
 }
 ```
 
-Response for a read tool:
+**Response (read tool — immediate result):**
 
 ```json
 {
@@ -497,27 +1007,35 @@ Response for a read tool:
   "tool": "maps_search_places",
   "result": {
     "query": "cafes near Bengaluru",
-    "places": [],
-    "count": 0
+    "places": [
+      {
+        "place_id": "places/abc123",
+        "name": "Third Wave Coffee",
+        "address": "Indiranagar, Bengaluru",
+        "location": { "latitude": 12.978, "longitude": 77.638 },
+        "rating": 4.5
+      }
+    ],
+    "count": 1
   }
 }
 ```
 
-Request for a write tool:
+**Request (write tool — preview only):**
 
 ```json
 {
   "tool": "calendar_create_event",
   "params": {
     "title": "Client meeting",
-    "start": "2026-06-26T16:00:00",
-    "end": "2026-06-26T17:00:00",
+    "start": "2026-06-30T16:00:00",
+    "end": "2026-06-30T17:00:00",
     "timezone": "Asia/Kolkata"
   }
 }
 ```
 
-Response for a write tool preview:
+**Response (write tool — preview returned, NOT executed):**
 
 ```json
 {
@@ -526,45 +1044,47 @@ Response for a write tool preview:
   "requires_confirmation": true,
   "connector": "calendar",
   "action": "create_event",
+  "executed": false,
   "preview": {
-    "summary": "Create calendar event",
-    "start": {
-      "dateTime": "2026-06-26T16:00:00",
-      "timeZone": "Asia/Kolkata"
-    },
-    "end": {
-      "dateTime": "2026-06-26T17:00:00",
-      "timeZone": "Asia/Kolkata"
-    },
+    "summary": "Client meeting",
+    "start": { "dateTime": "2026-06-30T16:00:00", "timeZone": "Asia/Kolkata" },
+    "end":   { "dateTime": "2026-06-30T17:00:00", "timeZone": "Asia/Kolkata" },
     "calendar_id": "primary"
   },
-  "params": {}
+  "params": {
+    "title": "Client meeting",
+    "start": "2026-06-30T16:00:00",
+    "end": "2026-06-30T17:00:00",
+    "timezone": "Asia/Kolkata"
+  }
 }
 ```
 
+---
+
 ### `POST /api/automation/approve`
 
-Runs a write tool after the user explicitly clicks approve in the frontend.
-Use this after `/api/automation/collect` returns `complete: true` for a write
-tool, or after `/api/automation/execute` returns a write preview.
+Executes a write action after the user has seen the preview and clicked
+"Approve". This is the step that actually creates the event / sends the email /
+creates the task.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
   "tool": "calendar_create_event",
   "params": {
     "title": "Client meeting",
-    "start": "2026-06-26T16:00:00",
-    "end": "2026-06-26T17:00:00",
+    "start": "2026-06-30T16:00:00",
+    "end": "2026-06-30T17:00:00",
     "timezone": "Asia/Kolkata"
   }
 }
 ```
 
-Response:
+**Response:**
 
 ```json
 {
@@ -574,49 +1094,43 @@ Response:
   "requires_confirmation": true,
   "result": {
     "status": "created",
-    "event_id": "abc123",
-    "html_link": "https://calendar.google.com/...",
+    "event_id": "abc123xyz",
+    "html_link": "https://calendar.google.com/calendar/event?eid=...",
     "hangout_link": null
   }
 }
 ```
 
-### Recommended Calendar Flow
+---
 
-1. Make sure the user is signed in: `GET /api/auth/me`.
-2. Make sure Calendar is connected: `GET /api/connections`.
-3. If Calendar is not connected: `POST /api/connections/calendar/connect`,
-   then redirect to `authorization_url`.
-4. Send the user message to `POST /api/automation/collect`.
-5. If `complete: false`, ask the returned `questions` and call `collect` again
-   with the returned `state`.
-6. If `complete: true`, show the `payload` to the user.
-7. When the user clicks approve, call `POST /api/automation/approve`.
+## 9. Workflow APIs
 
-## Workflow APIs
-
-Workflows are saved automations. They are generic and store free-form
-`trigger_config` and `action_config`.
+Workflows are saved automations. Each workflow has a name, an optional
+natural-language goal, and an `action_config` that specifies which tool to run
+and with what parameters. Users can run them on demand.
 
 ### `GET /api/automation/workflows`
 
-Lists saved workflows for the signed-in user.
+Lists all saved workflows for the signed-in user.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
   "workflows": [
     {
-      "id": "665f...",
+      "id": "665f1234abcd",
       "name": "Morning digest",
-      "natural_language_goal": "summarize unread",
+      "natural_language_goal": "summarize unread emails",
       "enabled": false,
       "trigger_type": "manual",
       "trigger_config": {},
-      "action_config": {},
+      "action_config": {
+        "tool": "gmail_list_unread",
+        "params": {}
+      },
       "created_at": "2026-06-25T10:00:00",
       "updated_at": "2026-06-25T10:00:00"
     }
@@ -624,13 +1138,15 @@ Response:
 }
 ```
 
+---
+
 ### `POST /api/automation/workflows`
 
-Creates a workflow.
+Creates a new workflow.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
@@ -646,39 +1162,41 @@ Request:
 }
 ```
 
-Response: `201 Created`
+> `trigger_type` should be `"manual"` for now (scheduled triggers are not yet implemented).
+> `auto_confirm: true` in `action_config` will skip the approval step for write tools.
+
+**Response: `201 Created`**
 
 ```json
 {
   "workflow": {
-    "id": "665f...",
+    "id": "665f1234abcd",
     "name": "Morning digest",
     "natural_language_goal": "summarize unread emails",
     "enabled": false,
     "trigger_type": "manual",
     "trigger_config": {},
-    "action_config": {
-      "tool": "gmail_list_unread",
-      "params": {}
-    },
+    "action_config": { "tool": "gmail_list_unread", "params": {} },
     "created_at": "2026-06-25T10:00:00",
     "updated_at": "2026-06-25T10:00:00"
   }
 }
 ```
 
+---
+
 ### `GET /api/automation/workflows/{workflow_id}`
 
-Gets one workflow.
+Gets a single workflow by ID.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
   "workflow": {
-    "id": "665f...",
+    "id": "665f1234abcd",
     "name": "Morning digest",
     "natural_language_goal": "summarize unread emails",
     "enabled": false,
@@ -689,24 +1207,25 @@ Response:
 }
 ```
 
+---
+
 ### `PATCH /api/automation/workflows/{workflow_id}`
 
-Updates workflow fields.
+Updates one or more fields of a workflow. Only send the fields you want to change.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request (example: enable a workflow and set auto-confirm):**
 
 ```json
 {
-  "name": "Updated workflow name",
   "enabled": true,
   "action_config": {
     "tool": "calendar_create_event",
     "params": {
-      "title": "Daily sync",
-      "start": "2026-06-26T09:00:00",
-      "end": "2026-06-26T09:30:00",
+      "title": "Daily standup",
+      "start": "2026-06-30T09:00:00",
+      "end": "2026-06-30T09:30:00",
       "timezone": "Asia/Kolkata"
     },
     "auto_confirm": false
@@ -714,47 +1233,49 @@ Request:
 }
 ```
 
-Response:
+**Response:**
 
 ```json
 {
   "workflow": {
-    "id": "665f...",
-    "name": "Updated workflow name",
+    "id": "665f1234abcd",
+    "name": "Morning digest",
     "enabled": true,
-    "action_config": {}
+    "action_config": { "tool": "calendar_create_event", "params": {} }
   }
 }
 ```
 
+---
+
 ### `DELETE /api/automation/workflows/{workflow_id}`
 
-Deletes a workflow.
+Deletes a workflow permanently.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
-{
-  "ok": true
-}
+{ "ok": true }
 ```
+
+---
 
 ### `GET /api/automation/workflows/{workflow_id}/runs`
 
-Lists run history for a workflow.
+Gets the run history for a workflow.
 
-Auth: Yes
+**Auth required:** Yes
 
-Response:
+**Response:**
 
 ```json
 {
   "runs": [
     {
-      "id": "665f...",
-      "workflow_id": "665f...",
+      "id": "665fabc123",
+      "workflow_id": "665f1234abcd",
       "status": "succeeded",
       "input_summary": "summarize unread emails",
       "output_summary": "Completed.",
@@ -766,47 +1287,97 @@ Response:
 }
 ```
 
+**Run statuses:**
+
+| Status | Meaning |
+|---|---|
+| `succeeded` | Action ran successfully |
+| `failed` | Action failed (check `error_message`) |
+| `awaiting_approval` | Write tool needs explicit user approval |
+
+---
+
 ### `POST /api/automation/workflows/{workflow_id}/run`
 
-Runs a saved workflow's configured action.
-
-Auth: Yes
-
-Behavior:
+Triggers a workflow's configured action.
 
 - Read tools run immediately.
-- Write tools pause for approval unless `action_config.auto_confirm` is `true`.
+- Write tools pause and return a preview unless `auto_confirm: true` is set in `action_config`.
 
-Response:
+**Auth required:** Yes
+
+**Response (write tool, awaiting approval):**
 
 ```json
 {
   "run": {
-    "id": "665f...",
+    "id": "665fabc123",
     "status": "awaiting_approval",
-    "output_summary": "Awaiting user approval for a write action."
+    "output_summary": "Awaiting user approval for a write action.",
+    "started_at": "2026-06-25T10:00:00",
+    "completed_at": "2026-06-25T10:00:00",
+    "error_message": null
   },
   "outcome": {
     "mode": "write",
     "tool": "calendar_create_event",
     "requires_confirmation": true,
-    "preview": {}
+    "executed": false,
+    "preview": { "summary": "Daily standup", "start": {}, "end": {} }
   }
 }
 ```
 
-## Maps APIs
+**Response (read tool, completed):**
 
-These are convenience APIs around the Maps connector. They require sign-in, but
-they use the server-side `GOOGLE_MAPS_API_KEY`, not user OAuth scopes.
+```json
+{
+  "run": {
+    "id": "665fabc123",
+    "status": "succeeded",
+    "output_summary": "Completed."
+  },
+  "outcome": {
+    "mode": "read",
+    "tool": "gmail_list_unread",
+    "result": { "messages": [] }
+  }
+}
+```
+
+**Frontend usage — run a workflow and handle approval:**
+
+```ts
+async function runWorkflow(workflowId: string) {
+  const { run, outcome } = await api.post<{
+    run: { id: string; status: string };
+    outcome: { mode: string; executed: boolean; preview?: unknown; result?: unknown };
+  }>(`/api/automation/workflows/${workflowId}/run`);
+
+  if (outcome.mode === "write" && !outcome.executed) {
+    // Show the preview and an "Approve" button
+    showPreview(outcome.preview);
+  } else {
+    // Read tool ran immediately
+    showResult(outcome.result);
+  }
+}
+```
+
+---
+
+## 10. Maps APIs
+
+Convenience REST endpoints around the Maps connector. They use the
+server-side `GOOGLE_MAPS_API_KEY` — the key never reaches the browser.
 
 ### `POST /api/maps/search`
 
-Searches places by text.
+Searches places by text query.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
@@ -815,20 +1386,17 @@ Request:
 }
 ```
 
-Response:
+**Response:**
 
 ```json
 {
   "query": "cafes near Bengaluru",
   "places": [
     {
-      "place_id": "places/abc",
-      "name": "Cafe",
-      "address": "Main St",
-      "location": {
-        "latitude": 12.9716,
-        "longitude": 77.5946
-      },
+      "place_id": "places/ChIJ...",
+      "name": "Third Wave Coffee",
+      "address": "Indiranagar, Bengaluru, Karnataka 560038, India",
+      "location": { "latitude": 12.9716, "longitude": 77.6412 },
       "rating": 4.5
     }
   ],
@@ -836,14 +1404,15 @@ Response:
 }
 ```
 
+---
+
 ### `POST /api/maps/directions`
 
-Returns route distance, duration, encoded polyline, and a backend static map
-path.
+Returns route info between an origin and destination.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
@@ -853,7 +1422,9 @@ Request:
 }
 ```
 
-Response:
+> `travel_mode` options: `"DRIVE"`, `"WALK"`, `"BICYCLE"`, `"TRANSIT"`
+
+**Response:**
 
 ```json
 {
@@ -861,35 +1432,39 @@ Response:
   "destination": "Gateway of India",
   "travel_mode": "DRIVE",
   "distance_meters": 25000,
-  "distance_km": 25,
+  "distance_km": 25.0,
   "duration": "3600s",
-  "encoded_polyline": "abcd...",
-  "static_map_path": "/api/maps/static-map?polyline=abcd..."
+  "encoded_polyline": "sxmzDkz...",
+  "static_map_path": "/api/maps/static-map?polyline=sxmzDkz..."
 }
 ```
 
+> Use `static_map_path` directly in an `<img>` tag to display the route map.
+
+---
+
 ### `POST /api/maps/distance-matrix`
 
-Returns distance/duration cells between multiple origins and destinations.
+Returns distance and duration between multiple origins and destinations.
 
-Auth: Yes
+**Auth required:** Yes
 
-Request:
+**Request:**
 
 ```json
 {
-  "origins": ["Mumbai Airport", "Bandra"],
-  "destinations": ["Gateway of India"],
+  "origins": ["Mumbai Airport", "Bandra Station"],
+  "destinations": ["Gateway of India", "Bandra-Worli Sea Link"],
   "travel_mode": "DRIVE"
 }
 ```
 
-Response:
+**Response:**
 
 ```json
 {
-  "origins": ["Mumbai Airport", "Bandra"],
-  "destinations": ["Gateway of India"],
+  "origins": ["Mumbai Airport", "Bandra Station"],
+  "destinations": ["Gateway of India", "Bandra-Worli Sea Link"],
   "cells": [
     {
       "origin_index": 0,
@@ -897,61 +1472,71 @@ Response:
       "origin": "Mumbai Airport",
       "destination": "Gateway of India",
       "distance_meters": 25000,
-      "distance_km": 25,
+      "distance_km": 25.0,
       "duration": "3600s",
       "condition": "ROUTE_EXISTS"
     }
   ],
-  "count": 1
+  "count": 4
 }
 ```
 
+---
+
 ### `GET /api/maps/static-map`
 
-Proxies a Google Static Maps image while keeping the API key on the server.
+Proxies a Google Static Maps image. The API key is added server-side. Use the
+URL directly in an `<img>` tag — the browser never sees the API key.
 
-Auth: Yes
+**Auth required:** Yes
 
-Query params:
+**Query params:**
 
-| Param | Required | Example | Notes |
-| --- | --- | --- | --- |
-| `polyline` | No | `abcd...` | Encoded route polyline |
-| `center` | No | `Bengaluru` | Map center |
-| `zoom` | No | `12` | Zoom level |
-| `size` | No | `640x400` | Defaults to `640x400` |
-| `scale` | No | `2` | Defaults to `2` |
-| `markers` | No | `color:red|Bengaluru` | Can be repeated |
+| Param | Required | Default | Description |
+|---|---|---|---|
+| `polyline` | No | — | Encoded route polyline (from directions) |
+| `center` | No | — | Map center (e.g. `"Bengaluru"`) |
+| `zoom` | No | — | Zoom level (1–20) |
+| `size` | No | `640x400` | Image size in pixels |
+| `scale` | No | `2` | Pixel density (1 or 2) |
+| `markers` | No | — | Marker spec, e.g. `color:red|Bengaluru` (can repeat) |
 
-Response: image bytes, usually `image/png`.
+**Response:** Image bytes (`image/png`)
 
-Example:
+**Frontend usage:**
 
-```html
-<img src="/api/maps/static-map?center=Bengaluru&zoom=12" alt="Map" />
+```tsx
+// Display a route map from directions response:
+const { static_map_path } = await api.post("/api/maps/directions", { origin, destination });
+return <img src={static_map_path} alt="Route map" />;
+
+// Display a centered map with a marker:
+return <img src="/api/maps/static-map?center=Bengaluru&zoom=12&markers=color:red|Bengaluru" alt="Map" />;
 ```
 
-## Audit APIs
+---
+
+## 11. Audit Log API
 
 ### `GET /api/audit/logs`
 
-Returns redacted audit log entries for the signed-in user.
+Returns recent automation actions performed by the signed-in user.
 
-Auth: Yes
+**Auth required:** Yes
 
-Query params:
+**Query params:**
 
-| Param | Required | Default | Max |
-| --- | --- | --- | --- |
-| `limit` | No | `50` | `200` |
+| Param | Default | Max |
+|---|---|---|
+| `limit` | `50` | `200` |
 
-Response:
+**Response:**
 
 ```json
 {
   "logs": [
     {
-      "id": "665f...",
+      "id": "665f1234abcd",
       "action_name": "calendar.create_event",
       "connector": "calendar",
       "request_summary": "{\"title\":\"Client meeting\"}",
@@ -964,42 +1549,256 @@ Response:
 }
 ```
 
-## Tool Names For Automation
+**Frontend usage:**
 
-Common tool names used with `/api/automation/execute` and
-`/api/automation/approve`:
+```ts
+const { logs } = await api.get<{ logs: AuditLog[] }>("/api/audit/logs?limit=20");
+```
 
-| Tool | Mode | What It Does |
-| --- | --- | --- |
-| `calendar_list_calendars` | read | List calendars |
+---
+
+## 12. All Tool Names Reference
+
+These are the exact strings to use in `tool` fields for
+`/api/automation/execute`, `/api/automation/approve`, and `action_config` in
+workflows. The frontend can also discover this list dynamically via
+`GET /api/automation/tools`.
+
+| Tool Name | Mode | Description |
+|---|---|---|
+| `calendar_list_calendars` | read | List all calendars |
 | `calendar_list_events` | read | List calendar events |
 | `calendar_find_free_time` | read | Free/busy lookup |
-| `calendar_create_event` | write | Create calendar event |
-| `calendar_update_event` | write | Update calendar event |
-| `calendar_cancel_event` | write | Delete/cancel calendar event |
+| `calendar_create_event` | **write** | Create a calendar event |
+| `calendar_update_event` | **write** | Update a calendar event |
+| `calendar_cancel_event` | **write** | Delete/cancel a calendar event |
 | `gmail_search_messages` | read | Search Gmail |
-| `gmail_list_unread` | read | List unread email |
-| `gmail_read_message` | read | Read one email |
-| `gmail_create_draft` | write | Create draft |
-| `gmail_send_message` | write | Send email |
-| `tasks_list_task_lists` | read | List task lists |
+| `gmail_list_unread` | read | List unread emails |
+| `gmail_read_message` | read | Read a single email |
+| `gmail_create_draft` | **write** | Create a Gmail draft |
+| `gmail_send_message` | **write** | Send an email |
+| `tasks_list_task_lists` | read | List all task lists |
 | `tasks_list_tasks` | read | List tasks |
-| `tasks_create_task` | write | Create task |
-| `tasks_complete_task` | write | Complete task |
-| `tasks_update_task` | write | Update task |
-| `tasks_delete_task` | write | Delete task |
+| `tasks_create_task` | **write** | Create a task |
+| `tasks_complete_task` | **write** | Mark a task as complete |
+| `tasks_update_task` | **write** | Update a task |
+| `tasks_delete_task` | **write** | Delete a task |
 | `contacts_list_contacts` | read | List contacts |
 | `contacts_search_contacts` | read | Search contacts |
-| `contacts_create_contact` | write | Create contact |
-| `contacts_update_contact` | write | Update contact |
-| `contacts_delete_contact` | write | Delete contact |
-| `meet_create_meeting` | write | Create Calendar event with Meet link |
+| `contacts_create_contact` | **write** | Create a contact |
+| `contacts_update_contact` | **write** | Update a contact |
+| `contacts_delete_contact` | **write** | Delete a contact |
+| `meet_create_meeting` | **write** | Create a Calendar event with Meet link |
 | `maps_search_places` | read | Search places |
-| `maps_place_details` | read | Get place details |
+| `maps_place_details` | read | Get details for a place |
 | `maps_get_directions` | read | Get directions |
-| `maps_distance_matrix` | read | Get distance matrix |
+| `maps_distance_matrix` | read | Distance/duration matrix |
 | `weather_current` | read | Current weather |
-| `weather_forecast` | read | Daily forecast |
+| `weather_forecast` | read | Daily weather forecast |
 
-The frontend can also call `GET /api/automation/tools` to discover this list at
-runtime instead of hard-coding it.
+---
+
+## 13. Error Reference
+
+All errors are JSON with at least an `error` key and usually a `message` key:
+
+```json
+{
+  "error": "unauthorized",
+  "message": "Sign in required."
+}
+```
+
+| HTTP Status | `error` value | When it happens |
+|---|---|---|
+| `400` | `bad_request` | Missing required field in request body |
+| `401` | `unauthorized` | Not signed in |
+| `403` | `forbidden` | Missing Google OAuth scope |
+| `404` | `not_found` / `unknown_service` | Workflow or service not found |
+| `409` | `not_connected` | Google service not yet connected |
+| `412` | `confirmation_required` | Write tool needs explicit approval |
+| `429` | `rate_limited` | Too many requests (60/min for automation, 20/min for OAuth) |
+| `502` | `upstream_error` | Google API returned an error |
+| `503` | `disabled` / `oauth_not_configured` | Feature flag off or backend misconfigured |
+
+**Error handling pattern:**
+
+```ts
+try {
+  await api.post("/api/automation/approve", { tool, params });
+} catch (e: any) {
+  if (e.status === 401) {
+    navigate("/login");
+  } else if (e.status === 409) {
+    showToast("Connect the Google service first.", "warning");
+    navigate("/dashboard");
+  } else {
+    showToast(e.message || "Something went wrong.", "error");
+  }
+}
+```
+
+---
+
+## 14. Complete Application Wiring Guide
+
+This section describes how to build the full app from scratch using the APIs
+above. Every page and what it does.
+
+### Pages You Need
+
+| Route | Page | What it does |
+|---|---|---|
+| `/` or `/login` | Login page | Sign-in button |
+| `/dashboard` | Dashboard | Connection cards for all Google services |
+| `/chat` or `/automate` | Automation chat | Main chat interface using `/collect` |
+| `/workflows` | Workflows list | Saved workflow list |
+| `/workflows/new` | Create workflow | Workflow builder |
+| `/audit` | Audit log | History of all actions |
+
+---
+
+### Login Page
+
+```
+1. Show "Sign in with Google" button
+2. On click: GET /api/auth/login/google → redirect to authorization_url
+3. After redirect back (/dashboard?signed_in=1): GET /api/auth/me → store user in context
+```
+
+---
+
+### Dashboard Page
+
+```
+1. GET /api/auth/me — redirect to /login if 401
+2. GET /api/connections — render a card for each service
+   - Show green "Connected" badge if connected
+   - Show "Connect" button if not connected (and requires_oauth: true)
+   - On "Connect" click: POST /api/connections/{service}/connect → redirect to authorization_url
+   - On "Disconnect" click: POST /api/connections/{service}/disconnect → refresh connections
+3. After OAuth redirect back (/dashboard?connected=calendar):
+   - Show toast "Calendar connected!" → refresh connections
+```
+
+---
+
+### Automation Chat Page (main feature)
+
+This is the core of the app. Refer to [Section 7](#7-automation-apis--chat-flow) for
+the full component example. Summary:
+
+```
+State machine:
+  idle  →  [user types]  →  POST /collect (state: null)
+    │
+    ├── matched: false  →  show "I couldn't match that" message  →  idle
+    │
+    ├── complete: false  →  show questions  →  [user answers]
+    │       POST /collect (state: prev.state)  →  (loop back)
+    │
+    └── complete: true  →  show preview panel (payload JSON)
+            [user clicks "Approve and Run"]
+            │
+            ├── mode: "write"  →  POST /approve { tool, params: payload }
+            └── mode: "read"   →  POST /execute { tool, params: payload }
+                │
+                └── show result  →  idle
+```
+
+**State you need to track:**
+
+```ts
+const [flow, setFlow] = useState<CollectResponse | null>(null);
+// flow.complete     → whether to show preview
+// flow.questions    → what to ask the user
+// flow.collected    → what's already known (for display)
+// flow.payload      → final params to send to approve/execute
+// flow.state        → opaque blob — pass back to next /collect call
+// flow.connected    → whether to disable the "Approve" button
+```
+
+---
+
+### Workflows Page
+
+```
+1. GET /api/automation/workflows — list all workflows
+2. For each workflow, show:
+   - Name, goal, enabled/disabled badge
+   - "Run" button → POST /api/automation/workflows/{id}/run
+     - If outcome.mode === "write" and !outcome.executed → show preview + approve button
+     - If succeeded → show result
+   - "Edit" button → PATCH /api/automation/workflows/{id}
+   - "Delete" button → DELETE /api/automation/workflows/{id}
+3. "New Workflow" button → navigate to /workflows/new
+```
+
+---
+
+### Create Workflow Page
+
+```
+Form fields:
+  - name (required)
+  - natural_language_goal (optional description)
+  - action: pick a tool from GET /api/automation/tools
+  - params: fill in the tool's input_schema fields
+  - auto_confirm: checkbox (skip approval for write tools)
+
+On submit: POST /api/automation/workflows { name, action_config: { tool, params, auto_confirm } }
+```
+
+---
+
+### Audit Log Page
+
+```
+1. GET /api/audit/logs?limit=50
+2. Render a table:
+   - action_name | connector | request_summary | result_summary
+   - confirmation_required badge | confirmed_by_user badge
+   - created_at timestamp
+```
+
+---
+
+### Auth Guard Pattern (protect all pages)
+
+```tsx
+// Wrap every protected page:
+function ProtectedPage({ children }: { children: React.ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div>Loading...</div>;
+  if (!user) return <Navigate to="/login" replace />;
+  return <>{children}</>;
+}
+
+// In your router:
+<Route path="/dashboard" element={<ProtectedPage><Dashboard /></ProtectedPage>} />
+<Route path="/chat"      element={<ProtectedPage><AutomationChat /></ProtectedPage>} />
+<Route path="/workflows" element={<ProtectedPage><Workflows /></ProtectedPage>} />
+```
+
+---
+
+### Connection Guard Pattern (before running automations)
+
+Before calling `/execute` or `/approve`, check that the required service is
+connected. The `/collect` response already includes `connected: boolean` — use it:
+
+```tsx
+{flow?.complete && flow.connected === false && (
+  <div className="warning">
+    <p>This action needs Google {flow.tool?.split("_")[0]} connected.</p>
+    <button onClick={() => navigate("/dashboard")}>Go to Dashboard</button>
+  </div>
+)}
+
+<button
+  onClick={approveAndRun}
+  disabled={busy || flow?.connected === false}
+>
+  Approve and Run
+</button>
+```

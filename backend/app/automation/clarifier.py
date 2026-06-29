@@ -10,13 +10,28 @@ from copy import deepcopy
 import re
 
 
-def _q(field: str, question: str, input_type: str = "text", placeholder: str = "") -> dict:
+def _q(
+    field: str,
+    question: str,
+    input_type: str = "text",
+    placeholder: str = "",
+    suggestions: list[str] | None = None,
+) -> dict:
     return {
         "field": field,
         "question": question,
         "input_type": input_type,
         "placeholder": placeholder,
+        # Example values the UI can render as one-click chips. May be overridden
+        # at runtime by context-aware suggestions from the LLM.
+        "suggestions": list(suggestions or []),
     }
+
+
+# Static fallback suggestions for common "what should I call it?" fields, used
+# when the LLM does not supply its own context-aware list.
+_EVENT_TITLES = ["Interview", "Project meeting", "1:1", "Team sync", "Client call", "Doctor appointment"]
+_TASK_TITLES = ["Follow up with client", "Prepare report", "Review pull request", "Send invoice", "Plan sprint"]
 
 
 QUESTIONS: dict[str, list[dict]] = {
@@ -31,12 +46,12 @@ QUESTIONS: dict[str, list[dict]] = {
         _q("body", "What should the draft say?", "textarea", "Write the message body"),
     ],
     "calendar_create_event": [
-        _q("title", "What should the calendar event be called?", "text", "Deployment meeting"),
+        _q("title", "What should the calendar event be called?", "text", "Deployment meeting", _EVENT_TITLES),
         _q("start", "What date and start time should I schedule it for?", "datetime"),
         _q("end", "What date and end time should I use?", "datetime"),
     ],
     "meet_create_meeting": [
-        _q("title", "What should the Meet meeting be called?", "text", "Deployment meeting"),
+        _q("title", "What should the Meet meeting be called?", "text", "Deployment meeting", _EVENT_TITLES),
         _q("start", "What date and start time should I schedule it for?", "datetime"),
         _q("end", "What date and end time should I use?", "datetime"),
         _q("attendees", "Who should be invited?", "email_list", "name@example.com"),
@@ -46,7 +61,7 @@ QUESTIONS: dict[str, list[dict]] = {
         _q("time_max", "What date and time should the search window end?", "datetime"),
     ],
     "tasks_create_task": [
-        _q("title", "What task should I create?", "text", "Follow up on deployment"),
+        _q("title", "What task should I create?", "text", "Follow up on deployment", _TASK_TITLES),
     ],
     "contacts_create_contact": [
         _q("given_name", "What is the contact's first name?", "text", "Alex"),
@@ -95,9 +110,20 @@ def _mentions_end_time_or_duration(instruction: str) -> bool:
     ))
 
 
-def describe(tool_name: str, params: dict | None, instruction: str = "") -> dict:
-    """Return missing fields and UI questions for a proposed tool call."""
+def describe(
+    tool_name: str,
+    params: dict | None,
+    instruction: str = "",
+    field_suggestions: dict | None = None,
+) -> dict:
+    """Return missing fields and UI questions for a proposed tool call.
+
+    ``field_suggestions`` (optional) maps a parameter name to a list of example
+    values — typically context-aware ones from the LLM. When present for a
+    missing field, they override the static fallback suggestions.
+    """
     params = params or {}
+    field_suggestions = field_suggestions or {}
     questions = deepcopy(QUESTIONS.get(tool_name, []))
 
     if tool_name == "calendar_create_event" and _mentions_attendees(instruction):
@@ -120,6 +146,11 @@ def describe(tool_name: str, params: dict | None, instruction: str = "") -> dict
         q for q in questions
         if _is_blank(params.get(q["field"])) or q["field"] in force_missing
     ]
+    # Prefer the LLM's context-aware example values over the static fallbacks.
+    for q in missing_questions:
+        llm_opts = field_suggestions.get(q["field"])
+        if isinstance(llm_opts, list) and llm_opts:
+            q["suggestions"] = [str(opt) for opt in llm_opts][:6]
     missing_fields = [q["field"] for q in missing_questions]
     return {
         "complete": len(missing_fields) == 0,

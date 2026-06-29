@@ -1,0 +1,358 @@
+"""Intent schemas: the required-fields contract for each automation.
+
+Every automation the collect flow understands is described here as an
+``IntentSchema``: a canonical intent name, the tool/function it ultimately
+calls, the granular fields it collects from the user (e.g. ``startDate`` /
+``startTime`` rather than a single opaque ``start``), the requirements that
+decide when it is complete, and a ``compile`` step that turns the collected
+fields into the concrete tool payload (e.g. ``start``/``end`` ISO datetimes).
+
+Keeping the *collected* fields granular is what lets the flow ask only for what
+is genuinely missing — if we already know the date, we never ask for it again,
+we only ask for the end time or duration.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone as _timezone
+
+from app.automation import slot_filler
+
+
+@dataclass(frozen=True)
+class Field:
+    name: str
+    question: str
+    input_type: str = "text"
+    placeholder: str = ""
+    suggestions: tuple = ()
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """One thing the user must supply. Satisfied if ANY of ``fields`` is set.
+
+    A multi-field requirement models "one of these" (end time *or* duration).
+    """
+    key: str
+    fields: tuple
+    question: str
+    input_type: str = "text"
+    placeholder: str = ""
+    suggestions: tuple = ()
+
+
+_EVENT_TITLES = ("Client meeting", "Interview", "Project sync", "1:1", "Team standup", "Doctor appointment")
+
+
+def _is_blank(value) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+@dataclass
+class IntentSchema:
+    intent: str
+    tool: str
+    mode: str  # "read" | "write"
+    fields: list[Field]
+    requirements: list[Requirement]
+    extractor: str = "generic"  # "calendar" | "generic"
+
+    # --- introspection ---
+    def field(self, name: str) -> Field | None:
+        return next((f for f in self.fields if f.name == name), None)
+
+    def public_fields(self) -> list[dict]:
+        return [
+            {"name": f.name, "question": f.question, "input_type": f.input_type,
+             "placeholder": f.placeholder, "suggestions": list(f.suggestions)}
+            for f in self.fields
+        ]
+
+    def missing_requirements(self, collected: dict) -> list[Requirement]:
+        collected = collected or {}
+        return [r for r in self.requirements
+                if all(_is_blank(collected.get(name)) for name in r.fields)]
+
+    def is_complete(self, collected: dict) -> bool:
+        return not self.missing_requirements(collected)
+
+    # --- questions ---
+    def questions_for(self, collected: dict) -> list[dict]:
+        """Ask only for the still-missing requirements (overridable per intent)."""
+        return [self._question(r) for r in self.missing_requirements(collected)]
+
+    def _question(self, r: Requirement) -> dict:
+        return {
+            "field": r.key,
+            "fields": list(r.fields),
+            "question": r.question,
+            "input_type": r.input_type,
+            "placeholder": r.placeholder,
+            "suggestions": list(r.suggestions),
+        }
+
+    # --- compile to tool payload ---
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        """Default: pass through known field names verbatim."""
+        names = {f.name for f in self.fields}
+        return {k: v for k, v in (collected or {}).items() if k in names and not _is_blank(v)}
+
+
+class _CalendarSchema(IntentSchema):
+    """Calendar/Meet: granular date+time collection, end-from-duration, no re-asking the date."""
+
+    def questions_for(self, collected: dict) -> list[dict]:
+        collected = collected or {}
+        qs: list[dict] = []
+        has_date = not _is_blank(collected.get("startDate"))
+        has_time = not _is_blank(collected.get("startTime"))
+
+        if _is_blank(collected.get("title")):
+            qs.append({
+                "field": "title", "fields": ["title"],
+                "question": self.field("title").question, "input_type": "text",
+                "placeholder": "Client meeting", "suggestions": list(_EVENT_TITLES),
+            })
+
+        if not has_date and not has_time:
+            qs.append({
+                "field": "start", "fields": ["startDate", "startTime"],
+                "question": "What date and start time should I schedule it for?",
+                "input_type": "text", "placeholder": "tomorrow at 4 pm", "suggestions": [],
+            })
+        elif not has_time:
+            qs.append({
+                "field": "startTime", "fields": ["startTime"],
+                "question": "What start time should I use?",
+                "input_type": "text", "placeholder": "4 pm", "suggestions": [],
+            })
+        elif not has_date:
+            qs.append({
+                "field": "startDate", "fields": ["startDate"],
+                "question": "What date should I schedule it for?",
+                "input_type": "text", "placeholder": "tomorrow", "suggestions": [],
+            })
+
+        if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
+            qs.append({
+                "field": "end", "fields": ["endTime", "duration"],
+                "question": "What should be the end time or duration?",
+                "input_type": "text", "placeholder": "5 pm, or 1 hour", "suggestions": [],
+            })
+
+        # Attendees are required only for a Meet meeting.
+        if self.intent == "create_meeting" and _is_blank(collected.get("attendees")):
+            qs.append({
+                "field": "attendees", "fields": ["attendees"],
+                "question": "Who should be invited? (email addresses)",
+                "input_type": "email_list", "placeholder": "name@example.com", "suggestions": [],
+            })
+        return qs
+
+    def is_complete(self, collected: dict) -> bool:
+        collected = collected or {}
+        if any(_is_blank(collected.get(k)) for k in ("title", "startDate", "startTime")):
+            return False
+        if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
+            return False
+        if self.intent == "create_meeting" and _is_blank(collected.get("attendees")):
+            return False
+        return True
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        start_date = slot_filler.resolve_date(collected.get("startDate"), now)
+        start_hm = collected.get("startTime")
+        if not (start_date and start_hm):
+            return {}
+        start_dt = _combine(start_date, start_hm)
+
+        end_dt = None
+        if not _is_blank(collected.get("endTime")):
+            end_date = slot_filler.resolve_date(
+                collected.get("endDate") or collected.get("startDate"), now) or start_date
+            end_dt = _combine(end_date, collected["endTime"])
+            if end_dt and start_dt and end_dt <= start_dt:
+                end_dt = end_dt + timedelta(days=1)
+        elif not _is_blank(collected.get("duration")):
+            minutes = collected["duration"]
+            if isinstance(minutes, str):
+                minutes = slot_filler.parse_duration(minutes)
+            if minutes:
+                end_dt = start_dt + timedelta(minutes=int(minutes))
+
+        payload: dict = {"title": collected.get("title")}
+        if start_dt:
+            payload["start"] = start_dt.isoformat()
+        if end_dt:
+            payload["end"] = end_dt.isoformat()
+        if timezone and (payload.get("start") or payload.get("end")):
+            payload["timezone"] = timezone
+        if not _is_blank(collected.get("location")):
+            payload["location"] = collected["location"]
+        if not _is_blank(collected.get("description")):
+            payload["description"] = collected["description"]
+        if not _is_blank(collected.get("attendees")):
+            payload["attendees"] = collected["attendees"]
+        if self.intent == "create_calendar_event" and not _is_blank(collected.get("add_meet")):
+            payload["add_meet"] = True
+        return payload
+
+
+def _combine(iso_date: str, hm: str) -> datetime | None:
+    try:
+        h, m = (int(x) for x in str(hm).split(":")[:2])
+        y, mo, d = (int(x) for x in iso_date.split("-"))
+        return datetime(y, mo, d, h, m)
+    except (ValueError, TypeError):
+        return None
+
+
+class _CalendarListSchema(IntentSchema):
+    """Read a window of calendar events. No required fields — defaults to today.
+
+    A request like "what do I have today" completes from the first message and
+    goes straight to the read-only preview; ``compile`` turns the (optional)
+    collected date/range into the connector's ``time_min``/``time_max`` window.
+    """
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        iso = slot_filler.resolve_date(collected.get("startDate"), now) or _today_iso(now)
+        y, mo, d = (int(x) for x in iso.split("-"))
+        tz = now.tzinfo or _timezone.utc
+        start_dt = datetime(y, mo, d, 0, 0, 0, tzinfo=tz)
+        span = 7 if collected.get("range") == "week" else 1
+        end_dt = start_dt + timedelta(days=span)
+        return {
+            "time_min": start_dt.isoformat(),
+            "time_max": end_dt.isoformat(),
+            "max_results": 20,
+        }
+
+
+def _today_iso(now: datetime) -> str:
+    return (now or datetime.now()).date().isoformat()
+
+
+# --- the registry ----------------------------------------------------------
+
+def _calendar_fields(meet: bool = False) -> list[Field]:
+    fields = [
+        Field("title", "What should the calendar event be called?", "text", "Client meeting", _EVENT_TITLES),
+        Field("startDate", "What date should I schedule it for?", "text", "tomorrow"),
+        Field("startTime", "What start time should I use?", "text", "4 pm"),
+        Field("endTime", "What end time should I use?", "text", "5 pm"),
+        Field("duration", "How long should it last?", "text", "1 hour"),
+        Field("location", "Where is it? (optional)", "text", "Office"),
+        Field("attendees", "Who should be invited?", "email_list", "name@example.com"),
+    ]
+    return fields
+
+
+_SCHEMAS: list[IntentSchema] = [
+    _CalendarSchema(
+        intent="create_calendar_event", tool="calendar_create_event", mode="write",
+        fields=_calendar_fields(), requirements=[], extractor="calendar",
+    ),
+    _CalendarSchema(
+        intent="create_meeting", tool="meet_create_meeting", mode="write",
+        fields=_calendar_fields(meet=True), requirements=[], extractor="calendar",
+    ),
+    _CalendarListSchema(
+        intent="list_events", tool="calendar_list_events", mode="read",
+        fields=[
+            Field("startDate", "Which day should I check? (optional — defaults to today)", "text", "today"),
+            Field("range", "A single day or the whole week?", "text", "today"),
+        ],
+        requirements=[], extractor="calendar_list",
+    ),
+    IntentSchema(
+        intent="send_email", tool="gmail_send_message", mode="write",
+        fields=[
+            Field("to", "Who should receive the email?", "email_list", "name@example.com"),
+            Field("subject", "What subject should I use?", "text", "Deployment update"),
+            Field("body", "What should the email say?", "textarea", "Write the message body"),
+        ],
+        requirements=[
+            Requirement("to", ("to",), "Who should receive the email?", "email_list", "name@example.com"),
+            Requirement("subject", ("subject",), "What subject should I use?", "text", "Deployment update"),
+            Requirement("body", ("body",), "What should the email say?", "textarea", "Write the message body"),
+        ],
+    ),
+    IntentSchema(
+        intent="create_draft", tool="gmail_create_draft", mode="write",
+        fields=[
+            Field("to", "Who should the draft be addressed to?", "email_list", "name@example.com"),
+            Field("subject", "What subject should I use?", "text", "Deployment update"),
+            Field("body", "What should the draft say?", "textarea", "Write the message body"),
+        ],
+        requirements=[
+            Requirement("to", ("to",), "Who should the draft be addressed to?", "email_list", "name@example.com"),
+            Requirement("subject", ("subject",), "What subject should I use?", "text", "Deployment update"),
+            Requirement("body", ("body",), "What should the draft say?", "textarea", "Write the message body"),
+        ],
+    ),
+    IntentSchema(
+        intent="create_task", tool="tasks_create_task", mode="write",
+        fields=[Field("title", "What task should I create?", "text", "Follow up with client")],
+        requirements=[Requirement("title", ("title",), "What task should I create?", "text", "Follow up with client")],
+    ),
+    IntentSchema(
+        intent="create_contact", tool="contacts_create_contact", mode="write",
+        fields=[
+            Field("given_name", "What is the contact's first name?", "text", "Alex"),
+            Field("email", "What email should I save for this contact?", "email", "alex@example.com"),
+        ],
+        requirements=[
+            Requirement("given_name", ("given_name",), "What is the contact's first name?", "text", "Alex"),
+            Requirement("email", ("email",), "What email should I save for this contact?", "email", "alex@example.com"),
+        ],
+    ),
+    IntentSchema(
+        intent="search_emails", tool="gmail_search_messages", mode="read",
+        fields=[Field("query", "What should I search your inbox for?", "text", "invoices from Acme")],
+        requirements=[Requirement("query", ("query",), "What should I search your inbox for?", "text", "invoices from Acme")],
+    ),
+    IntentSchema(
+        intent="list_unread", tool="gmail_list_unread", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="search_places", tool="maps_search_places", mode="read",
+        fields=[Field("query", "What place or type of place should I search for?", "text", "cafes near me")],
+        requirements=[Requirement("query", ("query",), "What place or type of place should I search for?", "text", "cafes near me")],
+    ),
+    IntentSchema(
+        intent="get_directions", tool="maps_get_directions", mode="read",
+        fields=[
+            Field("origin", "Where should the route start?", "text", "Mumbai Airport"),
+            Field("destination", "Where should the route end?", "text", "Gateway of India"),
+        ],
+        requirements=[
+            Requirement("origin", ("origin",), "Where should the route start?", "text", "Mumbai Airport"),
+            Requirement("destination", ("destination",), "Where should the route end?", "text", "Gateway of India"),
+        ],
+    ),
+    IntentSchema(
+        intent="weather_current", tool="weather_current", mode="read",
+        fields=[Field("location", "Which city or place should I check?", "text", "Bengaluru")],
+        requirements=[Requirement("location", ("location",), "Which city or place should I check?", "text", "Bengaluru")],
+    ),
+    IntentSchema(
+        intent="weather_forecast", tool="weather_forecast", mode="read",
+        fields=[Field("location", "Which city or place should I forecast?", "text", "Bengaluru")],
+        requirements=[Requirement("location", ("location",), "Which city or place should I forecast?", "text", "Bengaluru")],
+    ),
+]
+
+_BY_TOOL = {s.tool: s for s in _SCHEMAS}
+_BY_INTENT = {s.intent: s for s in _SCHEMAS}
+
+
+def for_tool(tool_name: str) -> IntentSchema | None:
+    return _BY_TOOL.get(tool_name)
+
+
+def for_intent(intent_name: str) -> IntentSchema | None:
+    return _BY_INTENT.get(intent_name)
