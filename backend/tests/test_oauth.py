@@ -34,6 +34,73 @@ def test_login_google_reports_missing_oauth_config(client, app):
     assert "GOOGLE_OAUTH_CLIENT_ID" in data["missing_config"]
 
 
+def test_mobile_signin_requires_id_token(client):
+    r = client.post("/api/auth/google/mobile", json={})
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "invalid_request"
+
+
+def test_mobile_signin_rejects_invalid_token(client, monkeypatch):
+    def _raise(_token):
+        raise ValueError("bad")
+
+    monkeypatch.setattr(gauth, "verify_id_token", _raise)
+
+    r = client.post("/api/auth/google/mobile", json={"id_token": "not-a-real-token"})
+    assert r.status_code == 401
+    assert r.get_json()["error"] == "invalid_id_token"
+
+
+def test_mobile_signin_creates_user_and_returns_bearer_token(client, monkeypatch):
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-mobile-sub",
+        "email": "mobile@example.com",
+        "name": "Mobile User",
+        "picture": "http://img/y.png",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.post("/api/auth/google/mobile", json={"id_token": "valid-token"})
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["created"] is True
+    assert data["user"]["email"] == "mobile@example.com"
+    assert data["token"]
+
+
+def test_login_google_rejects_unknown_return_to(client, app):
+    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
+    r = client.get("/api/auth/login/google?return_to=http://evil.example/callback")
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "invalid_return_to"
+
+
+def test_web_signin_redirects_to_return_to_with_token(client, app, monkeypatch):
+    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
+    return_to = "http://127.0.0.1:8081/auth/callback"
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-web-sub", "email": "web@example.com", "name": "Web User",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    location = r.headers["Location"]
+    assert location.startswith(return_to)
+    assert "token=" in location
+    assert User.objects(google_subject_id="google-web-sub").first() is not None
+
+    token = location.split("token=", 1)[1].split("&", 1)[0]
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.get_json()["user"]["email"] == "web@example.com"
+
+
 def test_signin_creates_user_and_session(client, app, monkeypatch):
     state = gauth.create_state({"flow": "signin", "cv": "verifier"})
     monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
@@ -79,11 +146,36 @@ def test_connect_saves_encrypted_token(client, app, make_user, auth_headers, mon
     account = ConnectedAccount.objects(user_id=str(user.id)).first()
     assert account is not None
     assert set(scopes).issubset(set(account.granted_scopes))
-    # token stored encrypted, never in plaintext
     assert account.encrypted_refresh_token
     assert "rt-secret-xyz" not in account.encrypted_refresh_token
     from app.integrations.core import crypto
     assert crypto.decrypt(account.encrypted_refresh_token) == "rt-secret-xyz"
+
+
+def test_connect_with_return_to_redirects_mobile_client(client, app, make_user, monkeypatch):
+    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
+    user = make_user()
+    return_to = "http://127.0.0.1:8081/connect-apps"
+    scopes = scope_registry.scopes_for("calendar")
+    state = gauth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "calendar",
+        "cv": "v",
+        "return_to": return_to,
+    })
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+        "access_token": "at", "refresh_token": "rt-secret-xyz",
+        "expires_in": 3600, "scope": " ".join(scopes),
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    location = r.headers["Location"]
+    assert location.startswith(return_to)
+    assert "connected=calendar" in location
+    assert "token=" in location
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is not None
 
 
 def test_connect_rejects_session_mismatch(client, app, make_user, auth_headers, monkeypatch):

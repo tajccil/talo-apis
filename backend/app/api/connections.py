@@ -5,8 +5,9 @@ requests that service's scopes, added to one accumulating Google grant.
 """
 from __future__ import annotations
 
-from flask import Blueprint, current_app, g, jsonify
+from flask import Blueprint, current_app, g, jsonify, request
 
+from app.auth.client_redirect import origin_allowed
 from app.auth.session import login_required
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
@@ -62,6 +63,14 @@ def connect(service: str):
     if missing:
         return _oauth_config_error(missing)
 
+    body = request.get_json(silent=True) or {}
+    return_to = body.get("return_to")
+    if return_to and not origin_allowed(return_to):
+        return jsonify({
+            "error": "invalid_return_to",
+            "message": "return_to origin is not allowed.",
+        }), 400
+
     # Incremental authorization: request ONLY this service's scopes.
     url, _ = gauth.build_authorization_url(
         flow=gauth.FLOW_CONNECT,
@@ -69,6 +78,7 @@ def connect(service: str):
         user_id=str(g.current_user.id),
         service=service,
         login_hint=g.current_user.email,
+        return_to=return_to,
     )
     return jsonify({"requires_oauth": True, "authorization_url": url})
 
