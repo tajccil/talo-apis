@@ -1,0 +1,7 @@
+# Caddy automatically provisions and renews a Let's Encrypt TLS certificate
+# for $DOMAIN, then reverse-proxies everything to the frontend container,
+# which serves the SPA and proxies /api to the backend (same-origin).
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy frontend:80
+}

@@ -1,0 +1,71 @@
+# Production stack for the Google Automation Hub.
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Everything is served same-origin behind Caddy on https://${DOMAIN}:
+#   browser ──HTTPS──▶ caddy ──▶ frontend (nginx, SPA + /api proxy) ──▶ backend ──▶ db
+#
+# Prerequisites on the server BEFORE first boot:
+#   1. DNS: an A/AAAA record for ${DOMAIN} pointing at this server's public IP.
+#   2. Ports 80 and 443 open to the internet (Caddy needs 80 for the ACME challenge).
+#   3. Fill the production variables in the repo-root .env  (see .env.example, "Production deployment" section).
+#   4. Fill secrets in backend/.env  (see backend/.env.example).
+#   5. Register https://${DOMAIN}/api/google/oauth/callback as an Authorized
+#      redirect URI in the Google Cloud OAuth client.
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in the repo-root .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    # These override whatever is in backend/.env so production never points at localhost.
+    environment:
+      MONGODB_URI: mongodb://${MONGO_USER:?set MONGO_USER}:${MONGO_PASSWORD:?set MONGO_PASSWORD}@db:27017/automation_hub?authSource=admin
+      FRONTEND_URL: https://${DOMAIN}
+      GOOGLE_ALLOWED_ORIGINS: https://${DOMAIN}
+      GOOGLE_OAUTH_REDIRECT_URI: https://${DOMAIN}/api/google/oauth/callback
+      SESSION_COOKIE_SECURE: "true"
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:?set MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?set MONGO_PASSWORD}
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "-u", "${MONGO_USER}", "-p", "${MONGO_PASSWORD}", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mongodata:
+  caddy_data:
+  caddy_config:

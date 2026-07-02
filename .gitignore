@@ -60,6 +60,9 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Claude Code local tooling config (machine-specific: permissions, hooks)
+.claude/
+
 # Docker local overrides
 docker-compose.override.yml
 
