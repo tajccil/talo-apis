@@ -58,7 +58,7 @@ entry (Claude Desktop / generic MCP config):
       "env": {
         "GOOGLE_MCP_ENABLED": "true",
         "GAH_SESSION_TOKEN": "<jwt>",
-        "DATABASE_URL": "postgresql+psycopg2://...",
+        "MONGODB_URI": "mongodb://localhost:27017/automation_hub",
         "GOOGLE_OAUTH_CLIENT_ID": "...",
         "GOOGLE_OAUTH_CLIENT_SECRET": "...",
         "GOOGLE_TOKEN_ENCRYPTION_KEY": "...",

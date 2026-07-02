@@ -47,7 +47,7 @@ This backend is a Google Automation Hub. It lets signed-in users:
 
 | Environment | Frontend | Backend |
 |---|---|---|
-| Development | `http://localhost:5173` | `http://localhost:5000` |
+| Development | `http://localhost:8080` | `http://localhost:5000` |
 
 **The easy way (recommended for development):** Use Vite's built-in proxy so
 all `/api/*` calls are forwarded automatically and cookies work without CORS
@@ -61,7 +61,7 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   server: {
-    port: 5173,
+    port: 8080,
     proxy: {
       "/api": {
         target: "http://localhost:5000",

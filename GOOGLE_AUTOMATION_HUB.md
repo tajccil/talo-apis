@@ -15,7 +15,7 @@ pre-existing TypeScript Calendar MCP server, which is left fully intact.
 **Framework / stack actually found (the prompt's "expected" stack was NOT present):**
 - The repo root was a **Node.js + TypeScript** project: a single-user **Google
   Calendar MCP server** (`@modelcontextprotocol/sdk`, `googleapis`, `zod`, `tsx`).
-- **No** React/Vite frontend, **no** Flask, **no** PostgreSQL, **no** JWT, **no**
+- **No** React/Vite frontend, **no** Flask, **no** MongoDB, **no** JWT, **no**
   Docker, **no** Socket.IO. None of those existed.
 - **Existing authentication:** a one-time CLI OAuth helper (`scripts/google-oauth.ts`)
   that stored a **single user's** Calendar token in `data/google-token.json`. Single
@@ -53,9 +53,9 @@ extended (Python/venv/frontend ignores; existing rules preserved).
 ```
 app/__init__.py                      app factory, blueprint + error-handler wiring, /api/health
 app/config.py                        env-driven config (+ TestConfig)
-app/extensions.py                    db, migrate, cors, limiter singletons
+app/extensions.py                    db (MongoEngine), cors, limiter singletons
 app/models/                          user, connected_account, automation_workflow,
-                                     automation_run, audit_log, GUID/JSON portable types
+                                     automation_run, audit_log (MongoEngine documents)
 app/integrations/core/               crypto, scope_registry, token_manager,
                                      base_connector, permission_policy, audit_service
 app/integrations/google/             auth (OAuth+PKCE), gmail/contacts/calendar/tasks/
@@ -65,7 +65,6 @@ app/automation/                      tool_registry, intent_router, execution_pol
 app/auth/                            session (JWT cookie), routes (sign-in + OAuth callback)
 app/api/                             connections, automation, audit, maps blueprints
 app/mcp/                             server.py + tools/ + README (feature-flagged)
-migrations/                          alembic.ini, env.py, versions/0001_initial.py
 wsgi.py, conftest.py, pytest.ini, requirements.txt
 tests/                               8 test modules (38 tests)
 Dockerfile, entrypoint.sh, .dockerignore, .env.example
@@ -88,19 +87,18 @@ Dockerfile, nginx.conf, .dockerignore, .env.example
 
 ---
 
-## 3. Database migrations added
+## 3. Data model (MongoDB collections)
 
-`backend/migrations/versions/0001_initial.py` creates 5 tables:
+MongoEngine maps each document to a collection. Collections are created
+automatically on first write, so there are **no migrations to run**:
 
-| Table | Purpose | Key columns |
+| Collection | Purpose | Key fields |
 |---|---|---|
 | `users` | app users (no passwords) | `google_subject_id`, `email`, `display_name`, `avatar_url`, `last_login_at` |
 | `connected_accounts` | per-user OAuth grant | `provider`, `provider_account_id`, `granted_scopes`, `connection_status`, **`encrypted_refresh_token`**, `token_expiry` |
 | `automation_workflows` | saved automations | `name`, `natural_language_goal`, `enabled`, `trigger_type`, `trigger_config`, `action_config` |
 | `automation_runs` | run history | `status`, `input_summary`, `output_summary`, `error_message` |
 | `audit_logs` | redacted action trail | `action_name`, `connector`, `request_summary`, `result_summary`, `confirmation_required`, `confirmed_by_user` |
-
-Apply with `flask --app wsgi db upgrade` (the Docker entrypoint runs this automatically).
 
 ---
 
@@ -184,7 +182,7 @@ trusts a client-supplied redirect.
 
 See `backend/.env.example` (copy to `backend/.env`). Required to boot fully:
 `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`,
-`GOOGLE_TOKEN_ENCRYPTION_KEY`. Plus: `DATABASE_URL`, `SECRET_KEY`, `APP_JWT_SECRET`,
+`GOOGLE_TOKEN_ENCRYPTION_KEY`. Plus: `MONGODB_URI`, `SECRET_KEY`, `APP_JWT_SECRET`,
 `GOOGLE_MAPS_API_KEY`, `GOOGLE_APP_NAME`, `GOOGLE_ALLOWED_ORIGINS`,
 `GOOGLE_AUTOMATION_ENABLED`, `GOOGLE_MCP_ENABLED`, `FRONTEND_URL`, cookie + rate-limit
 settings. `/api/health` reports any missing required value.
@@ -235,7 +233,7 @@ settings. `/api/health` reports any missing required value.
 
 ## 11. Tests run and results
 
-Framework: **pytest** (38 tests, SQLite in-memory, Google APIs mocked).
+Framework: **pytest** (38 tests, mongomock in-memory, Google APIs mocked).
 
 ```
 $ cd backend && python -m pytest
@@ -285,7 +283,7 @@ returns scoped URL, per-service & full disconnect cleanup, auth required, health
 
 **Database (local, via Docker):**
 ```bash
-docker run --name gah-db -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=automation_hub -p 5432:5432 -d postgres:16-alpine
+docker run --name gah-db -p 27017:27017 -d mongo:7
 ```
 
 **Backend:**
@@ -295,7 +293,6 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # then fill in Google credentials + keys
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"   # -> GOOGLE_TOKEN_ENCRYPTION_KEY
-flask --app wsgi db upgrade   # create tables
 flask --app wsgi run -p 5000  # dev server  (or: gunicorn -b 0.0.0.0:5000 wsgi:app)
 ```
 
@@ -303,7 +300,7 @@ flask --app wsgi run -p 5000  # dev server  (or: gunicorn -b 0.0.0.0:5000 wsgi:a
 ```bash
 cd frontend
 npm install
-npm run dev                   # http://localhost:5173 (proxies /api -> :5000)
+npm run dev                   # http://localhost:8080 (proxies /api -> :5000)
 ```
 
 **Tests:**
@@ -314,7 +311,7 @@ cd backend && python -m pytest
 **Everything via Docker (db + backend + frontend):**
 ```bash
 cp backend/.env.example backend/.env   # fill it in
-docker compose up --build              # frontend :8080, backend :5000, db :5432
+docker compose up --build              # frontend :8080, backend :5000, db :27017
 ```
 
 **Optional MCP server:** see `backend/app/mcp/README.md`

@@ -93,9 +93,8 @@ backend/
     integrations/
       core/                permissions, token manager, crypto, audit helpers
       google/              Gmail, Contacts, Calendar, Tasks, Meet, Maps, Weather
-    models/                SQLAlchemy models
+    models/                MongoEngine documents
     mcp/                   optional backend MCP interface
-  migrations/              Alembic migrations
   requirements.txt
   .env.example
 
@@ -142,10 +141,10 @@ Put that value in:
 GOOGLE_TOKEN_ENCRYPTION_KEY=...
 ```
 
-For a simple local SQLite database, you can use:
+The app stores data in MongoDB. Point it at your local MongoDB instance:
 
 ```env
-DATABASE_URL=sqlite:////home/rizwan/mcp/backend/automation_hub.db
+MONGODB_URI=mongodb://localhost:27017/automation_hub
 ```
 
 ### 3. Configure Google OAuth
@@ -169,8 +168,8 @@ Add these to `backend/.env`:
 GOOGLE_OAUTH_CLIENT_ID=...
 GOOGLE_OAUTH_CLIENT_SECRET=...
 GOOGLE_OAUTH_REDIRECT_URI=http://localhost:5000/api/google/oauth/callback
-FRONTEND_URL=http://localhost:5173
-GOOGLE_ALLOWED_ORIGINS=http://localhost:5173
+FRONTEND_URL=http://localhost:8080
+GOOGLE_ALLOWED_ORIGINS=http://localhost:8080
 ```
 
 ### 4. Enable Google APIs
@@ -216,12 +215,17 @@ DEFAULT_TIMEZONE=Asia/Kolkata
 
 The Gemini key stays on the backend and is never sent to the browser.
 
-### 7. Run database migrations
+### 7. Start MongoDB
+
+The backend stores data in MongoDB. Make sure a MongoDB instance is running and
+reachable at the `MONGODB_URI` you set above. For a quick local instance:
 
 ```bash
-cd backend
-../venv/bin/flask --app wsgi db upgrade
+docker run -d --name automation-hub-db -p 27017:27017 mongo:7
 ```
+
+MongoDB is schema-less, so there are no migrations to run — collections are
+created automatically on first write.
 
 ### 8. Start the backend
 
@@ -249,10 +253,11 @@ npm run dev
 Open:
 
 ```text
-http://localhost:5173
+http://localhost:8080
 ```
 
-The Vite dev server proxies `/api` to the backend on port `5000`.
+The Vite dev server runs on port `8080` and proxies `/api` to the backend on
+port `5000`.
 
 ## Docker Compose
 
@@ -266,7 +271,7 @@ Ports:
 
 - Backend: `http://localhost:5000`
 - Frontend: `http://localhost:8080`
-- Postgres: `localhost:5432`
+- MongoDB: `localhost:27017`
 
 When using Docker, put the backend settings in `backend/.env`.
 
@@ -423,7 +428,7 @@ The repo `.gitignore` excludes:
 
 - `.env` files
 - Google OAuth credentials and tokens
-- local SQLite databases
+- local database files
 - `node_modules`
 - build outputs
 - Python virtualenvs and caches
