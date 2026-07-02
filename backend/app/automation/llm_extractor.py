@@ -79,9 +79,49 @@ _EXTRACT_SYSTEM = (
 )
 
 
+_ASK_SYSTEM = (
+    "You are the voice of an automation assistant that is collecting the details it "
+    "needs before it runs an action for the user. You are given the intent, the "
+    "details already collected, and the details still missing. Write ONE short, "
+    "friendly, natural follow-up question that asks the user for the missing "
+    "detail(s) — and nothing else.\n"
+    "Rules:\n"
+    '- Respond with JSON ONLY, shaped exactly as: {"question": "<your question>"}.\n'
+    "- Ask only for what is missing; never re-ask a detail that is already collected.\n"
+    "- If several details are missing, ask for them together in one concise sentence.\n"
+    "- Sound conversational and specific to the intent. Do NOT mention internal field "
+    "names, JSON, or the word 'field'. Keep it to a single sentence."
+)
+
+
 def is_enabled(config) -> bool:
     """True only when the feature flag is on AND a Gemini key is configured."""
     return bool(config.get("LLM_ASSIST_ENABLED") and config.get("GEMINI_API_KEY"))
+
+
+def phrase_question(config, intent: str, missing: list[dict], collected: dict,
+                    message: str) -> str | None:
+    """Ask Gemini to phrase ONE natural follow-up question for the missing details.
+
+    ``missing`` is the list of still-missing question descriptors (each with a
+    ``field`` and its default ``question`` text). Returns the question string, or
+    ``None`` on any failure — the caller then falls back to the deterministic
+    template questions, so the flow never breaks.
+    """
+    if not is_enabled(config) or not missing:
+        return None
+    prompt = (
+        f"{_now_context(config)}\n\n"
+        f"Intent: {intent}\n"
+        f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
+        f"Still missing (JSON): {json.dumps(missing, ensure_ascii=False)}\n\n"
+        f"User's latest message: {message}"
+    )
+    parsed = _post_json(config, _ASK_SYSTEM, prompt)
+    if not parsed:
+        return None
+    question = parsed.get("question")
+    return question.strip() if isinstance(question, str) and question.strip() else None
 
 
 def _post_json(config, system: str, prompt: str) -> dict | None:

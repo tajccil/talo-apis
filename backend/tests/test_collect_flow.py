@@ -190,8 +190,44 @@ def test_email_flow_collects_remaining_fields(client, make_user, auth_headers):
     assert r2["complete"] is False  # subject + body still needed
 
 
-def test_no_match_returns_friendly_message(client, make_user, auth_headers):
+def test_offtopic_message_refuses_and_lists_capabilities(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    r = _collect(client, headers, "asdkfjhasdkjfh qwpoeiu")
+    r = _collect(client, headers, "what is the capital of France?")
     assert r["matched"] is False
-    assert "couldn't match" in r["message"].lower()
+    assert r["reply"] == "offtopic"
+    # Friendly refusal that then says what the assistant can actually do.
+    assert "can't help" in r["message"].lower()
+    assert "calendar events" in r["message"].lower()
+
+
+def test_greeting_gets_a_conversational_reply(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    for greeting in ("hi", "hello", "hey there", "good morning"):
+        r = _collect(client, headers, greeting)
+        assert r["matched"] is False, greeting
+        assert r["reply"] == "greeting", greeting
+        assert "couldn't match" not in r["message"].lower(), greeting
+
+
+def test_capability_question_describes_what_it_can_do(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    for q in ("what can you do?", "who are you", "help"):
+        r = _collect(client, headers, q)
+        assert r["matched"] is False, q
+        assert r["reply"] == "capabilities", q
+        assert "calendar events" in r["message"].lower(), q
+
+
+def test_unconfigured_feature_returns_friendly_unavailable(
+    client, app, make_user, auth_headers, monkeypatch
+):
+    # With no Maps/Weather API key, a weather ask must not collect details or
+    # blow up at execution — it returns a friendly "not set up" note instead.
+    monkeypatch.setitem(app.config, "GOOGLE_MAPS_API_KEY", "")
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "what's the weather in Bengaluru?")
+    assert r["matched"] is False
+    assert r["reply"] == "unavailable"
+    assert "not configured" not in r["message"].lower()
+    assert "aren't set up" in r["message"].lower()
+    assert "calendar" in r["message"].lower()  # suggests what still works

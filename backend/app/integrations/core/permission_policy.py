@@ -59,6 +59,22 @@ def get_connected_account(user, provider: str = "google") -> ConnectedAccount | 
     return ConnectedAccount.objects(user_id=str(user.id), provider=provider).first()
 
 
+def service_available(config, service_key: str) -> bool:
+    """Whether the service is usable on the *server* at all (config-wise).
+
+    For API-key services (Maps/Weather) this is False when the configured key is
+    missing — unlike :func:`has_service`, which only reflects per-user OAuth and
+    always returns True for non-OAuth services. Callers use this to fail early
+    with a friendly message instead of surfacing a raw "not configured" error.
+    """
+    svc = scope_registry.get_service(service_key)
+    if svc is None:
+        return False
+    if svc.api_key_env:
+        return bool(config.get(svc.api_key_env))
+    return True  # OAuth availability is per-user; see has_service()
+
+
 def has_service(user, service_key: str) -> bool:
     svc = scope_registry.get_service(service_key)
     if svc is None:

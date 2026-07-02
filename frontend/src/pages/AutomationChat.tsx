@@ -14,8 +14,8 @@ const EXAMPLES = [
 
 const GREETING =
   "Hi! Tell me what you'd like to automate — like \"what do I have today\", " +
-  "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then show you " +
-  "exactly what will run before anything happens.";
+  "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then run it " +
+  "and show you what happened. Keep typing to refine the same request.";
 
 interface Question {
   field: string;
@@ -29,6 +29,8 @@ interface Question {
 // One backend turn of the requirement-collection flow.
 interface CollectResponse {
   matched: boolean;
+  // When unmatched: how the message was classified (greeting/thanks/…/offtopic).
+  reply?: string;
   message?: string;
   intent?: string;
   action?: string;
@@ -40,23 +42,21 @@ interface CollectResponse {
   complete?: boolean;
   missing_fields?: string[];
   questions?: Question[];
+  ask?: string | null; // Gemini-phrased follow-up question (falls back to `questions`)
   payload?: Record<string, unknown>;
   state?: unknown;
 }
 
 // A single bubble in the visible transcript. `flow` carries the backend turn for
-// interactive bubbles (collecting / confirm); only the last bubble is actionable.
+// the collecting bubble; only the last bubble is actionable.
 type ChatMessage =
   | { role: "user"; kind: "text"; text: string }
   | { role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err" }
   | { role: "assistant"; kind: "collecting"; flow: CollectResponse }
-  | { role: "assistant"; kind: "confirm"; flow: CollectResponse; decided?: "run" | "cancel" }
   | { role: "assistant"; kind: "result"; text: string; result?: unknown };
 
 const prettyIntent = (intent?: string) =>
   (intent || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-
-const isEmpty = (o?: Record<string, unknown>) => !o || Object.keys(o).length === 0;
 
 // A Google Calendar event start/end is { dateTime, timeZone } or { date } (all-day).
 interface CalendarEvent {
@@ -82,6 +82,86 @@ const formatEventWhen = (e: CalendarEvent): string => {
   return d.toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
 };
 
+// A Gmail search/unread result: { query, count, messages: [...] }.
+interface MailMessage {
+  id?: string;
+  from?: string;
+  to?: string;
+  subject?: string;
+  snippet?: string;
+  date?: string;
+}
+
+const messagesFrom = (result: unknown): MailMessage[] | null => {
+  const messages = (result as { messages?: unknown })?.messages;
+  return Array.isArray(messages) ? (messages as MailMessage[]) : null;
+};
+
+// "Alice Doe <a@x.com>" -> "Alice Doe"; a bare address stays as-is.
+const fromName = (from?: string): string => {
+  if (!from) return "(unknown sender)";
+  const m = from.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+  return (m?.[1]?.trim() || m?.[2]?.trim() || from.trim());
+};
+
+// A short, locale-friendly date from an RFC-2822 email date header.
+const fmtMailDate = (raw?: string): string => {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+};
+
+// Human-readable "when" from a compiled payload's start/end ISO strings.
+function fmtWhen(startISO?: string, endISO?: string): string {
+  if (!startISO) return "";
+  const s = new Date(startISO);
+  if (Number.isNaN(s.getTime())) return String(startISO);
+  const day = s.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+  const st = s.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (endISO) {
+    const e = new Date(endISO);
+    if (!Number.isNaN(e.getTime())) {
+      const et = e.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      return `${day}, ${st}–${et}`;
+    }
+  }
+  return `${day}, ${st}`;
+}
+
+const quote = (s: unknown) => (s ? `“${s}”` : "(untitled)");
+const toList = (to: unknown) => (Array.isArray(to) ? to.join(", ") : to ? String(to) : "");
+
+// Plain-language description of what a completed write action just did — built
+// from the intent + compiled payload, so no raw JSON is ever shown.
+function describeAction(intent: string | undefined, payload?: Record<string, unknown>): string {
+  const p = (payload || {}) as Record<string, any>;
+  const when = fmtWhen(p.start, p.end);
+  const whenSuffix = when ? ` for ${when}` : "";
+  switch (intent) {
+    case "create_calendar_event":
+      return `Created the calendar event ${quote(p.title)}${whenSuffix}.`;
+    case "create_meeting": {
+      const who = Array.isArray(p.attendees) && p.attendees.length ? ` with ${p.attendees.join(", ")}` : "";
+      return `Set up the Google Meet ${quote(p.title)}${whenSuffix}${who}.`;
+    }
+    case "send_email": {
+      const to = toList(p.to);
+      return `Sent your email${to ? ` to ${to}` : ""}${p.subject ? ` — “${p.subject}”` : ""}.`;
+    }
+    case "create_draft": {
+      const to = toList(p.to);
+      return `Saved a draft${to ? ` to ${to}` : ""}${p.subject ? ` — “${p.subject}”` : ""}.`;
+    }
+    case "create_task":
+      return `Added the task ${quote(p.title)}.`;
+    case "create_contact":
+      return `Saved ${p.given_name || "the contact"}${p.email ? ` (${p.email})` : ""} to your contacts.`;
+    default:
+      return `Done — ${prettyIntent(intent)}.`;
+  }
+}
+
 // A plain-text rendering of an assistant bubble, for read-aloud (TTS).
 function speakableText(m: ChatMessage): string {
   if (m.role !== "assistant") return "";
@@ -89,9 +169,7 @@ function speakableText(m: ChatMessage): string {
     case "text":
       return m.text;
     case "collecting":
-      return (m.flow.questions || []).map((q) => q.question).join(" ");
-    case "confirm":
-      return `Here's what will run: ${prettyIntent(m.flow.intent)}. Review the details, then tap Run to confirm, or Cancel.`;
+      return m.flow.ask || (m.flow.questions || []).map((q) => q.question).join(" ");
     case "result": {
       const events = eventsFrom(m.result);
       if (events) {
@@ -101,6 +179,15 @@ function speakableText(m: ChatMessage): string {
           .map((e) => `${e.summary || "untitled"} at ${formatEventWhen(e)}`)
           .join("; ");
         return `${m.text} You have ${events.length} ${events.length === 1 ? "event" : "events"}: ${list}.`;
+      }
+      const messages = messagesFrom(m.result);
+      if (messages) {
+        if (messages.length === 0) return "You have no matching emails.";
+        const list = messages
+          .slice(0, 5)
+          .map((e) => `${e.subject || "no subject"} from ${fromName(e.from)}`)
+          .join("; ");
+        return `${m.text} You have ${messages.length} ${messages.length === 1 ? "email" : "emails"}: ${list}.`;
       }
       return m.text;
     }
@@ -119,6 +206,10 @@ export default function AutomationChat() {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const spokenRef = useRef(-1); // index of the last assistant bubble read aloud
+  // The single result bubble for the current automation. When the user re-prompts
+  // to refine, we drop this one and append the updated result so it "changes in
+  // place" at the tail instead of stacking a new card each turn.
+  const activeResultRef = useRef<ChatMessage | null>(null);
 
   const push = (m: ChatMessage) => setMessages((prev) => [...prev, m]);
 
@@ -181,19 +272,34 @@ export default function AutomationChat() {
     stopSpeaking();
     dictation.stop();
     spokenRef.current = -1;
+    activeResultRef.current = null;
     setMessages([]);
     setFlow(null);
     setInput("");
     setBusy(false);
   }
 
-  // Send one user message. It's a reply when a flow is mid-collection, otherwise
-  // it starts a fresh request. The backend echoes `state` we pass back each turn.
+  // Append the result, or — when refining an already-run automation — replace the
+  // previous result bubble so a single, evolving result stays at the tail.
+  function commitResult(msg: ChatMessage, refining: boolean) {
+    setMessages((prev) => {
+      const base = refining && activeResultRef.current
+        ? prev.filter((m) => m !== activeResultRef.current)
+        : prev;
+      activeResultRef.current = msg;
+      return [...base, msg];
+    });
+  }
+
+  // Send one user message. It continues/refines the current request when a flow is
+  // active (the backend merges it into the same collected state), otherwise starts
+  // fresh. Once the request is complete it runs immediately — no approval step.
   async function send(textArg?: string) {
     const text = (textArg ?? input).trim();
     if (!text || busy) return;
 
-    const collecting = flow && flow.matched && !flow.complete;
+    const carryState = flow && flow.matched ? flow!.state : null;
+    const refining = !!(flow && flow.matched && flow.complete);
     push({ role: "user", kind: "text", text });
     setInput("");
     setBusy(true);
@@ -201,21 +307,56 @@ export default function AutomationChat() {
     try {
       const data = await api.post<CollectResponse>("/api/automation/collect", {
         message: text,
-        state: collecting ? flow!.state : null,
+        state: carryState,
       });
 
       if (!data.matched) {
+        // Not an automation: the backend classifies it as small talk (greeting,
+        // thanks, "what can you do") or an off-topic ask, and always returns a
+        // friendly reply — so render it as a normal bubble, not a warning.
         setFlow(null);
-        push({ role: "assistant", kind: "text", tone: "warn", text: data.message || "I couldn't match that to an automation." });
-      } else if (!data.complete) {
+        activeResultRef.current = null;
+        push({ role: "assistant", kind: "text", text: data.message || "I couldn't match that to an automation." });
+        return;
+      }
+
+      if (!data.complete) {
         setFlow(data);
         push({ role: "assistant", kind: "collecting", flow: data });
-      } else {
-        setFlow(data);
-        push({ role: "assistant", kind: "confirm", flow: data });
+        return;
       }
+
+      // Complete. A write needs a connected Google account before it can run.
+      if (data.connected === false) {
+        setFlow(data);
+        push({
+          role: "assistant",
+          kind: "text",
+          tone: "warn",
+          text: "This needs a connected Google account — open the Dashboard to connect it, then try again.",
+        });
+        return;
+      }
+
+      // Auto-run immediately: read via /execute, write via /approve.
+      setFlow(data);
+      const isWrite = data.mode === "write";
+      const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
+      const outcome = await api.post<{ result?: unknown }>(path, {
+        tool: data.tool,
+        params: data.payload,
+      });
+      commitResult(
+        {
+          role: "assistant",
+          kind: "result",
+          text: isWrite ? describeAction(data.intent, data.payload) : "Here's what I found.",
+          // Writes show only the plain-language line; reads show their data.
+          result: isWrite ? undefined : outcome.result,
+        },
+        refining,
+      );
     } catch (e: any) {
-      setFlow(null);
       push({
         role: "assistant",
         kind: "text",
@@ -225,47 +366,6 @@ export default function AutomationChat() {
     } finally {
       setBusy(false);
     }
-  }
-
-  // Run the action behind the latest confirm card (read = execute, write = approve).
-  async function run(confirmFlow: CollectResponse, index: number) {
-    if (busy) return;
-    setBusy(true);
-    setMessages((prev) =>
-      prev.map((m, i) => (i === index && m.kind === "confirm" ? { ...m, decided: "run" as const } : m)),
-    );
-    try {
-      const path = confirmFlow.mode === "write" ? "/api/automation/approve" : "/api/automation/execute";
-      const data = await api.post<{ result?: unknown }>(path, {
-        tool: confirmFlow.tool,
-        params: confirmFlow.payload,
-      });
-      setFlow(null);
-      push({
-        role: "assistant",
-        kind: "result",
-        text: confirmFlow.mode === "write" ? "Done — the action was completed." : "Here's what I found.",
-        result: data.result,
-      });
-    } catch (e: any) {
-      push({
-        role: "assistant",
-        kind: "text",
-        tone: "err",
-        text: e?.payload?.message || e?.message || "The action could not be completed.",
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function cancel(index: number) {
-    if (busy) return;
-    setFlow(null);
-    setMessages((prev) =>
-      prev.map((m, i) => (i === index && m.kind === "confirm" ? { ...m, decided: "cancel" as const } : m)),
-    );
-    push({ role: "assistant", kind: "text", text: "Okay, cancelled. What else can I help with?" });
   }
 
   function onKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -339,16 +439,6 @@ export default function AutomationChat() {
                     <CollectingCard flow={m.flow} active={isLast && !busy} onPick={send} />
                   )}
 
-                  {m.kind === "confirm" && (
-                    <ConfirmCard
-                      flow={m.flow}
-                      decided={m.decided}
-                      active={isLast && !busy && !m.decided}
-                      onRun={() => run(m.flow, i)}
-                      onCancel={() => cancel(i)}
-                    />
-                  )}
-
                   {m.kind === "result" && <ResultCard text={m.text} result={m.result} />}
                 </div>
               </div>
@@ -416,28 +506,11 @@ function CollectingCard({
   onPick: (text: string) => void;
 }) {
   const chips = flow.questions?.[0]?.suggestions ?? [];
+  // Prefer Gemini's natural phrasing; fall back to the deterministic questions.
+  const ask = flow.ask || (flow.questions || []).map((q) => q.question).join(" ");
   return (
     <div className="turn">
-      <div className="turn-head">
-        <span className="tag">{prettyIntent(flow.intent)}</span>
-      </div>
-
-      {!isEmpty(flow.collected) && (
-        <div className="collected">
-          <span className="collected-label">So far:</span>
-          {Object.entries(flow.collected!).map(([k, v]) => (
-            <span key={k} className="kv">
-              <b>{k}</b>: {Array.isArray(v) ? (v as unknown[]).join(", ") : String(v)}
-            </span>
-          ))}
-        </div>
-      )}
-
-      <ul className="questions">
-        {flow.questions?.map((q) => (
-          <li key={q.field}>{q.question}</li>
-        ))}
-      </ul>
+      <p className="ask">{ask}</p>
 
       {active && chips.length > 0 && (
         <div className="chip-row">
@@ -452,64 +525,9 @@ function CollectingCard({
   );
 }
 
-function ConfirmCard({
-  flow,
-  decided,
-  active,
-  onRun,
-  onCancel,
-}: {
-  flow: CollectResponse;
-  decided?: "run" | "cancel";
-  active: boolean;
-  onRun: () => void;
-  onCancel: () => void;
-}) {
-  const needsConnect = flow.connected === false;
-  return (
-    <div className="turn">
-      <div className="turn-head">
-        <span className="tag">{flow.mode === "write" ? "Needs approval" : "Read-only"}</span>
-      </div>
-      <p className="muted small">Nothing has run yet. Review, then Run it.</p>
-
-      <div className="kv-grid">
-        <div className="kv-row"><span>Action</span><code>{prettyIntent(flow.intent)}</code></div>
-        <div className="kv-row"><span>Tool</span><code>{flow.function || flow.tool}</code></div>
-      </div>
-
-      <div className="preview-block">
-        <div className="preview-title">Details</div>
-        <div className="preview"><pre className="json">{JSON.stringify(flow.payload, null, 2)}</pre></div>
-      </div>
-
-      {needsConnect && (
-        <p className="warn-text">
-          This needs a connected Google account.{" "}
-          <Link className="navlink" to="/dashboard">Connect it first</Link>, then Run.
-        </p>
-      )}
-
-      {decided === "cancel" ? (
-        <p className="muted small decided">Cancelled.</p>
-      ) : decided === "run" ? (
-        <p className="muted small decided">Running…</p>
-      ) : (
-        <div className="row btn-row">
-          <button className="btn primary" disabled={!active || needsConnect} onClick={onRun}>
-            Run
-          </button>
-          <button className="btn" disabled={!active} onClick={onCancel}>
-            Cancel
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function ResultCard({ text, result }: { text: string; result?: unknown }) {
   const events = eventsFrom(result);
+  const messages = messagesFrom(result);
   return (
     <div className="turn">
       <div className="banner ok small">{text}</div>
@@ -528,6 +546,23 @@ function ResultCard({ text, result }: { text: string; result?: unknown }) {
                     Join
                   </a>
                 )}
+              </li>
+            ))}
+          </ul>
+        )
+      ) : messages ? (
+        messages.length === 0 ? (
+          <p className="muted small">No emails matched.</p>
+        ) : (
+          <ul className="email-list">
+            {messages.map((mail, i) => (
+              <li key={mail.id || i} className="email-row">
+                <div className="email-line">
+                  <span className="email-from">{fromName(mail.from)}</span>
+                  <span className="email-date">{fmtMailDate(mail.date)}</span>
+                </div>
+                <div className="email-subject">{mail.subject || "(no subject)"}</div>
+                {mail.snippet && <div className="email-snippet">{mail.snippet}</div>}
               </li>
             ))}
           </ul>

@@ -26,13 +26,15 @@ try:
 except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
-from app.automation import intent_router, intent_schemas, llm_extractor, slot_filler, tool_registry
-from app.integrations.core import permission_policy as pp
-
-NO_MATCH = (
-    "I couldn't match that to an automation yet. Try naming what you'd like to do — "
-    'for example: "Add a calendar event", "Send an email", or "Find my unread emails".'
+from app.automation import (
+    intent_router,
+    intent_schemas,
+    llm_extractor,
+    slot_filler,
+    smalltalk,
+    tool_registry,
 )
+from app.integrations.core import permission_policy as pp
 
 
 def _now(config) -> datetime:
@@ -135,19 +137,32 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         tool = _detect_tool(config, message)
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
-            return {"matched": False, "message": NO_MATCH}
+            # No tool matched: answer greetings/thanks/"what can you do" like a
+            # normal chatbot, and refuse anything off-topic in a friendly way
+            # while pointing at what the assistant can actually do.
+            chat = smalltalk.reply(message)
+            return {"matched": False, "reply": chat["kind"], "message": chat["message"]}
         # Seed simple (non-calendar) intents from the rule-based router's
         # parameter extraction so first-message reads like "weather in Paris"
         # or "directions from A to B" work even without the LLM.
         if schema.extractor != "calendar":
             collected = _seed_from_router(message, tool, schema)
 
+    spec = tool_registry.get_spec(schema.tool)
+    connector_key = spec.connector_key if spec else None
+
+    # A matched tool whose server-side capability isn't configured (e.g. Maps or
+    # Weather with no GOOGLE_MAPS_API_KEY) can't run at all. Bail out here with a
+    # friendly note about what IS available, rather than collecting details for a
+    # dead end or surfacing a raw "not configured" error at execution time.
+    if connector_key and not pp.service_available(config, connector_key):
+        return {"matched": False, "reply": "unavailable",
+                "message": smalltalk.unavailable_reply(connector_key)}
+
     asked = list(state.get("asked") or [])
     updates = _extract(config, schema, collected, asked, message, now)
     collected = _merge(collected, updates)
 
-    spec = tool_registry.get_spec(schema.tool)
-    connector_key = spec.connector_key if spec else None
     base = {
         "matched": True,
         "intent": schema.intent,
@@ -162,10 +177,14 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
+        # Let Gemini phrase the follow-up question naturally when available; the
+        # deterministic `questions` array stays as the fallback + suggestion chips.
+        ask = llm_extractor.phrase_question(config, schema.intent, questions, collected, message)
         base.update({
             "complete": False,
             "missing_fields": [q["field"] for q in questions],
             "questions": questions,
+            "ask": ask,
             "state": {"intent": schema.intent, "collected": collected, "asked": next_asked},
         })
         return base

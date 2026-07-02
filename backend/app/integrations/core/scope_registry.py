@@ -28,6 +28,9 @@ class ServiceDefinition:
     scopes: list[str] = field(default_factory=list)
     google_apis: list[str] = field(default_factory=list)  # APIs to enable in Cloud Console
     notes: str = ""
+    # For non-OAuth services (Maps/Weather): the config/env var holding the
+    # server API key. When set but the key is empty, the service is unavailable.
+    api_key_env: str = ""
 
 
 # The connectable services shown as dashboard cards.
@@ -88,6 +91,7 @@ SERVICES: dict[str, ServiceDefinition] = {
         scopes=[],
         google_apis=["Places API (New)", "Routes API", "Geocoding API", "Maps JavaScript API"],
         notes="Maps Platform is API-key based and billed to you; it is NOT per-user OAuth data.",
+        api_key_env="GOOGLE_MAPS_API_KEY",
     ),
     "weather": ServiceDefinition(
         key="weather",
@@ -98,6 +102,7 @@ SERVICES: dict[str, ServiceDefinition] = {
         scopes=[],
         google_apis=["Weather API", "Places API (New)"],
         notes="Reuses the same GOOGLE_MAPS_API_KEY; enable the Weather API in the Cloud project.",
+        api_key_env="GOOGLE_MAPS_API_KEY",
     ),
 }
 
