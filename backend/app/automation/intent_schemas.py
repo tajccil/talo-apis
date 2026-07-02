@@ -319,6 +319,16 @@ _SCHEMAS: list[IntentSchema] = [
         intent="list_unread", tool="gmail_list_unread", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
+        # List Google Tasks. Defaults to the "@default" task list — no required
+        # input — so "what are my tasks" completes and runs straight away.
+        intent="list_tasks", tool="tasks_list_tasks", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="search_contacts", tool="contacts_search_contacts", mode="read",
+        fields=[Field("query", "Whose contact should I look up?", "text", "Alex")],
+        requirements=[Requirement("query", ("query",), "Whose contact should I look up?", "text", "Alex")],
+    ),
+    IntentSchema(
         intent="search_places", tool="maps_search_places", mode="read",
         fields=[Field("query", "What place or type of place should I search for?", "text", "cafes near me")],
         requirements=[Requirement("query", ("query",), "What place or type of place should I search for?", "text", "cafes near me")],

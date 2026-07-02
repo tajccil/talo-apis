@@ -231,3 +231,50 @@ def test_unconfigured_feature_returns_friendly_unavailable(
     assert "not configured" not in r["message"].lower()
     assert "aren't set up" in r["message"].lower()
     assert "calendar" in r["message"].lower()  # suggests what still works
+
+
+def test_new_message_after_completed_read_is_not_stuck_on_old_intent(
+    client, make_user, auth_headers
+):
+    # A finished request (a calendar read completes from the first message) must
+    # not swallow the next, unrelated message when its state is carried forward.
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "what do I have on my calendar today")
+    assert r1["matched"] is True and r1["complete"] is True
+    assert r1["intent"] == "list_events"
+
+    # A capability question carrying the completed state -> conversational reply,
+    # NOT another calendar read.
+    r2 = _collect(client, headers, "what are you", r1["state"])
+    assert r2["matched"] is False
+    assert r2["reply"] == "capabilities"
+
+    # A brand-new request carrying the same completed state -> switches intent.
+    r3 = _collect(
+        client, headers, "add a calendar event called standup tomorrow at 9 am", r1["state"]
+    )
+    assert r3["matched"] is True
+    assert r3["intent"] == "create_calendar_event"
+
+
+def test_list_tasks_is_recognized_and_completes(client, make_user, auth_headers):
+    # Regression: "what are my tasks" used to be refused as off-topic because the
+    # tasks_list_tasks tool had no intent schema. It must now resolve and complete.
+    headers = auth_headers(make_user())
+    for m in ("what are my tasks", "list my tasks", "show my tasks"):
+        r = _collect(client, headers, m)
+        assert r["matched"] is True, m
+        assert r["intent"] == "list_tasks", m
+        assert r["complete"] is True, m
+        assert r["mode"] == "read", m
+
+
+def test_mid_collection_answer_still_continues_same_intent(client, make_user, auth_headers):
+    # Guard the "don't re-classify while collecting" rule: an incomplete request's
+    # follow-up is treated as an answer, not a new intent.
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add a calendar event")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+    r2 = _collect(client, headers, "team lunch", r1["state"])  # supplies the title
+    assert r2["intent"] == "create_calendar_event"
+    assert r2["collected"].get("title") == "Team lunch"  # slot filler capitalizes

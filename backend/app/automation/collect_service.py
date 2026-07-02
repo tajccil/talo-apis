@@ -128,12 +128,21 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     now = now or _now(config)
     state = state or {}
 
-    schema = None
-    collected: dict = {}
-    if state.get("intent"):
-        schema = intent_schemas.for_intent(state["intent"])
-        collected = dict(state.get("collected") or {})
-    if schema is None:
+    # Was a previous request still being collected? Only an *unfinished* request
+    # stays locked to its intent — a finished one (e.g. a mail fetch that already
+    # ran) must not swallow the next, unrelated message.
+    carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
+    carried_collected = dict(state.get("collected") or {})
+    carried_complete = bool(carried_schema and carried_schema.is_complete(carried_collected))
+
+    if carried_schema and not carried_complete:
+        # Mid-collection: this message answers the pending question, so keep the
+        # same intent. (We deliberately don't re-classify here — a short slot
+        # answer like a title "hi team" must not be mistaken for a new request.)
+        schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
+    else:
+        # Fresh, or the carried request already completed: re-read the message so
+        # a new request switches intent and small talk gets a conversational reply.
         tool = _detect_tool(config, message)
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
@@ -142,11 +151,17 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
             # while pointing at what the assistant can actually do.
             chat = smalltalk.reply(message)
             return {"matched": False, "reply": chat["kind"], "message": chat["message"]}
-        # Seed simple (non-calendar) intents from the rule-based router's
-        # parameter extraction so first-message reads like "weather in Paris"
-        # or "directions from A to B" work even without the LLM.
-        if schema.extractor != "calendar":
-            collected = _seed_from_router(message, tool, schema)
+        same_intent = carried_schema is not None and schema.intent == carried_schema.intent
+        if same_intent:
+            # A genuine refinement of the same completed request ("only unread").
+            collected, asked = carried_collected, list(state.get("asked") or [])
+        else:
+            # A different request: start clean. Seed simple (non-calendar) intents
+            # from the rule-based router so first reads like "weather in Paris" or
+            # "directions from A to B" work even without the LLM.
+            collected, asked = {}, []
+            if schema.extractor != "calendar":
+                collected = _seed_from_router(message, tool, schema)
 
     spec = tool_registry.get_spec(schema.tool)
     connector_key = spec.connector_key if spec else None
@@ -159,7 +174,6 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         return {"matched": False, "reply": "unavailable",
                 "message": smalltalk.unavailable_reply(connector_key)}
 
-    asked = list(state.get("asked") or [])
     updates = _extract(config, schema, collected, asked, message, now)
     collected = _merge(collected, updates)
 
