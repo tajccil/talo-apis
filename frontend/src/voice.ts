@@ -26,17 +26,32 @@ export type DictationError = "not-allowed" | "no-speech" | "audio-capture" | "ot
 export function useDictation(
   onResult: (text: string) => void,
   onError?: (err: DictationError) => void,
+  onFinal?: (text: string) => void,
   lang = "en-US",
+  // How long to keep listening through silence before finalising. Gives the
+  // user room to pause and think mid-sentence without being cut off.
+  silenceMs = 3000,
 ) {
   const [listening, setListening] = useState(false);
   const recRef = useRef<any>(null);
+  const silenceRef = useRef<any>(null); // pending "stop after silence" timer
   // Keep latest callbacks without re-creating start().
   const resultCb = useRef(onResult);
   const errorCb = useRef(onError);
+  const finalCb = useRef(onFinal);
   resultCb.current = onResult;
   errorCb.current = onError;
+  finalCb.current = onFinal;
+
+  const clearSilence = () => {
+    if (silenceRef.current) {
+      clearTimeout(silenceRef.current);
+      silenceRef.current = null;
+    }
+  };
 
   const stop = useCallback(() => {
+    clearSilence();
     try {
       recRef.current?.stop();
     } catch {
@@ -49,15 +64,41 @@ export function useDictation(
     const rec = new SpeechRecognitionImpl();
     rec.lang = lang;
     rec.interimResults = true;
-    rec.continuous = false;
+    // Stay listening across short pauses; WE decide when to stop (after
+    // `silenceMs` of quiet), so a mid-sentence pause doesn't cut the user off.
+    rec.continuous = true;
     rec.maxAlternatives = 1;
 
+    // The best transcript so far, delivered once (on end) so we don't send a
+    // half-finished sentence when the user is only pausing.
+    let latest = "";
+    const armSilence = () => {
+      clearSilence();
+      silenceRef.current = setTimeout(() => {
+        try {
+          rec.stop(); // → onend, which delivers `latest` to onFinal
+        } catch {
+          /* ignore */
+        }
+      }, silenceMs);
+    };
+
     rec.onresult = (e: any) => {
-      const text = Array.from(e.results)
-        .map((r: any) => r[0]?.transcript ?? "")
-        .join("")
-        .trim();
-      if (text) resultCb.current(text);
+      // Accumulate finalised segments + the current interim tail so the caller
+      // can show live text; reset the silence countdown on every bit of speech.
+      let finalText = "";
+      let interim = "";
+      for (const r of Array.from(e.results) as any[]) {
+        const t = r[0]?.transcript ?? "";
+        if (r.isFinal) finalText += t;
+        else interim += t;
+      }
+      const live = (finalText + interim).trim();
+      if (live) {
+        latest = live;
+        resultCb.current(live);
+      }
+      armSilence();
     };
     rec.onerror = (e: any) => {
       const code: DictationError =
@@ -71,22 +112,33 @@ export function useDictation(
       errorCb.current?.(code);
     };
     rec.onend = () => {
+      clearSilence();
       recRef.current = null;
       setListening(false);
+      // Deliver the full utterance once, now that the user has gone quiet.
+      const done = latest.trim();
+      if (done) finalCb.current?.(done);
     };
 
     recRef.current = rec;
     setListening(true);
     try {
       rec.start();
+      armSilence(); // also handles the "tapped mic but said nothing" case
     } catch {
       recRef.current = null;
       setListening(false);
     }
-  }, [lang]);
+  }, [lang, silenceMs]);
 
   // Abort any in-flight recognition when the component unmounts.
-  useEffect(() => () => recRef.current?.abort?.(), []);
+  useEffect(
+    () => () => {
+      clearSilence();
+      recRef.current?.abort?.();
+    },
+    [],
+  );
 
   return { supported: dictationSupported, listening, start, stop };
 }

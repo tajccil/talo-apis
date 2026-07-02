@@ -213,8 +213,8 @@ export default function AutomationChat() {
 
   const push = (m: ChatMessage) => setMessages((prev) => [...prev, m]);
 
-  // Speech-to-text: dictation drops the transcript into the composer; the user
-  // reviews and taps send. Errors surface as a small assistant note.
+  // Speech-to-text: interim words stream into the composer so the user sees what
+  // was heard, then the final transcript auto-sends — no need to tap send.
   const dictation = useDictation(
     (text) => {
       setInput(text);
@@ -229,6 +229,10 @@ export default function AutomationChat() {
           text: "I couldn't access the microphone. Check the browser's mic permission and try again.",
         });
       }
+    },
+    (finalText) => {
+      // Final transcript ready → send it straight away (voice = hands-free).
+      void send(finalText);
     },
   );
 
@@ -298,8 +302,8 @@ export default function AutomationChat() {
     const text = (textArg ?? input).trim();
     if (!text || busy) return;
 
-    const carryState = flow && flow.matched ? flow!.state : null;
-    const refining = !!(flow && flow.matched && flow.complete);
+    const prevFlow = flow;
+    const carryState = prevFlow && prevFlow.matched ? prevFlow.state : null;
     push({ role: "user", kind: "text", text });
     setInput("");
     setBusy(true);
@@ -340,6 +344,11 @@ export default function AutomationChat() {
 
       // Auto-run immediately: read via /execute, write via /approve.
       setFlow(data);
+      // Replace the previous result in place only when this turn refines the SAME
+      // request; a new/different intent gets its own result bubble.
+      const refining = !!(
+        prevFlow && prevFlow.matched && prevFlow.complete && data.intent === prevFlow.intent
+      );
       const isWrite = data.mode === "write";
       const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
       const outcome = await api.post<{ result?: unknown }>(path, {
