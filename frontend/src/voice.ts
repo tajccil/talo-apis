@@ -69,8 +69,10 @@ export function useDictation(
     rec.continuous = true;
     rec.maxAlternatives = 1;
 
-    // The best transcript so far, delivered once (on end) so we don't send a
-    // half-finished sentence when the user is only pausing.
+    // The finalised text so far (across pauses) and the best transcript so far,
+    // delivered once (on end) so we don't send a half-finished sentence when the
+    // user is only pausing.
+    let committed = "";
     let latest = "";
     const armSilence = () => {
       clearSilence();
@@ -84,16 +86,30 @@ export function useDictation(
     };
 
     rec.onresult = (e: any) => {
-      // Accumulate finalised segments + the current interim tail so the caller
-      // can show live text; reset the silence countdown on every bit of speech.
-      let finalText = "";
+      // Fold in finalised segments + the current interim tail so the caller can
+      // show live text; reset the silence countdown on every bit of speech.
+      //
+      // Desktop Chrome emits each final result as a NEW distinct segment, so we
+      // append. Android Chrome (continuous mode) instead re-emits CUMULATIVE
+      // snapshots as separate results ("start", "start at", "start at 9:00"…);
+      // blindly appending those gives the classic "startstart atstart at…"
+      // duplication. So: if a final extends what we already have (prefix match),
+      // it's a cumulative snapshot → replace; otherwise it's new → append.
       let interim = "";
       for (const r of Array.from(e.results) as any[]) {
-        const t = r[0]?.transcript ?? "";
-        if (r.isFinal) finalText += t;
-        else interim += t;
+        const t = (r[0]?.transcript ?? "").trim();
+        if (!t) continue;
+        if (r.isFinal) {
+          if (!committed) committed = t;
+          else if (t.startsWith(committed)) committed = t; // cumulative growth
+          else if (committed.startsWith(t)) {
+            /* stale shorter snapshot — keep the longer `committed` */
+          } else committed = committed + " " + t; // genuinely new segment
+        } else {
+          interim = t; // interim is itself cumulative → keep only the latest tail
+        }
       }
-      const live = (finalText + interim).trim();
+      const live = (committed + (interim ? " " + interim : "")).trim();
       if (live) {
         latest = live;
         resultCb.current(live);
