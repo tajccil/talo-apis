@@ -40,12 +40,16 @@ services:
     env_file:
       - ./backend/.env
     # These override whatever is in backend/.env so production never points at localhost.
+    # Defaults preserve the same-origin setup; set the matching vars in the repo-root
+    # .env to point at a SEPARATELY-hosted external frontend (see .env.example ->
+    # "External frontend access"). Unset vars fall back to the same-origin defaults.
     environment:
       MONGODB_URI: mongodb://${MONGO_USER:?set MONGO_USER}:${MONGO_PASSWORD:?set MONGO_PASSWORD}@db:27017/automation_hub?authSource=admin
-      FRONTEND_URL: https://${DOMAIN}
-      GOOGLE_ALLOWED_ORIGINS: https://${DOMAIN}
-      GOOGLE_OAUTH_REDIRECT_URI: https://${DOMAIN}/api/google/oauth/callback
-      SESSION_COOKIE_SECURE: "true"
+      FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
+      GOOGLE_ALLOWED_ORIGINS: "${GOOGLE_ALLOWED_ORIGINS:-https://${DOMAIN}}"
+      GOOGLE_OAUTH_REDIRECT_URI: "${GOOGLE_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/google/oauth/callback}"
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
+      SESSION_COOKIE_SAMESITE: "${SESSION_COOKIE_SAMESITE:-Lax}"
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
     depends_on:
       db:
