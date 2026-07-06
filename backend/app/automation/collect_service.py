@@ -35,6 +35,7 @@ from app.automation import (
     tool_registry,
 )
 from app.integrations.core import permission_policy as pp
+from app.integrations.core import scope_registry
 
 
 def _now(config) -> datetime:
@@ -52,6 +53,32 @@ def _now(config) -> datetime:
 # often just part of an event title like "client meeting").
 _MEET_KEYWORDS = ("google meet", "meet link", "video call", "video meeting",
                   "video conference", "hangout", "zoom", "conference call")
+
+# Phrases that clearly mean Google Tasks (the app), not "things on my schedule".
+_GOOGLE_TASKS_CUES = (
+    "my tasks", "my task", "google tasks", "google task",
+    "task list", "todo list", "to-do list", "to do list",
+    "list tasks", "list task", "show tasks", "show task",
+    "create task", "add task", "complete task", "mark task",
+)
+
+
+def _is_google_tasks_specific(message: str) -> bool:
+    low = (message or "").lower()
+    return any(cue in low for cue in _GOOGLE_TASKS_CUES)
+
+
+def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -> str | None:
+    """When only Calendar is linked, ambiguous "tasks" queries mean the schedule."""
+    if tool not in ("tasks_list_tasks", "tasks_create_task"):
+        return tool
+    if pp.has_service(user, "tasks"):
+        return tool
+    if not pp.has_service(user, "calendar"):
+        return tool
+    if _is_google_tasks_specific(message):
+        return tool
+    return "calendar_list_events"
 
 
 def _detect_tool(config, message: str) -> str | None:
@@ -144,6 +171,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         # Fresh, or the carried request already completed: re-read the message so
         # a new request switches intent and small talk gets a conversational reply.
         tool = _detect_tool(config, message)
+        tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
             # No tool matched: answer greetings/thanks/"what can you do" like a
@@ -177,6 +205,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     updates = _extract(config, schema, collected, asked, message, now)
     collected = _merge(collected, updates)
 
+    svc = scope_registry.get_service(connector_key) if connector_key else None
     base = {
         "matched": True,
         "intent": schema.intent,
@@ -185,6 +214,8 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         "function": schema.tool,
         "mode": schema.mode,
         "collected": collected,
+        "connector": connector_key,
+        "service_label": svc.label if svc else None,
         "connected": pp.has_service(user, connector_key) if connector_key else True,
     }
 

@@ -269,6 +269,37 @@ def test_list_tasks_is_recognized_and_completes(client, make_user, auth_headers)
         assert r["mode"] == "read", m
 
 
+def test_ambiguous_tasks_falls_back_to_calendar_when_only_calendar_linked(
+    client, make_user, auth_headers, connect_account,
+):
+    CAL = "https://www.googleapis.com/auth/calendar.events"
+    user = make_user()
+    connect_account(user, [CAL])
+    headers = auth_headers(user)
+
+    r = _collect(client, headers, "were there any tasks?")
+    assert r["matched"] is True
+    assert r["intent"] == "list_events"
+    assert r["tool"] == "calendar_list_events"
+    assert r["connector"] == "calendar"
+    assert r["connected"] is True
+    assert r["complete"] is True
+
+
+def test_google_tasks_stays_tasks_when_explicit(client, make_user, auth_headers, connect_account):
+    CAL = "https://www.googleapis.com/auth/calendar.events"
+    user = make_user()
+    connect_account(user, [CAL])
+    headers = auth_headers(user)
+
+    r = _collect(client, headers, "what are my google tasks")
+    assert r["matched"] is True
+    assert r["intent"] == "list_tasks"
+    assert r["connector"] == "tasks"
+    assert r["connected"] is False
+    assert r["service_label"] == "Google Tasks"
+
+
 def test_mid_collection_answer_still_continues_same_intent(client, make_user, auth_headers):
     # Guard the "don't re-classify while collecting" rule: an incomplete request's
     # follow-up is treated as an answer, not a new intent.
