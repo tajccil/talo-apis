@@ -56,6 +56,13 @@ QUESTIONS: dict[str, list[dict]] = {
         _q("end", "What date and end time should I use?", "datetime"),
         _q("attendees", "Who should be invited?", "email_list", "name@example.com"),
     ],
+    "calendar_cancel_event": [
+        _q("title", "Which event should I cancel?", "text", "Client meeting", _EVENT_TITLES),
+    ],
+    "calendar_update_event": [
+        _q("title", "Which event should I update?", "text", "Client meeting", _EVENT_TITLES),
+        _q("start", "What should I change — new time, date, or location?", "datetime"),
+    ],
     "calendar_find_free_time": [
         _q("time_min", "What date and time should the search window start?", "datetime"),
         _q("time_max", "What date and time should the search window end?", "datetime"),

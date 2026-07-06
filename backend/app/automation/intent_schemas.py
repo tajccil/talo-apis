@@ -209,6 +209,144 @@ def _combine(iso_date: str, hm: str) -> datetime | None:
         return None
 
 
+class _CancelEventSchema(IntentSchema):
+    """Cancel/delete a calendar event by title (resolved to event_id at collect time)."""
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        payload: dict = {"calendar_id": collected.get("calendar_id") or "primary"}
+        if not _is_blank(collected.get("event_id")):
+            payload["event_id"] = collected["event_id"]
+        if not _is_blank(collected.get("title")):
+            payload["title"] = collected["title"]
+        return payload
+
+
+class _UpdateEventSchema(IntentSchema):
+    """Update/reschedule an event identified by title (resolved at collect time)."""
+
+    def questions_for(self, collected: dict) -> list[dict]:
+        collected = collected or {}
+        qs: list[dict] = []
+        if _is_blank(collected.get("title")) and _is_blank(collected.get("event_id")):
+            qs.append({
+                "field": "title", "fields": ["title", "event_id"],
+                "question": "Which event should I update?",
+                "input_type": "text", "placeholder": "Client meeting",
+                "suggestions": list(_EVENT_TITLES),
+            })
+        has_change = any(
+            not _is_blank(collected.get(k))
+            for k in ("startDate", "startTime", "endTime", "duration", "location", "newTitle")
+        )
+        if not has_change:
+            qs.append({
+                "field": "start", "fields": ["startDate", "startTime", "endTime", "duration"],
+                "question": "What should I change — new time, date, or location?",
+                "input_type": "text", "placeholder": "move to 3 pm tomorrow",
+                "suggestions": [],
+            })
+        return qs
+
+    def is_complete(self, collected: dict) -> bool:
+        collected = collected or {}
+        if _is_blank(collected.get("title")) and _is_blank(collected.get("event_id")):
+            return False
+        return any(
+            not _is_blank(collected.get(k))
+            for k in ("startDate", "startTime", "endTime", "duration", "location", "newTitle")
+        )
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        payload: dict = {"calendar_id": collected.get("calendar_id") or "primary"}
+        if not _is_blank(collected.get("event_id")):
+            payload["event_id"] = collected["event_id"]
+        if not _is_blank(collected.get("title")):
+            payload["title"] = collected["title"]
+        if not _is_blank(collected.get("newTitle")):
+            payload["title"] = collected["newTitle"]
+
+        start_date = slot_filler.resolve_date(collected.get("startDate"), now)
+        start_hm = collected.get("startTime")
+        if start_date and start_hm:
+            start_dt = _combine(start_date, start_hm)
+            if start_dt:
+                payload["start"] = start_dt.isoformat()
+        if not _is_blank(collected.get("endTime")):
+            end_date = slot_filler.resolve_date(
+                collected.get("endDate") or collected.get("startDate"), now
+            ) or start_date
+            if end_date:
+                end_dt = _combine(end_date, collected["endTime"])
+                if end_dt:
+                    payload["end"] = end_dt.isoformat()
+        elif not _is_blank(collected.get("duration")) and payload.get("start"):
+            minutes = collected["duration"]
+            if isinstance(minutes, str):
+                minutes = slot_filler.parse_duration(minutes)
+            if minutes:
+                start_dt = datetime.fromisoformat(payload["start"])
+                payload["end"] = (start_dt + timedelta(minutes=int(minutes))).isoformat()
+        if not _is_blank(collected.get("location")):
+            payload["location"] = collected["location"]
+        if timezone and (payload.get("start") or payload.get("end")):
+            payload["timezone"] = timezone
+        return payload
+
+
+class _FreeTimeSchema(IntentSchema):
+    """Free/busy lookup for a time window."""
+
+    def questions_for(self, collected: dict) -> list[dict]:
+        collected = collected or {}
+        qs: list[dict] = []
+        if _is_blank(collected.get("startDate")) and _is_blank(collected.get("startTime")):
+            qs.append({
+                "field": "start", "fields": ["startDate", "startTime"],
+                "question": "When should I check your availability?",
+                "input_type": "text", "placeholder": "tomorrow at 3 pm",
+                "suggestions": [],
+            })
+        elif _is_blank(collected.get("startTime")):
+            qs.append({
+                "field": "startTime", "fields": ["startTime"],
+                "question": "What time should I check?",
+                "input_type": "text", "placeholder": "3 pm",
+                "suggestions": [],
+            })
+        return qs
+
+    def is_complete(self, collected: dict) -> bool:
+        collected = collected or {}
+        if not _is_blank(collected.get("startDate")):
+            return True
+        return not _is_blank(collected.get("startTime"))
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        iso = slot_filler.resolve_date(collected.get("startDate"), now) or _today_iso(now)
+        y, mo, d = (int(x) for x in iso.split("-"))
+        tz = now.tzinfo or _timezone.utc
+        start_hm = collected.get("startTime") or "09:00"
+        start_dt = _combine(iso, start_hm) or datetime(y, mo, d, 9, 0, tzinfo=tz)
+        end_dt = start_dt + timedelta(hours=1)
+        if collected.get("endTime"):
+            end_date = slot_filler.resolve_date(collected.get("endDate") or iso, now) or iso
+            end_dt = _combine(end_date, collected["endTime"]) or end_dt
+        elif collected.get("duration"):
+            minutes = collected["duration"]
+            if isinstance(minutes, str):
+                minutes = slot_filler.parse_duration(minutes)
+            if minutes:
+                end_dt = start_dt + timedelta(minutes=int(minutes))
+        return {
+            "time_min": start_dt.isoformat(),
+            "time_max": end_dt.isoformat(),
+            "calendar_ids": ["primary"],
+        }
+
+
 class _CalendarListSchema(IntentSchema):
     """Read a window of calendar events. No required fields — defaults to today.
 
@@ -259,6 +397,51 @@ _SCHEMAS: list[IntentSchema] = [
     _CalendarSchema(
         intent="create_meeting", tool="meet_create_meeting", mode="write",
         fields=_calendar_fields(meet=True), requirements=[], extractor="calendar",
+    ),
+    _CancelEventSchema(
+        intent="cancel_calendar_event", tool="calendar_cancel_event", mode="write",
+        fields=[
+            Field("title", "Which event should I cancel?", "text", "Client meeting", _EVENT_TITLES),
+        ],
+        requirements=[
+            Requirement(
+                "title",
+                ("title", "event_id"),
+                "Which event should I cancel?",
+                "text",
+                "Client meeting",
+            ),
+        ],
+        extractor="cancel_event",
+    ),
+    _UpdateEventSchema(
+        intent="update_calendar_event", tool="calendar_update_event", mode="write",
+        fields=[
+            Field("title", "Which event should I update?", "text", "Client meeting", _EVENT_TITLES),
+            Field("newTitle", "What should the new title be?", "text", "Client meeting"),
+            Field("startDate", "What date should it move to?", "text", "tomorrow"),
+            Field("startTime", "What start time?", "text", "3 pm"),
+            Field("endTime", "What end time?", "text", "4 pm"),
+            Field("duration", "How long should it last?", "text", "1 hour"),
+            Field("location", "Where is it?", "text", "Office"),
+        ],
+        requirements=[],
+        extractor="update_event",
+    ),
+    _FreeTimeSchema(
+        intent="find_free_time", tool="calendar_find_free_time", mode="read",
+        fields=[
+            Field("startDate", "Which day should I check?", "text", "tomorrow"),
+            Field("startTime", "What time?", "text", "3 pm"),
+            Field("endTime", "Until what time?", "text", "5 pm"),
+            Field("duration", "For how long?", "text", "1 hour"),
+        ],
+        requirements=[],
+        extractor="calendar_free",
+    ),
+    IntentSchema(
+        intent="list_calendars", tool="calendar_list_calendars", mode="read",
+        fields=[], requirements=[], extractor="none",
     ),
     _CalendarListSchema(
         intent="list_events", tool="calendar_list_events", mode="read",

@@ -11,6 +11,7 @@ from flask import Blueprint, abort, current_app, g, jsonify, request
 from app.auth.session import login_required
 from app.automation import (
     clarifier,
+    calendar_flow,
     collect_service,
     execution_policy,
     intent_router,
@@ -131,9 +132,16 @@ def execute():
     tool = data.get("tool")
     params = data.get("params") or {}
     confirmed = bool(data.get("confirmed", False))
+    prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
-    return jsonify(execution_policy.run(g.current_user, tool, params, confirmed=confirmed))
+    outcome = execution_policy.run(g.current_user, tool, params, confirmed=confirmed)
+    chat_state = calendar_flow.enrich_execute_response(
+        tool, params, outcome.get("result"), prior_state,
+    )
+    if chat_state:
+        outcome["chat_state"] = chat_state
+    return jsonify(outcome)
 
 
 @automation_bp.post("/approve")

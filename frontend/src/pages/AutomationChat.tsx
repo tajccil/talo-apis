@@ -157,6 +157,10 @@ function describeAction(intent: string | undefined, payload?: Record<string, unk
       return `Added the task ${quote(p.title)}.`;
     case "create_contact":
       return `Saved ${p.given_name || "the contact"}${p.email ? ` (${p.email})` : ""} to your contacts.`;
+    case "cancel_calendar_event":
+      return `Cancelled ${quote(p.title)}.`;
+    case "update_calendar_event":
+      return `Updated ${quote(p.title)}${whenSuffix}.`;
     default:
       return `Done — ${prettyIntent(intent)}.`;
   }

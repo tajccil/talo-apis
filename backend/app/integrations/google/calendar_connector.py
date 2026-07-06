@@ -141,8 +141,11 @@ class CalendarConnector(GoogleConnector):
         return {
             "status": "created",
             "event_id": event.get("id"),
+            "title": event.get("summary") or params.get("title"),
             "html_link": event.get("htmlLink"),
             "hangout_link": event.get("hangoutLink"),
+            "start": params.get("start"),
+            "end": params.get("end"),
         }
 
     def execute_update_event(self, params: dict) -> dict:
@@ -152,7 +155,14 @@ class CalendarConnector(GoogleConnector):
             body=self._build_event_body(params),
             sendUpdates="none",
         ).execute()
-        return {"status": "updated", "event_id": event.get("id"), "html_link": event.get("htmlLink")}
+        return {
+            "status": "updated",
+            "event_id": event.get("id"),
+            "title": event.get("summary") or params.get("title"),
+            "html_link": event.get("htmlLink"),
+            "start": params.get("start"),
+            "end": params.get("end"),
+        }
 
     def execute_cancel_event(self, params: dict) -> dict:
         self._service().events().delete(
@@ -160,4 +170,8 @@ class CalendarConnector(GoogleConnector):
             eventId=params["event_id"],
             sendUpdates="all",
         ).execute()
-        return {"status": "cancelled", "event_id": params["event_id"]}
+        return {
+            "status": "cancelled",
+            "event_id": params["event_id"],
+            "title": params.get("title"),
+        }

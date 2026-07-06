@@ -300,6 +300,164 @@ def test_google_tasks_stays_tasks_when_explicit(client, make_user, auth_headers,
     assert r["service_label"] == "Google Tasks"
 
 
+def test_extract_cancel_event_title():
+    from datetime import datetime
+
+    out = slot_filler.extract_cancel_event(
+        "cancel the meeting which is testing talo", {}, [], datetime(2026, 7, 6, 9, 0)
+    )
+    assert out["title"] == "Testing talo"
+
+
+def test_cancel_meeting_resolves_event_id(client, make_user, auth_headers, connect_account, monkeypatch):
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    CAL = "https://www.googleapis.com/auth/calendar.events"
+    user = make_user()
+    connect_account(user, [CAL])
+    headers = auth_headers(user)
+
+    class Svc:
+        def events(self):
+            return self
+
+        def list(self, **kwargs):
+            class R:
+                def execute(self_inner):
+                    return {
+                        "items": [{
+                            "id": "evt_testing_talo",
+                            "summary": "Testing Talo",
+                            "start": {"dateTime": "2026-07-07T10:00:00"},
+                            "end": {"dateTime": "2026-07-07T11:00:00"},
+                        }],
+                    }
+
+            return R()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+
+    r = _collect(client, headers, "cancel the meeting which is testing talo")
+    assert r["matched"] is True
+    assert r["intent"] == "cancel_calendar_event"
+    assert r["tool"] == "calendar_cancel_event"
+    assert r["complete"] is True
+    assert r["mode"] == "write"
+    assert r["payload"]["event_id"] == "evt_testing_talo"
+    assert r["payload"]["title"] == "Testing Talo"
+
+
+def test_find_free_time_completes(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "am I free tomorrow at 3 pm")
+    assert r["matched"] is True
+    assert r["intent"] == "find_free_time"
+    assert r["tool"] == "calendar_find_free_time"
+    assert r["complete"] is True
+    assert r["mode"] == "read"
+    assert "time_min" in r["payload"]
+
+
+def test_list_calendars_completes(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "which calendars are connected")
+    assert r["matched"] is True
+    assert r["intent"] == "list_calendars"
+    assert r["tool"] == "calendar_list_calendars"
+    assert r["complete"] is True
+
+
+def test_update_event_resolves_title(client, make_user, auth_headers, connect_account, monkeypatch):
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    CAL = "https://www.googleapis.com/auth/calendar.events"
+    user = make_user()
+    connect_account(user, [CAL])
+    headers = auth_headers(user)
+
+    class Svc:
+        def events(self):
+            return self
+
+        def list(self, **kwargs):
+            class R:
+                def execute(self_inner):
+                    return {
+                        "items": [{
+                            "id": "evt1",
+                            "summary": "Testing Talo",
+                            "start": {"dateTime": "2026-07-07T10:00:00"},
+                            "end": {"dateTime": "2026-07-07T11:00:00"},
+                        }],
+                    }
+
+            return R()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+
+    r = _collect(client, headers, "move testing talo to 3 pm tomorrow")
+    assert r["matched"] is True
+    assert r["intent"] == "update_calendar_event"
+    assert r["complete"] is True
+    assert r["payload"]["event_id"] == "evt1"
+    assert "start" in r["payload"]
+
+
+def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, connect_account, monkeypatch):
+    from app.integrations.google.calendar_connector import CalendarConnector
+
+    CAL = "https://www.googleapis.com/auth/calendar.events"
+    user = make_user()
+    connect_account(user, [CAL])
+    headers = auth_headers(user)
+
+    class Svc:
+        def events(self):
+            return self
+
+        def list(self, **kwargs):
+            class R:
+                def execute(self_inner):
+                    return {
+                        "items": [{
+                            "id": "evt_ctx",
+                            "summary": "Testing Talo",
+                            "start": {"dateTime": "2026-07-07T10:00:00"},
+                            "end": {"dateTime": "2026-07-07T11:00:00"},
+                        }],
+                    }
+
+            return R()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+
+    state = {
+        "intent": "list_events",
+        "collected": {"startDate": "2026-07-07"},
+        "asked": [],
+        "calendar_context": {
+            "lastWindow": {"startDate": "2026-07-07", "range": "day"},
+            "lastEvents": [{
+                "id": "evt_ctx",
+                "summary": "Testing Talo",
+                "start": {"dateTime": "2026-07-07T10:00:00"},
+            }],
+        },
+    }
+    r = _collect(client, headers, "cancel testing talo", state)
+    assert r["complete"] is True
+    assert r["payload"]["event_id"] == "evt_ctx"
+
+
+def test_classify_calendar_intent_matrix():
+    from app.automation.calendar_flow import classify_calendar_intent
+
+    assert classify_calendar_intent("what do we have for tomorrow") == "calendar_list_events"
+    assert classify_calendar_intent("am I free tomorrow at 3pm") == "calendar_find_free_time"
+    assert classify_calendar_intent("move standup to 4pm") == "calendar_update_event"
+    assert classify_calendar_intent("cancel my meeting with Alex") == "calendar_cancel_event"
+
+
 def test_mid_collection_answer_still_continues_same_intent(client, make_user, auth_headers):
     # Guard the "don't re-classify while collecting" rule: an incomplete request's
     # follow-up is treated as an answer, not a new intent.

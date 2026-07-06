@@ -366,6 +366,126 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
     return out
 
 
+# --- cancel-event extractor -------------------------------------------------
+
+_CANCEL_LEAD = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:cancel|delete|remove|drop)\s+"
+    r"(?:one of\s+)?(?:the\s+)?(?:my\s+)?(?:a\s+)?"
+    r"(?:google\s+)?(?:calendar\s+)?"
+    r"(?:meeting|event|appointment|call)s?\s*",
+    re.I,
+)
+_CANCEL_WHICH_IS = re.compile(r"\bwhich is\s+(.+?)(?:\?|$)", re.I)
+
+
+def extract_cancel_event(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
+    """Pull the event title (and optional day) from a cancel/delete request."""
+    collected = collected or {}
+    out: dict = {}
+
+    if collected.get("title"):
+        return out
+
+    m = _CANCEL_WHICH_IS.search(message or "")
+    if m:
+        title = _clean_title(m.group(1))
+        if title:
+            out["title"] = title
+
+    if not out.get("title"):
+        title = extract_title(message, "title" in (asked or []))
+        if title:
+            out["title"] = title
+
+    if not out.get("title"):
+        stripped = _CANCEL_LEAD.sub("", message or "", count=1)
+        title = _clean_title(stripped.rstrip("?."))
+        if title:
+            out["title"] = title
+
+    iso_date = resolve_date(message, now)
+    if iso_date and not collected.get("startDate"):
+        out["startDate"] = iso_date
+
+    return out
+
+
+_UPDATE_LEAD = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:reschedule|move|rename|change|update|shift|postpone)\s+"
+    r"(?:the\s+)?(?:my\s+)?(?:a\s+)?"
+    r"(?:google\s+)?(?:calendar\s+)?"
+    r"(?:meeting|event|appointment|call)s?\s*",
+    re.I,
+)
+_RENAME_TO = re.compile(r"\b(?:rename|call it|title)\s+(?:to\s+)?(.+?)(?:\?|$)", re.I)
+_MOVE_TO = re.compile(r"\b(?:to|at)\s+(.+)$", re.I)
+
+
+def extract_update_event(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
+    """Pull event title and changed fields from an update/reschedule request."""
+    collected = collected or {}
+    out: dict = {}
+
+    if not collected.get("title"):
+        m = _CANCEL_WHICH_IS.search(message or "")
+        if m:
+            title = _clean_title(m.group(1))
+            if title:
+                out["title"] = title
+        if not out.get("title"):
+            title = extract_title(message, "title" in (asked or []))
+            if title:
+                out["title"] = title
+        if not out.get("title"):
+            stripped = _UPDATE_LEAD.sub("", message or "", count=1)
+            move = _MOVE_TO.search(stripped)
+            if move:
+                stripped = stripped[: move.start()].strip()
+            title = _clean_title(stripped.rstrip("?."))
+            if title:
+                out["title"] = title
+
+    if not out.get("title"):
+        move_match = re.search(
+            r"\b(?:move|reschedule|shift|postpone)\s+(.+?)\s+to\s+",
+            message or "",
+            re.I,
+        )
+        if move_match:
+            title = _clean_title(move_match.group(1))
+            if title:
+                out["title"] = title
+
+    rename = _RENAME_TO.search(message or "")
+    if rename and not collected.get("newTitle"):
+        nt = _clean_title(rename.group(1))
+        if nt:
+            out["newTitle"] = nt
+
+    cal = extract_calendar(message, collected, asked, now)
+    for key in ("startDate", "startTime", "endTime", "duration", "location"):
+        if cal.get(key) and not collected.get(key):
+            out[key] = cal[key]
+
+    return out
+
+
+def extract_calendar_free(message: str, collected: dict, now: datetime | None) -> dict:
+    """Pull date/time window for a free/busy check."""
+    out = dict(extract_event_query(message, collected, now))
+    times = find_times(message)
+    if times and not collected.get("startTime"):
+        out["startTime"] = times[0]
+    if len(times) >= 2 and not collected.get("endTime"):
+        out["endTime"] = times[1]
+    minutes = parse_duration(message)
+    if minutes and not collected.get("duration"):
+        out["duration"] = minutes
+    return out
+
+
 # --- calendar list (read) extractor ---------------------------------------
 
 def extract_event_query(message: str, collected: dict, now: datetime | None) -> dict:
