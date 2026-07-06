@@ -193,6 +193,51 @@ This backend uses **httpOnly session cookies**. Here's what that means for you:
 8. Frontend reads the URL param and calls GET /api/auth/me to get the user object
 ```
 
+### Mobile and Expo clients (Bearer token)
+
+React Native / Expo apps cannot rely on httpOnly cookies when calling the API
+cross-origin. The backend also supports:
+
+1. **`Authorization: Bearer <jwt>`** on all `/api/*` routes (same JWT as the
+   session cookie).
+2. **`return_to`** on sign-in and service connect flows so OAuth completes on
+   the client origin.
+
+**Allowed `return_to` origins** are listed in `GOOGLE_ALLOWED_ORIGINS` (same as
+CORS). The full redirect URL path is allowed as long as the origin matches, e.g.
+`http://localhost:8081/auth/callback`.
+
+**Native sign-in (iOS / Android):**
+
+```
+1. App obtains a Google id_token via @react-native-google-signin
+2. POST /api/auth/google/mobile  { "id_token": "..." }
+3. Backend returns { "token": "<jwt>", "user": { ... } }
+4. Store token in SecureStore; send Authorization: Bearer on subsequent requests
+```
+
+**Expo Web sign-in:**
+
+```
+1. GET /api/auth/login/google?return_to=http://localhost:8081/auth/callback
+2. Redirect browser to authorization_url (full page navigation)
+3. Backend callback redirects to return_to?token=<jwt>
+4. Client stores token (localStorage), calls GET /api/auth/me with Bearer header
+5. Strip token from the browser URL after /me succeeds
+```
+
+In development, Expo web can proxy `/api` through the Metro dev server
+(same-origin) — mirror the Vite dashboard pattern.
+
+**Service connect with `return_to`:**
+
+```ts
+await api.post("/api/connections/calendar/connect", {
+  return_to: "http://localhost:8081/connect-apps",
+});
+// Redirect to authorization_url; callback returns ?connected=calendar&token=<jwt>
+```
+
 ---
 
 ## 5. Auth APIs
@@ -238,6 +283,12 @@ Starts the Google sign-in flow. Returns the URL to redirect the browser to.
 
 **Auth required:** No
 
+**Query parameters:**
+
+| Param | Required | Description |
+|---|---|---|
+| `return_to` | No | Client URL to redirect after OAuth (mobile web / Expo). Origin must be in `GOOGLE_ALLOWED_ORIGINS`. Backend appends `?token=<jwt>` or `?auth_error=...`. |
+
 **Response:**
 
 ```json
@@ -253,7 +304,38 @@ async function loginWithGoogle() {
   const data = await api.get<{ authorization_url: string }>("/api/auth/login/google");
   window.location.href = data.authorization_url; // full browser redirect
 }
+
+// Expo web example with return_to:
+const returnTo = `${window.location.origin}/auth/callback`;
+const data = await fetch(`/api/auth/login/google?return_to=${encodeURIComponent(returnTo)}`);
 ```
+
+---
+
+### `POST /api/auth/google/mobile`
+
+Exchange a native Google Sign-In `id_token` for an app session JWT.
+
+**Auth required:** No
+
+**Request body:**
+
+```json
+{ "id_token": "<google-id-token>" }
+```
+
+**Response `200`:**
+
+```json
+{
+  "token": "<jwt>",
+  "user": { "id": "...", "email": "...", "display_name": "..." },
+  "created": true
+}
+```
+
+Store `token` securely (SecureStore on native). Send `Authorization: Bearer <token>`
+on all authenticated API calls.
 
 ---
 
@@ -302,6 +384,9 @@ Returns the currently signed-in user. Use this on every page load to check
 auth state.
 
 **Auth required:** Yes (returns `401` if not signed in)
+
+**Authentication:** httpOnly session cookie (web dashboard) **or**
+`Authorization: Bearer <jwt>` (mobile / Expo clients).
 
 **Response:**
 

@@ -47,6 +47,8 @@ class Config:
     GOOGLE_OAUTH_REDIRECT_URI = os.getenv(
         "GOOGLE_OAUTH_REDIRECT_URI", "http://localhost:5000/api/google/oauth/callback"
     )
+    # Optional: iOS OAuth client id (id_token aud on native iOS sign-in).
+    GOOGLE_IOS_CLIENT_ID = os.getenv("GOOGLE_IOS_CLIENT_ID", "")
 
     # --- Token encryption (Fernet key; never exposed) ---
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")

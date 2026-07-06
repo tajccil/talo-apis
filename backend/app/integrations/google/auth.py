@@ -75,11 +75,17 @@ def build_authorization_url(
     user_id: str | None = None,
     service: str | None = None,
     login_hint: str | None = None,
+    return_to: str | None = None,
 ) -> tuple[str, str]:
     verifier, challenge = _pkce_pair()
-    state = create_state(
-        {"flow": flow, "scopes": scopes, "user_id": user_id, "service": service, "cv": verifier}
-    )
+    state = create_state({
+        "flow": flow,
+        "scopes": scopes,
+        "user_id": user_id,
+        "service": service,
+        "cv": verifier,
+        "return_to": return_to,
+    })
     params = {
         "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
         "redirect_uri": current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
@@ -114,14 +120,35 @@ def exchange_code(code: str, code_verifier: str) -> dict:
     return resp.json()
 
 
+def _allowed_id_token_audiences() -> list[str]:
+    """Client IDs that may appear as the id_token `aud` claim (web + optional iOS)."""
+    audiences: list[str] = []
+    for key in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_IOS_CLIENT_ID"):
+        value = (current_app.config.get(key) or "").strip()
+        if value and value not in audiences:
+            audiences.append(value)
+    return audiences
+
+
 def verify_id_token(token: str) -> dict:
     """Verify the Google-signed ID token and return its claims (sub/email/...)."""
-    info = google_id_token.verify_oauth2_token(
-        token, google_requests.Request(), current_app.config["GOOGLE_OAUTH_CLIENT_ID"]
-    )
-    if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
-        raise ValueError("Invalid token issuer.")
-    return info
+    audiences = _allowed_id_token_audiences()
+    if not audiences:
+        raise ValueError("Google OAuth client id is not configured.")
+
+    last_error: Exception | None = None
+    for audience in audiences:
+        try:
+            info = google_id_token.verify_oauth2_token(
+                token, google_requests.Request(), audience
+            )
+            if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+                raise ValueError("Invalid token issuer.")
+            return info
+        except Exception as exc:
+            last_error = exc
+
+    raise ValueError("Invalid Google id_token.") from last_error
 
 
 def granted_scope_list(token_response: dict) -> list[str]:

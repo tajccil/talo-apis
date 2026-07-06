@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
+from app.auth.client_redirect import origin_allowed, redirect_to_client
 from app.auth.session import (
     clear_session_cookie,
     get_current_user,
@@ -36,6 +37,14 @@ def _oauth_config_error(missing: list[str]):
     }), 503
 
 
+def _origin_allowed(url: str) -> bool:
+    return origin_allowed(url)
+
+
+def _redirect_to_client(return_to: str, **params):
+    return redirect_to_client(return_to, **params)
+
+
 @auth_bp.get("/login/google")
 @limiter.limit(_oauth_limit)
 def login_google():
@@ -43,7 +52,19 @@ def login_google():
     missing = gauth.missing_oauth_config()
     if missing:
         return _oauth_config_error(missing)
-    url, _ = gauth.build_authorization_url(flow=gauth.FLOW_SIGNIN, scopes=scope_registry.SIGNIN_SCOPES)
+
+    return_to = request.args.get("return_to")
+    if return_to and not _origin_allowed(return_to):
+        return jsonify({
+            "error": "invalid_return_to",
+            "message": "return_to origin is not allowed.",
+        }), 400
+
+    url, _ = gauth.build_authorization_url(
+        flow=gauth.FLOW_SIGNIN,
+        scopes=scope_registry.SIGNIN_SCOPES,
+        return_to=return_to,
+    )
     return jsonify({"authorization_url": url})
 
 
@@ -90,46 +111,112 @@ def oauth_callback():
     granted = gauth.granted_scope_list(tokens)
 
     if state.get("flow") == gauth.FLOW_SIGNIN:
-        return _handle_signin(tokens, granted)
+        return _handle_signin(tokens, granted, state)
     return _handle_connect(state, tokens, granted)
 
 
-def _handle_signin(tokens: dict, granted: list[str]):
-    id_token = tokens.get("id_token")
-    if not id_token:
-        return _frontend_redirect("/", auth_error="no_id_token")
-    try:
-        claims = gauth.verify_id_token(id_token)
-    except Exception:
-        return _frontend_redirect("/", auth_error="invalid_id_token")
-
+def _upsert_user_from_google_claims(claims: dict) -> tuple[User, bool]:
+    """Create or update the app user from verified Google id_token claims."""
     sub = claims["sub"]
+    email = (claims.get("email") or "").strip()
+    if not email:
+        raise ValueError("Google account did not include an email address.")
+
     user = User.objects(google_subject_id=sub).first()
+    created = user is None
     if user is None:
         user = User(
             google_subject_id=sub,
-            email=claims.get("email", ""),
+            email=email,
             display_name=claims.get("name"),
             avatar_url=claims.get("picture"),
         )
     else:
-        user.email = claims.get("email", user.email)
+        user.email = email or user.email
         user.display_name = claims.get("name", user.display_name)
         user.avatar_url = claims.get("picture", user.avatar_url)
     user.last_login_at = utcnow()
     user.save()
+    return user, created
+
+
+@auth_bp.post("/google/mobile")
+@limiter.limit(_oauth_limit)
+def google_mobile_signin():
+    """Exchange a native Google Sign-In id_token for an app session (Bearer JWT)."""
+    missing = gauth.missing_oauth_config()
+    if missing:
+        return _oauth_config_error(missing)
+
+    body = request.get_json(silent=True) or {}
+    id_token = body.get("id_token")
+    if not id_token or not isinstance(id_token, str):
+        return jsonify({
+            "error": "invalid_request",
+            "message": "id_token is required.",
+        }), 400
+
+    try:
+        claims = gauth.verify_id_token(id_token)
+        user, created = _upsert_user_from_google_claims(claims)
+    except ValueError as exc:
+        return jsonify({"error": "invalid_id_token", "message": str(exc)}), 401
+    except Exception:
+        return jsonify({
+            "error": "invalid_id_token",
+            "message": "Google id_token verification failed.",
+        }), 401
+
+    token = issue_session_token(user)
+    return jsonify({
+        "token": token,
+        "user": user.to_public_dict(),
+        "created": created,
+    }), 200
+
+
+def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):
+    state = state or {}
+    return_to = state.get("return_to")
+    client_return = return_to if return_to and _origin_allowed(return_to) else None
+
+    id_token = tokens.get("id_token")
+    if not id_token:
+        if client_return:
+            return _redirect_to_client(client_return, auth_error="no_id_token")
+        return _frontend_redirect("/", auth_error="no_id_token")
+    try:
+        claims = gauth.verify_id_token(id_token)
+        user, _created = _upsert_user_from_google_claims(claims)
+    except Exception:
+        if client_return:
+            return _redirect_to_client(client_return, auth_error="invalid_id_token")
+        return _frontend_redirect("/", auth_error="invalid_id_token")
+
+    token = issue_session_token(user)
+    if client_return:
+        return _redirect_to_client(client_return, token=token)
 
     resp = _frontend_redirect("/dashboard", signed_in="1")
-    return set_session_cookie(resp, issue_session_token(user))
+    return set_session_cookie(resp, token)
 
 
 def _handle_connect(state: dict, tokens: dict, granted: list[str]):
-    # Connection requires an authenticated session that matches the state user.
+    return_to = state.get("return_to")
+    client_return = return_to if return_to and origin_allowed(return_to) else None
+
     user = get_current_user()
-    if user is None or str(user.id) != str(state.get("user_id")):
+    state_user_id = state.get("user_id")
+
+    if client_return:
+        if not state_user_id:
+            return redirect_to_client(client_return, connect_error="session_mismatch")
+        user = User.objects(id=state_user_id).first()
+        if user is None:
+            return redirect_to_client(client_return, connect_error="session_mismatch")
+    elif user is None or str(user.id) != str(state_user_id):
         return _frontend_redirect("/dashboard", connect_error="session_mismatch")
 
-    # We need the Google account id (sub) to key the connection.
     sub = None
     if tokens.get("id_token"):
         try:
@@ -146,4 +233,12 @@ def _handle_connect(state: dict, tokens: dict, granted: list[str]):
         access_token=tokens.get("access_token"),
         expires_in=tokens.get("expires_in"),
     )
-    return _frontend_redirect("/dashboard", connected=state.get("service") or "google")
+
+    service = state.get("service") or "google"
+    if client_return:
+        return redirect_to_client(
+            client_return,
+            connected=service,
+            token=issue_session_token(user),
+        )
+    return _frontend_redirect("/dashboard", connected=service)
