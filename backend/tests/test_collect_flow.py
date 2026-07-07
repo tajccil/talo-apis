@@ -118,6 +118,17 @@ def test_read_intent_completes_from_first_message(client, make_user, auth_header
     assert r["payload"]["location"].lower().startswith("bengaluru")
 
 
+def test_collect_weather_asks_for_location_if_missing(client, make_user, auth_headers):
+    # "what's the weather?" with no place must not error or guess — it asks which
+    # location to check (weather_current requires a location).
+    headers = auth_headers(make_user())
+    r = _collect(client, headers, "what's the weather?")
+    assert r["intent"] == "weather_current"
+    assert r["complete"] is False
+    assert "location" in r["missing_fields"]
+    assert any(q["field"] == "location" for q in r["questions"])
+
+
 def test_list_events_today_completes_from_first_message(client, make_user, auth_headers):
     headers = auth_headers(make_user())
     today = date.today().isoformat()

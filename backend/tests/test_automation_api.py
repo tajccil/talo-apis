@@ -43,6 +43,22 @@ def test_interpret_asks_for_missing_email_details(client, app, make_user, auth_h
     assert {"to", "subject", "body"} <= set(email["clarification"]["missing_fields"])
 
 
+def test_interpret_suggests_weather_tool(client, app, make_user, auth_headers):
+    user = make_user()
+    r = client.post("/api/automation/interpret",
+                    json={"instruction": "what's the weather today"}, headers=auth_headers(user))
+    tools = [s["tool"] for s in r.get_json()["suggestions"]]
+    assert "weather_current" in tools
+
+
+def test_interpret_suggests_maps_tool(client, app, make_user, auth_headers):
+    user = make_user()
+    r = client.post("/api/automation/interpret",
+                    json={"instruction": "restaurants near me"}, headers=auth_headers(user))
+    tools = [s["tool"] for s in r.get_json()["suggestions"]]
+    assert "maps_search_places" in tools
+
+
 def test_clarifier_asks_for_time_when_instruction_only_says_tomorrow():
     result = clarifier.describe(
         "meet_create_meeting",
