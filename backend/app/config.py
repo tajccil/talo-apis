@@ -56,6 +56,17 @@ class Config:
     # --- Maps (API key; used server-side only, proxied to the browser) ---
     GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 
+    # --- Chat attachments (US-E0-API-2) ---
+    # Local-disk storage for the pilot; extraction of the file is US-E8-API-1.
+    _UPLOAD_ROOT = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads"
+    )
+    CHAT_UPLOAD_DIR = os.getenv("CHAT_UPLOAD_DIR", os.path.join(_UPLOAD_ROOT, "chat_attachments"))
+    CHAT_ATTACHMENT_MAX_BYTES = int(os.getenv("CHAT_ATTACHMENT_MAX_BYTES", str(10 * 1024 * 1024)))
+    # Hard request cap (DoS guard). Attachments are the only upload today; JSON
+    # requests are far smaller, so a global 10MB cap is safe.
+    MAX_CONTENT_LENGTH = CHAT_ATTACHMENT_MAX_BYTES
+
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")

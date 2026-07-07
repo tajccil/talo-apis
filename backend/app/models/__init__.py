@@ -17,6 +17,13 @@ from app.models.automation_workflow import (
     TRIGGER_SCHEDULE,
     AutomationWorkflow,
 )
+from app.models.chat_attachment import (
+    ATTACHMENT_DONE,
+    ATTACHMENT_FAILED,
+    ATTACHMENT_PROCESSING,
+    ATTACHMENT_QUEUED,
+    ChatAttachment,
+)
 from app.models.connected_account import (
     CONNECTION_ACTIVE,
     CONNECTION_EXPIRED,
@@ -28,6 +35,11 @@ from app.models.user import User
 __all__ = [
     "User",
     "ConnectedAccount",
+    "ChatAttachment",
+    "ATTACHMENT_QUEUED",
+    "ATTACHMENT_PROCESSING",
+    "ATTACHMENT_DONE",
+    "ATTACHMENT_FAILED",
     "AutomationWorkflow",
     "AutomationRun",
     "AuditLog",

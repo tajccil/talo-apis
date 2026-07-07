@@ -31,6 +31,10 @@ frontend/dist/
 frontend/coverage/
 frontend/.vite/
 
+# Uploaded chat attachments (local-disk storage for the pilot; US-E0-API-2)
+uploads/
+backend/uploads/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -18,9 +18,10 @@ connecting a React (or any JS/TS) app to this Flask backend.
 9. [Workflow APIs](#9-workflow-apis)
 10. [Maps APIs](#10-maps-apis)
 11. [Audit Log API](#11-audit-log-api)
-12. [All Tool Names Reference](#12-all-tool-names-reference)
-13. [Error Reference](#13-error-reference)
-14. [Complete Application Wiring Guide](#14-complete-application-wiring-guide)
+12. [Chat APIs](#12-chat-apis)
+13. [All Tool Names Reference](#13-all-tool-names-reference)
+14. [Error Reference](#14-error-reference)
+15. [Complete Application Wiring Guide](#15-complete-application-wiring-guide)
 
 ---
 
@@ -1642,7 +1643,67 @@ const { logs } = await api.get<{ logs: AuditLog[] }>("/api/audit/logs?limit=20")
 
 ---
 
-## 12. All Tool Names Reference
+## 12. Chat APIs
+
+### `POST /api/chat/attachments`
+
+Uploads a file (e.g. a PDF or photo of school term dates) into the chat
+assistant. The file is validated, stored, and recorded as **queued** for later
+extraction. Extraction itself (reading the dates out of the file) is a separate
+capability and does **not** happen on this request.
+
+**Auth required:** Yes
+
+**Content-Type:** `multipart/form-data`
+
+**Request (form fields):**
+
+| Field | Required | Description |
+|---|---|---|
+| `file` | Yes | The file to upload. Allowed types: `application/pdf`, `image/jpeg`, `image/png`. Max size: 10 MB. |
+
+**Response:** `200 OK`
+
+```json
+{
+  "attachment_id": "665f1234abcd5678ef900001",
+  "filename": "term_dates.pdf",
+  "content_type": "application/pdf",
+  "size_bytes": 48213,
+  "status": "queued",
+  "created_at": "2026-07-07T18:30:00+00:00"
+}
+```
+
+Poll or reference the returned `attachment_id` from the chat client. `status`
+starts at `queued` and later becomes `processing` / `done` / `failed` once the
+extraction capability lands.
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `no_file` | No `file` field was sent |
+| 400 | `unsupported_file_type` | File is not PDF/JPEG/PNG |
+| 413 | `file_too_large` | File exceeds the 10 MB limit |
+| 401 | `unauthorized` | Missing/invalid session |
+
+**Frontend usage:**
+
+```ts
+const form = new FormData();
+form.append("file", fileInput.files[0]);
+const res = await fetch("/api/chat/attachments", {
+  method: "POST",
+  body: form,          // do NOT set Content-Type; the browser sets the boundary
+  credentials: "include",
+});
+const { attachment_id, status } = await res.json();
+```
+
+---
+
+## 13. All Tool Names Reference
 
 These are the exact strings to use in `tool` fields for
 `/api/automation/execute`, `/api/automation/approve`, and `action_config` in
@@ -1683,7 +1744,7 @@ workflows. The frontend can also discover this list dynamically via
 
 ---
 
-## 13. Error Reference
+## 14. Error Reference
 
 All errors are JSON with at least an `error` key and usually a `message` key:
 
@@ -1725,7 +1786,7 @@ try {
 
 ---
 
-## 14. Complete Application Wiring Guide
+## 15. Complete Application Wiring Guide
 
 This section describes how to build the full app from scratch using the APIs
 above. Every page and what it does.
