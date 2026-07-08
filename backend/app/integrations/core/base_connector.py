@@ -143,12 +143,46 @@ class GoogleConnector(BaseConnector):
             raise
         except HttpError as exc:
             raise self._upstream_error(exc) from exc
+        except requests.exceptions.HTTPError as exc:
+            # A response WAS received (4xx/5xx) — surface Google's real message
+            # instead of the generic "could not reach" (which is for no response).
+            raise self._requests_http_error(exc) from exc
         except requests.RequestException as exc:
             raise pp.UpstreamServiceError(
                 f"{self.label} could not reach Google. Please try again.",
                 provider=self.provider,
                 service=self.service_key,
             ) from exc
+
+    def _requests_http_error(self, exc: requests.exceptions.HTTPError) -> pp.UpstreamServiceError:
+        """Turn a `requests` 4xx/5xx into a user-facing message carrying Google's detail.
+
+        Google REST errors arrive either as ``{"error": {"message": ...}}`` or, for
+        the Routes matrix endpoint, as a bare list ``[{"error": {...}}, ...]``.
+        """
+        resp = exc.response
+        status = getattr(resp, "status_code", None)
+        detail = None
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, list):
+                parsed = next((c for c in parsed if isinstance(c, dict) and c.get("error")), None)
+            if isinstance(parsed, dict):
+                error = parsed.get("error")
+                detail = error.get("message") if isinstance(error, dict) else (error or parsed.get("message"))
+        except Exception:
+            detail = None
+
+        message = f"{self.label} returned an error"
+        if status:
+            message += f" ({status})"
+        message += f": {str(detail)[:300]}" if detail else ". Please try again."
+        return pp.UpstreamServiceError(
+            message,
+            provider=self.provider,
+            service=self.service_key,
+            upstream_status=status,
+        )
 
     def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:
         status = getattr(getattr(exc, "resp", None), "status", None)

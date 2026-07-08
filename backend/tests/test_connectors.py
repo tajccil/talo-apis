@@ -170,6 +170,73 @@ def test_maps_search_with_api_key(app, make_user, monkeypatch):
     assert res["count"] == 1 and res["places"][0]["name"] == "Cafe"
 
 
+def test_maps_directions_payload_not_wrapped_in_waypoint(app, make_user, monkeypatch):
+    """computeRoutes wants origin/destination as Waypoint objects directly.
+
+    Wrapping them under a "waypoint" key made Google return 400 INVALID_ARGUMENT
+    (surfaced to users as "could not reach Google"). Lock the correct shape in.
+    """
+    import app.integrations.google.maps_connector as mc
+    from app.integrations.google.maps_connector import MapsConnector
+
+    user = make_user()
+    captured = {}
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"routes": [{"distanceMeters": 13070, "duration": "2321s",
+                                "polyline": {"encodedPolyline": "abc"}}]}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["json"] = kwargs.get("json")
+        return Resp()
+
+    monkeypatch.setattr(mc.requests, "post", fake_post)
+    res = MapsConnector(user).execute_read_action(
+        "get_directions", {"origin": "Bangalore", "destination": "Hebbal"})
+
+    assert res["distance_km"] == 13.07
+    body = captured["json"]
+    # origin/destination must be Waypoint objects directly, NOT {"waypoint": ...}.
+    assert body["origin"] == {"address": "Bangalore"}
+    assert body["destination"] == {"address": "Hebbal"}
+    assert "waypoint" not in body["origin"] and "waypoint" not in body["destination"]
+
+
+def test_maps_upstream_http_error_surfaces_google_message(app, make_user, monkeypatch):
+    """A 4xx from Google must surface its real message, not the generic
+    'could not reach Google' (which is reserved for no-response failures)."""
+    import app.integrations.google.maps_connector as mc
+    from app.integrations.google.maps_connector import MapsConnector
+    from app.integrations.core.permission_policy import UpstreamServiceError
+
+    user = make_user()
+
+    class Resp:
+        status_code = 403
+
+        def raise_for_status(self):
+            err = mc.requests.exceptions.HTTPError("403")
+            err.response = self
+            raise err
+
+        def json(self):
+            return {"error": {"code": 403, "message": "This API method requires billing."}}
+
+    monkeypatch.setattr(mc.requests, "post", lambda *a, **k: Resp())
+    with pytest.raises(UpstreamServiceError) as exc:
+        MapsConnector(user).execute_read_action(
+            "get_directions", {"origin": "A", "destination": "B"})
+    assert "billing" in str(exc.value).lower()
+    assert "could not reach" not in str(exc.value).lower()
+
+
 def test_maps_not_configured(app, make_user, monkeypatch):
     from app.integrations.google.maps_connector import MapsConnector
 

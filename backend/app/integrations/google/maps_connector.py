@@ -134,8 +134,11 @@ class MapsConnector(GoogleConnector):
                 "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline",
             },
             json={
-                "origin": {"waypoint": self._waypoint(origin)},
-                "destination": {"waypoint": self._waypoint(destination)},
+                # computeRoutes: origin/destination ARE Waypoint objects directly.
+                # (The distanceMatrix endpoint below wraps them under "waypoint";
+                # this one must not, or Google returns 400 INVALID_ARGUMENT.)
+                "origin": self._waypoint(origin),
+                "destination": self._waypoint(destination),
                 "travelMode": travel_mode,
             },
             timeout=15,
