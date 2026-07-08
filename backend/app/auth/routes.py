@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
+from app.auth import password_service
 from app.auth.client_redirect import origin_allowed, redirect_to_client
 from app.auth.session import (
     clear_session_cookie,
@@ -27,6 +28,162 @@ google_oauth_bp = Blueprint("google_oauth", __name__, url_prefix="/api/google")
 
 def _oauth_limit():
     return current_app.config["OAUTH_RATE_LIMIT"]
+
+
+def _password_limit():
+    return current_app.config["AUTH_PASSWORD_RATE_LIMIT"]
+
+
+def _normalize_email(raw) -> str:
+    return (raw or "").strip().lower() if isinstance(raw, str) else ""
+
+
+def _looks_like_email(email: str) -> bool:
+    return "@" in email and "." in email.split("@")[-1] and len(email) <= 320
+
+
+# --- Email / password auth (US-E1-API-1) ---------------------------------
+@auth_bp.post("/register")
+@limiter.limit(_password_limit)
+def register():
+    """Create an email/password account and issue a session (Argon2id hash)."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    password = body.get("password")
+
+    if not email or not _looks_like_email(email) or not isinstance(password, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "A valid email and password are required."}), 400
+    if password_service.password_too_short(password):
+        return jsonify({
+            "error": "weak_password",
+            "message": f"Password must be at least {password_service.MIN_PASSWORD_LENGTH} characters.",
+        }), 400
+    if password_service.is_password_breached(password):
+        return jsonify({
+            "error": "breached_password",
+            "message": "This password has appeared in a data breach. Please choose another.",
+        }), 400
+
+    existing = User.objects(email=email).first()
+    if existing is not None:
+        if existing.has_password:
+            return jsonify({"error": "email_taken",
+                            "message": "An account with this email already exists."}), 409
+        # Google/Apple-only account: don't silently attach a password.
+        return jsonify({
+            "error": "account_exists_use_oauth",
+            "message": "An account with this email already exists. Please sign in with Google.",
+        }), 409
+
+    user = User(
+        email=email,
+        password_hash=password_service.hash_password(password),
+        display_name=(body.get("display_name") or email.split("@")[0]),
+        last_login_at=utcnow(),
+    )
+    user.save()
+    return jsonify({
+        "token": issue_session_token(user),
+        "user": user.to_public_dict(),
+        "created": True,
+    }), 201
+
+
+@auth_bp.post("/login")
+@limiter.limit(_password_limit)
+def login():
+    """Verify email/password and issue a session; lock after repeated failures."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    password = body.get("password")
+    invalid = (jsonify({"error": "invalid_credentials",
+                        "message": "Incorrect email or password."}), 401)
+
+    if not email or not isinstance(password, str) or not password:
+        return jsonify({"error": "invalid_request",
+                        "message": "Email and password are required."}), 400
+
+    user = User.objects(email=email).first()
+    if user is None:
+        return invalid  # no user enumeration — same generic error
+
+    if password_service.is_locked(user):
+        return jsonify({
+            "error": "account_locked",
+            "message": "Too many failed attempts. Try again in about 15 minutes.",
+        }), 423
+
+    if not user.has_password:
+        return jsonify({
+            "error": "account_exists_use_oauth",
+            "message": "This account was created with Google. Please sign in with Google.",
+        }), 409
+
+    if not password_service.verify_password(user.password_hash, password):
+        password_service.register_failed_login(user)
+        if password_service.is_locked(user):
+            return jsonify({
+                "error": "account_locked",
+                "message": "Too many failed attempts. Try again in about 15 minutes.",
+            }), 423
+        return invalid
+
+    password_service.reset_lockout(user)
+    user.last_login_at = utcnow()
+    user.save()
+    return jsonify({
+        "token": issue_session_token(user),
+        "user": user.to_public_dict(),
+        "created": False,
+    }), 200
+
+
+@auth_bp.post("/forgot-password")
+@limiter.limit(_password_limit)
+def forgot_password():
+    """Trigger a reset email. Always 200 (never reveals whether the email exists)."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    ok = jsonify({"ok": True,
+                  "message": "If an account exists for that email, a reset link has been sent."})
+
+    user = User.objects(email=email).first() if email else None
+    if user is not None and user.has_password:
+        raw_token = password_service.create_reset_token(user)
+        base = current_app.config["FRONTEND_URL"].rstrip("/")
+        password_service.send_password_reset_email(user, f"{base}/reset-password?token={raw_token}")
+    return ok, 200
+
+
+@auth_bp.post("/reset-password")
+@limiter.limit(_password_limit)
+def reset_password():
+    """Consume a single-use reset token and set a new Argon2id password hash."""
+    body = request.get_json(silent=True) or {}
+    token = body.get("token")
+    new_password = body.get("new_password")
+
+    if not isinstance(token, str) or not token or not isinstance(new_password, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "token and new_password are required."}), 400
+    if password_service.password_too_short(new_password):
+        return jsonify({
+            "error": "weak_password",
+            "message": f"Password must be at least {password_service.MIN_PASSWORD_LENGTH} characters.",
+        }), 400
+    if password_service.is_password_breached(new_password):
+        return jsonify({"error": "breached_password",
+                        "message": "This password has appeared in a data breach. Please choose another."}), 400
+
+    user = password_service.consume_reset_token(token)
+    if user is None:
+        return jsonify({"error": "invalid_or_expired_token",
+                        "message": "This reset link is invalid or has expired."}), 400
+
+    user.password_hash = password_service.hash_password(new_password)
+    password_service.reset_lockout(user)  # a reset also clears any lockout
+    return jsonify({"ok": True, "message": "Your password has been updated."}), 200
 
 
 def _oauth_config_error(missing: list[str]):

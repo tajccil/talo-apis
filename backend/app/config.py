@@ -88,10 +88,16 @@ class Config:
     # --- OAuth transaction security ---
     OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "600"))
 
+    # --- Email/password auth (US-E1-API-1) ---
+    # HIBP breach check on signup/reset; disabled in tests for determinism.
+    PASSWORD_BREACH_CHECK_ENABLED = _bool("PASSWORD_BREACH_CHECK_ENABLED", True)
+
     # --- Rate limiting ---
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
     OAUTH_RATE_LIMIT = os.getenv("OAUTH_RATE_LIMIT", "20 per minute")
     AUTOMATION_RATE_LIMIT = os.getenv("AUTOMATION_RATE_LIMIT", "60 per minute")
+    # Auth endpoints are more sensitive than the general OAuth flow (NFR / CAT 02).
+    AUTH_PASSWORD_RATE_LIMIT = os.getenv("AUTH_PASSWORD_RATE_LIMIT", "5 per minute")
 
     @classmethod
     def missing_required(cls) -> list[str]:
@@ -111,6 +117,8 @@ class TestConfig(Config):
     # make live LLM network calls (results would be non-deterministic/flaky).
     LLM_ASSIST_ENABLED = False
     GEMINI_API_KEY = ""
+    # Never hit the live HIBP API from the test suite.
+    PASSWORD_BREACH_CHECK_ENABLED = False
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
     MONGODB_SETTINGS = {
         "host": "localhost",
