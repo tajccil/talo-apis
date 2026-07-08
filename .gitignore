@@ -72,3 +72,6 @@ docker-compose.override.yml
 
 # Accidental nested clone of the target GitLab repo
 talo-apis/
+
+# Portable security audit toolkit (local-only tooling, not part of the product)
+security-audit-kit/

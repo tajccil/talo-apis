@@ -1,0 +1,35 @@
+"""A chat conversation: an independent, persistent session for one user.
+
+Each conversation owns its own message history (``ChatMessage``) and keeps its
+own context — nothing from one conversation leaks into another. ``title`` is
+derived from the first user message when unset. ``updated_at`` is bumped every
+time a message is appended so the sidebar can list most-recent first.
+"""
+from __future__ import annotations
+
+from mongoengine import DateTimeField, Document, StringField
+
+from app.models.types import utcnow
+
+
+class Conversation(Document):
+    meta = {
+        "collection": "conversations",
+        "indexes": ["user_id", "-updated_at"],
+    }
+
+    user_id = StringField(required=True)
+    title = StringField(max_length=200)
+    created_at = DateTimeField(default=utcnow)
+    updated_at = DateTimeField(default=utcnow)
+
+    def to_public_dict(self, message_count: int | None = None) -> dict:
+        out = {
+            "conversation_id": str(self.id),
+            "title": self.title,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+        if message_count is not None:
+            out["message_count"] = message_count
+        return out

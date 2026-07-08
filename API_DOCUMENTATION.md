@@ -742,11 +742,19 @@ response back in — this is how the backend remembers what it already knows.
 ```json
 {
   "message": "Create a calendar event called client meeting tomorrow at 4pm",
-  "state": null
+  "state": null,
+  "conversation_id": "665f0000aaaa1111bbbb2222"
 }
 ```
 
 > For follow-up turns, pass the `state` object returned by the previous response.
+>
+> `conversation_id` (optional) makes the reply **context-aware**: the backend
+> loads that conversation's own recent history first. When present, matched
+> responses also include `suggestions` (array of short follow-up strings) and
+> `referenced_attachment` (the attachment resolved from a phrase like "the PDF I
+> uploaded earlier", or `null`). See [§12 Chat APIs](#12-chat-apis) for how to
+> create a conversation and persist messages.
 
 **Response — more information needed (`complete: false`):**
 
@@ -1661,12 +1669,15 @@ capability and does **not** happen on this request.
 | Field | Required | Description |
 |---|---|---|
 | `file` | Yes | The file to upload. Allowed types: `application/pdf`, `image/jpeg`, `image/png`. Max size: 10 MB. |
+| `conversation_id` | No | Pre-link the upload to a conversation you own. The per-message link is set later when you save the message (see below). |
 
 **Response:** `200 OK`
 
 ```json
 {
   "attachment_id": "665f1234abcd5678ef900001",
+  "conversation_id": "665f0000aaaa1111bbbb2222",
+  "message_id": null,
   "filename": "term_dates.pdf",
   "content_type": "application/pdf",
   "size_bytes": 48213,
@@ -1675,9 +1686,9 @@ capability and does **not** happen on this request.
 }
 ```
 
-Poll or reference the returned `attachment_id` from the chat client. `status`
-starts at `queued` and later becomes `processing` / `done` / `failed` once the
-extraction capability lands.
+Reference the returned `attachment_id` when you save the message it belongs to
+(pass it in `attachment_ids`). `status` starts at `queued` and later becomes
+`processing` / `done` / `failed` once the extraction capability lands.
 
 **Errors:**
 
@@ -1686,6 +1697,7 @@ extraction capability lands.
 | 400 | `no_file` | No `file` field was sent |
 | 400 | `unsupported_file_type` | File is not PDF/JPEG/PNG |
 | 413 | `file_too_large` | File exceeds the 10 MB limit |
+| 404 | `not_found` | `conversation_id` given but not owned by the caller |
 | 401 | `unauthorized` | Missing/invalid session |
 
 **Frontend usage:**
@@ -1693,6 +1705,7 @@ extraction capability lands.
 ```ts
 const form = new FormData();
 form.append("file", fileInput.files[0]);
+form.append("conversation_id", conversationId);   // optional
 const res = await fetch("/api/chat/attachments", {
   method: "POST",
   body: form,          // do NOT set Content-Type; the browser sets the boundary
@@ -1700,6 +1713,204 @@ const res = await fetch("/api/chat/attachments", {
 });
 const { attachment_id, status } = await res.json();
 ```
+
+---
+
+### `GET /api/chat/attachments/{attachment_id}`
+
+Returns one attachment's metadata (owner only). Same shape as the upload
+response.
+
+**Auth required:** Yes
+
+**Errors:** `404 not_found` (unknown or not owned by the caller), `401 unauthorized`.
+
+---
+
+### `GET /api/chat/attachments/{attachment_id}/file`
+
+Streams the stored file back to its owner, served **inline** (so an image/PDF can
+render in the browser). Use this as the `src`/`href` when displaying an
+attachment under its message.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — the raw file bytes with the stored `Content-Type`.
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 404 | `not_found` | Unknown attachment or not owned by the caller |
+| 404 | `file_missing` | Row exists but the stored file is gone from disk |
+| 401 | `unauthorized` | Missing/invalid session |
+
+---
+
+### `POST /api/chat/conversations`
+
+Creates a new conversation — a fresh, independent chat session with its own
+context. Returns the conversation to store its `conversation_id` and send it on
+subsequent message/upload/`collect` calls.
+
+**Auth required:** Yes
+
+**Request (JSON body):**
+
+| Field | Required | Description |
+|---|---|---|
+| `title` | No | Optional title. If omitted, it is set automatically from the first user message. |
+
+**Response:** `201 Created`
+
+```json
+{
+  "conversation_id": "665f0000aaaa1111bbbb2222",
+  "title": null,
+  "created_at": "2026-07-08T06:20:00+00:00",
+  "updated_at": "2026-07-08T06:20:00+00:00",
+  "message_count": 0
+}
+```
+
+---
+
+### `GET /api/chat/conversations`
+
+Lists the current user's conversations, most-recently-updated first — the data
+for a ChatGPT-style sidebar.
+
+**Auth required:** Yes
+
+**Query params:**
+
+| Param | Default | Max |
+|---|---|---|
+| `limit` | 50 | 100 |
+| `offset` | 0 | — |
+
+**Response:** `200 OK`
+
+```json
+{
+  "conversations": [
+    { "conversation_id": "665f...2222", "title": "What's the weather in London?",
+      "created_at": "2026-07-08T06:20:00+00:00", "updated_at": "2026-07-08T06:25:00+00:00" }
+  ],
+  "count": 1
+}
+```
+
+---
+
+### `GET /api/chat/conversations/{conversation_id}`
+
+Loads a complete conversation: every message in chronological order, with each
+message's attachments **nested under that message**. This is what a client calls
+when the user reopens a conversation from the sidebar.
+
+**Auth required:** Yes
+
+**Response:** `200 OK`
+
+```json
+{
+  "conversation": { "conversation_id": "665f...2222", "title": "Trip planning",
+    "created_at": "...", "updated_at": "...", "message_count": 2 },
+  "messages": [
+    { "message_id": "665f...aaa1", "conversation_id": "665f...2222", "role": "user",
+      "kind": "text", "text": "Here is the school PDF", "tool": null, "result": null,
+      "created_at": "...",
+      "attachments": [
+        { "attachment_id": "665f...f001", "filename": "term.pdf",
+          "content_type": "application/pdf", "size_bytes": 48213, "status": "queued",
+          "message_id": "665f...aaa1", "conversation_id": "665f...2222",
+          "created_at": "..." }
+      ] },
+    { "message_id": "665f...aaa2", "role": "assistant", "kind": "result",
+      "text": "Here's what I found.", "tool": "weather_current",
+      "result": { "location": "London", "temperature_c": 18 },
+      "created_at": "...", "attachments": [] }
+  ]
+}
+```
+
+**Errors:** `404 not_found` (unknown or not owned), `401 unauthorized`.
+
+---
+
+### `GET /api/chat/conversations/{conversation_id}/messages`
+
+The messages of a conversation only (same nested-attachment shape as above),
+paginated. Useful for lazy-loading a long history.
+
+**Auth required:** Yes
+
+**Query params:** `limit` (default 200, max 500), `offset` (default 0).
+
+**Response:** `200 OK` — `{ "messages": [ ... ], "count": <total> }`.
+
+**Errors:** `404 not_found`, `401 unauthorized`.
+
+---
+
+### `POST /api/chat/conversations/{conversation_id}/messages`
+
+Appends a message to a conversation and links any uploaded attachments to it.
+The client calls this for **both** the user's message and the assistant's reply
+as they are rendered (the assistant text is composed client-side). Saving a
+user message also sets the conversation title (if unset) and bumps its
+`updated_at`.
+
+**Auth required:** Yes
+
+**Request (JSON body):**
+
+| Field | Required | Description |
+|---|---|---|
+| `role` | Yes | `"user"` or `"assistant"`. |
+| `text` | No | The message text. |
+| `kind` | No | Render hint mirroring the client (`text` / `collecting` / `result`). |
+| `tool` | No | The tool this message relates to (e.g. `weather_current`). |
+| `result` | No | Object — the raw read-tool payload, so result cards re-render on reopen. |
+| `attachment_ids` | No | Array of `attachment_id`s (from prior uploads) to attach to this message. Only attachments you own and that aren't already bound to another message are linked. |
+
+**Response:** `201 Created` — the created message (same shape as in the
+conversation detail, with its linked `attachments`).
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `bad_request` | `role` is not `user`/`assistant`, or `result` is not an object |
+| 404 | `not_found` | Conversation unknown or not owned by the caller |
+| 401 | `unauthorized` | Missing/invalid session |
+
+---
+
+### `DELETE /api/chat/conversations/{conversation_id}`
+
+Deletes a conversation together with its messages and attachment files (owner
+only).
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "deleted": true, "conversation_id": "..." }`.
+
+**Errors:** `404 not_found`, `401 unauthorized`.
+
+---
+
+> **Per-conversation context.** Pass a `conversation_id` in the body of
+> [`POST /api/automation/collect`](#post-apiautomationcollect) so the assistant
+> reads that conversation's own recent history before replying — it continues in
+> context, avoids re-asking answered details, resolves references like "the PDF I
+> uploaded earlier" (surfaced as `referenced_attachment` in the response), and
+> returns follow-up `suggestions`. Context is scoped strictly to the given
+> conversation, so conversations never leak into one another. The richer
+> behaviour (natural continuation, suggestions) is best-effort and depends on the
+> Gemini assist being configured; without it the flow still works and history is
+> still stored.
 
 ---
 

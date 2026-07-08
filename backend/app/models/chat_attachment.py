@@ -19,10 +19,15 @@ ATTACHMENT_FAILED = "failed"
 class ChatAttachment(Document):
     meta = {
         "collection": "chat_attachments",
-        "indexes": ["user_id", "-created_at"],
+        "indexes": ["user_id", "-created_at", "conversation_id", "message_id"],
     }
 
     user_id = StringField(required=True)
+    # Optional links into the conversation/message an attachment belongs to.
+    # Nullable so an upload can happen before its message is saved (the message
+    # POST links them), and so pre-existing rows stay valid.
+    conversation_id = StringField()
+    message_id = StringField()
     filename = StringField(max_length=255)
     file_path = StringField(required=True)
     content_type = StringField(required=True, max_length=100)
@@ -37,6 +42,8 @@ class ChatAttachment(Document):
     def to_public_dict(self) -> dict:
         return {
             "attachment_id": str(self.id),
+            "conversation_id": self.conversation_id,
+            "message_id": self.message_id,
             "filename": self.filename,
             "content_type": self.content_type,
             "size_bytes": self.size_bytes,

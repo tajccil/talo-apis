@@ -10,6 +10,7 @@ except Exception:  # pragma: no cover
 
 from app.automation import (
     calendar_flow,
+    conversation_context,
     intent_router,
     intent_schemas,
     llm_extractor,
@@ -56,7 +57,7 @@ def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -
     return "calendar_list_events"
 
 
-def _detect_tool(config, message: str) -> str | None:
+def _detect_tool(config, message: str, history: str | None = None) -> str | None:
     """Pick the tool for a brand-new request (calendar rules first, then router/LLM)."""
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
@@ -73,7 +74,7 @@ def _detect_tool(config, message: str) -> str | None:
         tool = "calendar_create_event"
 
     if llm_extractor.is_enabled(config):
-        llm = llm_extractor.route(config, message, tool_registry.catalog())
+        llm = llm_extractor.route(config, message, tool_registry.catalog(), history=history)
         if llm and llm.get("tool") and tool_registry.get_spec(llm["tool"]):
             tool = llm["tool"]
 
@@ -111,7 +112,7 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
     return value
 
 
-def _extract(config, schema, collected, asked, message, now) -> dict:
+def _extract(config, schema, collected, asked, message, now, history: str | None = None) -> dict:
     if schema.extractor == "calendar":
         updates = dict(slot_filler.extract_calendar(message, collected, asked, now))
     elif schema.extractor == "calendar_list":
@@ -127,7 +128,9 @@ def _extract(config, schema, collected, asked, message, now) -> dict:
     else:
         updates = dict(slot_filler.extract_generic(message, schema.public_fields(), collected, asked))
 
-    llm = llm_extractor.extract_fields(config, schema.intent, schema.public_fields(), collected, asked, message)
+    llm = llm_extractor.extract_fields(
+        config, schema.intent, schema.public_fields(), collected, asked, message, history=history,
+    )
     if llm:
         for name, value in llm.items():
             coerced = _coerce(schema, name, value, now)
@@ -166,11 +169,20 @@ def _resolve_event_payload(
     return None, error, collected
 
 
-def collect(user, config, message: str, state: dict | None, now: datetime | None = None) -> dict:
+def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
+            conversation_id: str | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config)
     state = state or {}
     calendar_context = calendar_flow.calendar_context_from_state(state)
+
+    # Per-conversation context (empty when no conversation_id / no history).
+    # Scoped to (user, conversation_id) so nothing leaks between conversations.
+    history_messages = conversation_context.load_recent_messages(user, conversation_id)
+    history_text = conversation_context.build_history_text(history_messages)
+    # A reference like "the PDF I uploaded earlier" resolves regardless of
+    # whether the turn maps to a tool, so it's surfaced on every reply.
+    referenced = conversation_context.resolve_referenced_attachment(message, user, conversation_id)
 
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
@@ -179,12 +191,13 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     if carried_schema and not carried_complete:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
     else:
-        tool = _detect_tool(config, message)
+        tool = _detect_tool(config, message, history=history_text)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
             chat = smalltalk.reply(message)
-            return {"matched": False, "reply": chat["kind"], "message": chat["message"]}
+            return {"matched": False, "reply": chat["kind"], "message": chat["message"],
+                    "referenced_attachment": referenced}
         same_intent = carried_schema is not None and schema.intent == carried_schema.intent
         if same_intent:
             collected, asked = carried_collected, list(state.get("asked") or [])
@@ -202,9 +215,10 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
 
     if connector_key and not pp.service_available(config, connector_key):
         return {"matched": False, "reply": "unavailable",
-                "message": smalltalk.unavailable_reply(connector_key)}
+                "message": smalltalk.unavailable_reply(connector_key),
+                "referenced_attachment": referenced}
 
-    updates = _extract(config, schema, collected, asked, message, now)
+    updates = _extract(config, schema, collected, asked, message, now, history=history_text)
     collected = _merge(collected, updates)
 
     svc = scope_registry.get_service(connector_key) if connector_key else None
@@ -219,12 +233,18 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         "connector": connector_key,
         "service_label": svc.label if svc else None,
         "connected": pp.has_service(user, connector_key) if connector_key else True,
+        "suggestions": conversation_context.follow_up_suggestions(
+            config, schema, history_text, message,
+        ),
+        "referenced_attachment": referenced,
     }
 
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
-        ask = llm_extractor.phrase_question(config, schema.intent, questions, collected, message)
+        ask = llm_extractor.phrase_question(
+            config, schema.intent, questions, collected, message, history=history_text,
+        )
         base.update({
             "complete": False,
             "missing_fields": [q["field"] for q in questions],

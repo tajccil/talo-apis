@@ -22,6 +22,70 @@ CURRENT_URL = "https://weather.googleapis.com/v1/currentConditions:lookup"
 FORECAST_URL = "https://weather.googleapis.com/v1/forecast/days:lookup"
 
 
+def _deg(value) -> str | None:
+    """Render a temperature as a rounded '18°C' string, or None."""
+    if isinstance(value, (int, float)):
+        return f"{round(value)}°C"
+    return None
+
+
+def summarize_current(r: dict) -> str:
+    """A plain-English one-liner for current conditions (no raw JSON)."""
+    loc = r.get("location") or "that location"
+    temp = _deg(r.get("temperature_c"))
+    cond = (r.get("condition") or "").strip().lower()
+    if temp and cond:
+        lead = f"It's {temp} and {cond} in {loc}"
+    elif temp:
+        lead = f"It's {temp} in {loc}"
+    elif cond:
+        lead = f"It's {cond} in {loc}"
+    else:
+        lead = f"Here's the current weather for {loc}"
+
+    extras: list[str] = []
+    feels = _deg(r.get("feels_like_c"))
+    if feels and feels != temp:
+        extras.append(f"feels like {feels}")
+    humidity = r.get("humidity_percent")
+    if isinstance(humidity, (int, float)):
+        extras.append(f"humidity {round(humidity)}%")
+    wind = r.get("wind_kph")
+    if isinstance(wind, (int, float)):
+        direction = r.get("wind_direction")
+        extras.append(f"wind {round(wind)} km/h {direction}".strip())
+    rain = r.get("precipitation_chance_percent")
+    if isinstance(rain, (int, float)):
+        extras.append(f"{round(rain)}% chance of rain")
+    uv = r.get("uv_index")
+    if isinstance(uv, (int, float)):
+        extras.append(f"UV index {round(uv)}")
+
+    return f"{lead} ({', '.join(extras)})." if extras else f"{lead}."
+
+
+def summarize_forecast(r: dict) -> str:
+    """A plain-English summary of a daily forecast (no raw JSON)."""
+    loc = r.get("location") or "that location"
+    days = r.get("days") or []
+    if not days:
+        return f"I couldn't find a forecast for {loc}."
+    parts: list[str] = []
+    for day in days:
+        date = day.get("date") or "—"
+        hi, lo = _deg(day.get("temp_max_c")), _deg(day.get("temp_min_c"))
+        cond = (day.get("condition") or "").strip().lower()
+        seg = date
+        if hi and lo:
+            seg += f": {lo}–{hi}"
+        elif hi:
+            seg += f": up to {hi}"
+        if cond:
+            seg += f", {cond}"
+        parts.append(seg)
+    return f"{len(days)}-day forecast for {loc}: " + "; ".join(parts) + "."
+
+
 class WeatherConnector(GoogleConnector):
     key = "weather"
     label = "Weather"
@@ -121,7 +185,7 @@ class WeatherConnector(GoogleConnector):
         resp.raise_for_status()
         data = resp.json()
         wind = data.get("wind") or {}
-        return {
+        result = {
             "location": label,
             "temperature_c": (data.get("temperature") or {}).get("degrees"),
             "feels_like_c": (data.get("feelsLikeTemperature") or {}).get("degrees"),
@@ -132,6 +196,9 @@ class WeatherConnector(GoogleConnector):
             "precipitation_chance_percent": ((data.get("precipitation") or {}).get("probability") or {}).get("percent"),
             "uv_index": data.get("uvIndex"),
         }
+        # A ready-to-display sentence so any client shows plain English, not JSON.
+        result["summary"] = summarize_current(result)
+        return result
 
     def read_forecast(self, params: dict) -> dict:
         lat, lng, label = self._resolve_location(params.get("location"))
@@ -160,4 +227,6 @@ class WeatherConnector(GoogleConnector):
                 "temp_min_c": (day.get("minTemperature") or {}).get("degrees"),
                 "condition": self._condition(daytime.get("weatherCondition")),
             })
-        return {"location": label, "days": out, "count": len(out)}
+        result = {"location": label, "days": out, "count": len(out)}
+        result["summary"] = summarize_forecast(result)
+        return result

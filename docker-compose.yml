@@ -26,6 +26,10 @@ services:
       GOOGLE_OAUTH_REDIRECT_URI: http://localhost:5000/api/google/oauth/callback
     ports:
       - "5000:5000"
+    volumes:
+      # Persist chat attachment uploads across container rebuilds (and make
+      # them visible on the host). CHAT_UPLOAD_DIR lives under /app/uploads.
+      - ./backend/uploads:/app/uploads
     depends_on:
       db:
         condition: service_healthy

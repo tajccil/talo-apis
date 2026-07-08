@@ -99,12 +99,22 @@ def is_enabled(config) -> bool:
     return bool(config.get("LLM_ASSIST_ENABLED") and config.get("GEMINI_API_KEY"))
 
 
+def _history_block(history: str | None) -> str:
+    """A prompt fragment carrying the conversation so far (empty when none)."""
+    history = (history or "").strip()
+    if not history:
+        return ""
+    return f"Conversation so far:\n{history}\n\n"
+
+
 def phrase_question(config, intent: str, missing: list[dict], collected: dict,
-                    message: str) -> str | None:
+                    message: str, history: str | None = None) -> str | None:
     """Ask Gemini to phrase ONE natural follow-up question for the missing details.
 
     ``missing`` is the list of still-missing question descriptors (each with a
-    ``field`` and its default ``question`` text). Returns the question string, or
+    ``field`` and its default ``question`` text). ``history`` is the prior
+    conversation transcript (optional) so the question stays in context and
+    never re-asks something already answered. Returns the question string, or
     ``None`` on any failure — the caller then falls back to the deterministic
     template questions, so the flow never breaks.
     """
@@ -112,6 +122,7 @@ def phrase_question(config, intent: str, missing: list[dict], collected: dict,
         return None
     prompt = (
         f"{_now_context(config)}\n\n"
+        f"{_history_block(history)}"
         f"Intent: {intent}\n"
         f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
         f"Still missing (JSON): {json.dumps(missing, ensure_ascii=False)}\n\n"
@@ -153,17 +164,20 @@ def _post_json(config, system: str, prompt: str) -> dict | None:
 
 
 def extract_fields(config, intent: str, fields: list[dict], collected: dict,
-                   asked: list[str], message: str) -> dict | None:
+                   asked: list[str], message: str, history: str | None = None) -> dict | None:
     """Extract any inferable fields from ``message`` for the given intent.
 
     ``fields`` is a list of ``{"name","question","input_type"}`` descriptors.
-    Returns a dict of field -> normalised value, or None on any failure.
+    ``history`` is the prior conversation transcript (optional) so references to
+    earlier turns resolve. Returns a dict of field -> normalised value, or None
+    on any failure.
     """
     if not is_enabled(config) or not (message or "").strip():
         return None
     allowed = {f["name"] for f in fields}
     prompt = (
         f"{_now_context(config)}\n\n"
+        f"{_history_block(history)}"
         f"Intent: {intent}\n"
         f"Fields (JSON): {json.dumps(fields, ensure_ascii=False)}\n"
         f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
@@ -174,6 +188,34 @@ def extract_fields(config, intent: str, fields: list[dict], collected: dict,
     if parsed is None:
         return None
     return {k: v for k, v in parsed.items() if k in allowed and v not in (None, "", [], {})}
+
+
+_SUGGEST_SYSTEM = (
+    "You help a user in an ongoing chat with an automation assistant (calendar, "
+    "email, tasks, contacts, maps, weather, file uploads). Given the conversation "
+    "so far and the user's latest message, propose up to 4 short, useful follow-up "
+    "actions the user might want next.\n"
+    "Rules:\n"
+    '- Respond with JSON ONLY, shaped exactly as: {"suggestions": ["...", "..."]}.\n'
+    "- Each suggestion is a short imperative phrase (max ~8 words).\n"
+    "- Base them on the conversation; never suggest something already just done.\n"
+    '- Return {"suggestions": []} when you have nothing useful to offer.'
+)
+
+
+def suggest(config, history: str | None, message: str) -> list[str] | None:
+    """Context-aware follow-up suggestions, or ``None`` on any failure."""
+    if not is_enabled(config):
+        return None
+    history_block = _history_block(history) or "Conversation so far:\n(empty)\n\n"
+    prompt = f"{history_block}Latest message: {message}"
+    parsed = _post_json(config, _SUGGEST_SYSTEM, prompt)
+    if not parsed:
+        return None
+    items = parsed.get("suggestions")
+    if not isinstance(items, list):
+        return None
+    return [str(x).strip() for x in items if str(x).strip()][:4]
 
 
 def _now_context(config) -> str:
@@ -207,11 +249,13 @@ def _catalog_for_prompt(catalog) -> list[dict]:
     return items
 
 
-def route(config, instruction: str, catalog) -> dict | None:
+def route(config, instruction: str, catalog, history: str | None = None) -> dict | None:
     """Ask Gemini to choose a tool and fill its parameters.
 
-    Returns ``{"tool": str|None, "params": dict, "reason": str}`` on success, or
-    ``None`` on any failure (caller falls back to the rule-based router).
+    ``history`` is the prior conversation transcript (optional) so the model can
+    interpret the request in context. Returns
+    ``{"tool": str|None, "params": dict, "reason": str}`` on success, or ``None``
+    on any failure (caller falls back to the rule-based router).
     """
     instruction = (instruction or "").strip()
     if not instruction:
@@ -223,6 +267,7 @@ def route(config, instruction: str, catalog) -> dict | None:
 
     prompt = (
         f"{_now_context(config)}\n\n"
+        f"{_history_block(history)}"
         f"Available tools (JSON):\n{json.dumps(_catalog_for_prompt(catalog), ensure_ascii=False)}\n\n"
         f"User request: {instruction}"
     )

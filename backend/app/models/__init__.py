@@ -24,6 +24,8 @@ from app.models.chat_attachment import (
     ATTACHMENT_QUEUED,
     ChatAttachment,
 )
+from app.models.chat_message import ROLE_ASSISTANT, ROLE_USER, ChatMessage
+from app.models.conversation import Conversation
 from app.models.connected_account import (
     CONNECTION_ACTIVE,
     CONNECTION_EXPIRED,
@@ -40,6 +42,10 @@ __all__ = [
     "ATTACHMENT_PROCESSING",
     "ATTACHMENT_DONE",
     "ATTACHMENT_FAILED",
+    "Conversation",
+    "ChatMessage",
+    "ROLE_USER",
+    "ROLE_ASSISTANT",
     "AutomationWorkflow",
     "AutomationRun",
     "AuditLog",

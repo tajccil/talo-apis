@@ -51,6 +51,9 @@ services:
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
       SESSION_COOKIE_SAMESITE: "${SESSION_COOKIE_SAMESITE:-Lax}"
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    volumes:
+      # Persist chat attachment uploads across rebuilds/redeploys.
+      - uploads:/app/uploads
     depends_on:
       db:
         condition: service_healthy
@@ -73,3 +76,4 @@ volumes:
   mongodata:
   caddy_data:
   caddy_config:
+  uploads:

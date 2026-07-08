@@ -97,6 +97,13 @@ const messagesFrom = (result: unknown): MailMessage[] | null => {
   return Array.isArray(messages) ? (messages as MailMessage[]) : null;
 };
 
+// A ready-to-display sentence some read tools return (e.g. weather), so the
+// user sees plain English instead of a raw JSON blob.
+const summaryFrom = (result: unknown): string | null => {
+  const summary = (result as { summary?: unknown })?.summary;
+  return typeof summary === "string" && summary.trim() ? summary : null;
+};
+
 // "Alice Doe <a@x.com>" -> "Alice Doe"; a bare address stays as-is.
 const fromName = (from?: string): string => {
   if (!from) return "(unknown sender)";
@@ -359,11 +366,14 @@ export default function AutomationChat() {
         tool: data.tool,
         params: data.payload,
       });
+      // For reads, prefer a backend-provided plain-English summary (e.g. weather)
+      // as the spoken/headline line so the user never sees a raw JSON dump.
+      const readText = summaryFrom(outcome.result) || "Here's what I found.";
       commitResult(
         {
           role: "assistant",
           kind: "result",
-          text: isWrite ? describeAction(data.intent, data.payload) : "Here's what I found.",
+          text: isWrite ? describeAction(data.intent, data.payload) : readText,
           // Writes show only the plain-language line; reads show their data.
           result: isWrite ? undefined : outcome.result,
         },
@@ -541,6 +551,7 @@ function CollectingCard({
 function ResultCard({ text, result }: { text: string; result?: unknown }) {
   const events = eventsFrom(result);
   const messages = messagesFrom(result);
+  const summary = summaryFrom(result);
   return (
     <div className="turn">
       <div className="banner ok small">{text}</div>
@@ -580,6 +591,10 @@ function ResultCard({ text, result }: { text: string; result?: unknown }) {
             ))}
           </ul>
         )
+      ) : summary ? (
+        // The headline banner already shows this plain-English summary; just
+        // suppress the raw JSON dump for summarised reads (e.g. weather).
+        null
       ) : result !== undefined ? (
         <div className="preview"><pre className="json">{JSON.stringify(result, null, 2)}</pre></div>
       ) : null}

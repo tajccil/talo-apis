@@ -118,9 +118,12 @@ def collect():
     data = request.get_json(silent=True) or {}
     message = data.get("message", "")
     state = data.get("state")
+    conversation_id = data.get("conversation_id")
     if not str(message).strip():
         return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
-    return jsonify(collect_service.collect(g.current_user, current_app.config, message, state))
+    return jsonify(collect_service.collect(
+        g.current_user, current_app.config, message, state, conversation_id=conversation_id,
+    ))
 
 
 @automation_bp.post("/execute")
