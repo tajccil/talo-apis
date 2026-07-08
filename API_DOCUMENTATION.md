@@ -2159,3 +2159,76 @@ connected. The `/collect` response already includes `connected: boolean` — use
   Approve and Run
 </button>
 ```
+
+---
+
+## 16. Auth & Calendar (Epic E1)
+
+Endpoints added by Epic E1 — Auth & Calendar Foundation. All calendar routes and
+Microsoft connect require a session (cookie or `Authorization: Bearer <jwt>`).
+Full per-ticket integration guides: [`documentation/epic/epic-1/`](documentation/epic/epic-1/README.md).
+
+### Email / password auth (US-E1-API-1)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/auth/register` | No | `{"email","password"}` (password ≥ 12 chars, not in HIBP) |
+| POST | `/api/auth/login` | No | `{"email","password"}` |
+| POST | `/api/auth/forgot-password` | No | `{"email"}` — always `200` (no user enumeration) |
+| POST | `/api/auth/reset-password` | No | `{"token","new_password"}` |
+
+`register` → `201 {"token","user","created":true}`. `login` → `200 {"token","user"}`.
+Errors: `400 weak_password` / `400 breached_password`, `409 email_taken`,
+`409 account_exists_use_oauth` (email belongs to a Google/Apple account),
+`401 invalid_credentials`, `423 account_locked` (5 failures / 15 min),
+`429` (5 req/min/IP). Passwords are Argon2id-hashed and never returned.
+
+### Google (US-E1-API-2, hardened)
+
+Unchanged surface (`GET /api/auth/login/google`, `POST /api/auth/google/mobile`,
+`GET /api/google/oauth/callback`). Now PKCE **S256** on every flow, encrypted TTL
+state, and the auth rate limit tightened to **5 req/min/IP**.
+
+### Microsoft / Outlook connect (US-E1-API-3)
+
+| Method | Path | Auth | Notes |
+|--------|------|------|-------|
+| GET | `/api/auth/login/microsoft` | **Yes** | Returns `{"authorization_url"}` (PKCE S256) to connect Outlook read-only |
+| GET | `/api/microsoft/oauth/callback` | No | Microsoft redirect URI; validates state, stores the connection, redirects with `connected=microsoft` |
+
+Read-only `Calendars.Read`; tokens stored server-side (client secret never sent
+to native). Graph calls are wrapped in a 10s-timeout circuit breaker. Requires
+`MICROSOFT_OAUTH_CLIENT_ID/SECRET/TENANT_ID` (else `503 oauth_not_configured`).
+
+### Apple Sign-In (US-E1-API-4)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/auth/apple/mobile` | No | `{"identity_token"}` from `expo-apple-authentication` |
+
+Verifies the identity token against Apple's JWKS (aud=`APPLE_CLIENT_ID`).
+→ `200 {"token","user","created"}`. Links to an existing account when the
+verified email matches. Errors: `400 invalid_request`, `401 invalid_identity_token`,
+`503 apple_not_configured`.
+
+### iOS EventKit sync (US-E1-API-6)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/calendar/ios-sync` | Yes | `{"events":[{"title","start_time","end_time","location?"}]}` |
+
+Full-replace snapshot (soft-deletes the prior batch; re-sync never duplicates).
+→ `200 {"synced":n,"provider":"ios"}`. `400 invalid_payload` / `400 invalid_event`
+(validated before any write — no partial writes).
+
+### Unified calendar feed (US-E1-API-5)
+
+| Method | Path | Auth | Query |
+|--------|------|------|-------|
+| GET | `/api/calendar/events` | Yes | `start`, `end` (ISO 8601; optional, default 7-day window) |
+
+Merges Google + Outlook + iOS events, deduped by `(start_time, title)` and sorted
+by start. Canonical event shape:
+`{"id","title","start_time","end_time","location","provider"}`.
+→ `200 {"events":[...],"count":n}`. One provider failing still returns the others;
+no connected calendars → `{"events":[],"count":0}`.
