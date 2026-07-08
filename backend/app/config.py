@@ -94,7 +94,9 @@ class Config:
 
     # --- Rate limiting ---
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
-    OAUTH_RATE_LIMIT = os.getenv("OAUTH_RATE_LIMIT", "20 per minute")
+    # Auth endpoints: 5 req/min/IP per NFR (US-E1-API-2). Env-overridable if the
+    # multi-provider connect flow proves too tight in practice.
+    OAUTH_RATE_LIMIT = os.getenv("OAUTH_RATE_LIMIT", "5 per minute")
     AUTOMATION_RATE_LIMIT = os.getenv("AUTOMATION_RATE_LIMIT", "60 per minute")
     # Auth endpoints are more sensitive than the general OAuth flow (NFR / CAT 02).
     AUTH_PASSWORD_RATE_LIMIT = os.getenv("AUTH_PASSWORD_RATE_LIMIT", "5 per minute")
