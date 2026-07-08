@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
-from app.auth import password_service
+from app.auth import apple_auth, password_service
 from app.auth.client_redirect import origin_allowed, redirect_to_client
 from app.auth.session import (
     clear_session_cookie,
@@ -329,6 +329,77 @@ def google_mobile_signin():
     token = issue_session_token(user)
     return jsonify({
         "token": token,
+        "user": user.to_public_dict(),
+        "created": created,
+    }), 200
+
+
+# --- Sign in with Apple (native id_token verification) — US-E1-API-4 --------
+def _upsert_user_from_apple_claims(sub: str, email: str) -> tuple[User, bool]:
+    """Find-or-create the user for an Apple ``sub``.
+
+    Cross-provider consistency (US-E1-API-1): if the verified Apple email already
+    belongs to a Google/password account, we LINK Apple to it rather than
+    crashing on the unique-email index or creating a duplicate. Apple only sends
+    the email on first authorization, so later logins match by ``sub`` alone.
+    """
+    user = User.objects(apple_subject_id=sub).first()
+    if user is not None:
+        if email and not user.email:
+            user.email = email
+        user.last_login_at = utcnow()
+        user.save()
+        return user, False
+
+    if email:
+        existing = User.objects(email=email).first()
+        if existing is not None:
+            existing.apple_subject_id = sub  # link Apple to the existing account
+            existing.last_login_at = utcnow()
+            existing.save()
+            return existing, False
+
+    user = User(
+        apple_subject_id=sub,
+        # Apple may withhold the email on repeat logins; keep a stable unique value.
+        email=email or f"{sub}@privaterelay.appleid.local",
+        last_login_at=utcnow(),
+    )
+    user.save()
+    return user, True
+
+
+@auth_bp.post("/apple/mobile")
+@limiter.limit(_oauth_limit)
+def apple_mobile_signin():
+    """Exchange a native Apple identity token for an app session (Bearer JWT)."""
+    if not current_app.config.get("APPLE_CLIENT_ID"):
+        return jsonify({
+            "error": "apple_not_configured",
+            "message": "Apple Sign-In is not configured on the backend.",
+        }), 503
+
+    body = request.get_json(silent=True) or {}
+    identity_token = body.get("identity_token")
+    if not identity_token or not isinstance(identity_token, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "identity_token is required."}), 400
+
+    try:
+        claims = apple_auth.verify_apple_identity_token(identity_token)
+    except Exception:
+        return jsonify({"error": "invalid_identity_token",
+                        "message": "Apple identity token verification failed."}), 401
+
+    sub = claims.get("sub")
+    if not sub:
+        return jsonify({"error": "invalid_identity_token",
+                        "message": "Apple identity token is missing a subject."}), 401
+    email = (claims.get("email") or "").strip().lower()
+
+    user, created = _upsert_user_from_apple_claims(sub, email)
+    return jsonify({
+        "token": issue_session_token(user),
         "user": user.to_public_dict(),
         "created": created,
     }), 200
