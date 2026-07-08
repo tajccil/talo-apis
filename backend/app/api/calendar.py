@@ -6,6 +6,7 @@ from __future__ import annotations
 from flask import Blueprint, g, jsonify, request
 
 from app.auth.session import login_required
+from app.calendar import calendar_aggregator
 from app.models import IosSyncedEvent
 from app.models.types import utcnow
 
@@ -14,6 +15,23 @@ calendar_bp = Blueprint("calendar", __name__, url_prefix="/api/calendar")
 
 def _err(slug: str, message: str, status: int):
     return jsonify({"error": slug, "message": message}), status
+
+
+# --- Unified events feed (US-E1-API-5) -----------------------------------
+@calendar_bp.get("/events")
+@login_required
+def unified_events():
+    """Merged, deduped, time-sorted events across Google, Outlook, and iOS.
+
+    Query params: ``start`` and ``end`` (ISO 8601). Both optional — defaults to a
+    7-day window from now. Returns ``{"events": [...], "count": n}``; a provider
+    outage degrades gracefully (that provider is skipped, others still return),
+    and no connected calendars yields an empty list, not an error.
+    """
+    start = request.args.get("start") or None
+    end = request.args.get("end") or None
+    events = calendar_aggregator.get_unified_events(g.current_user, start, end)
+    return jsonify({"events": events, "count": len(events)}), 200
 
 
 # --- iOS EventKit sync (US-E1-API-6) -------------------------------------
