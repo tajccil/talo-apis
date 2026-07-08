@@ -19,11 +19,13 @@ from app.auth.session import (
 from app.extensions import limiter
 from app.integrations.core import scope_registry, token_manager
 from app.integrations.google import auth as gauth
+from app.integrations.microsoft import auth as msauth
 from app.models import User
 from app.models.types import utcnow
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 google_oauth_bp = Blueprint("google_oauth", __name__, url_prefix="/api/google")
+microsoft_oauth_bp = Blueprint("microsoft_oauth", __name__, url_prefix="/api/microsoft")
 
 
 def _oauth_limit():
@@ -330,6 +332,77 @@ def google_mobile_signin():
         "user": user.to_public_dict(),
         "created": created,
     }), 200
+
+
+# --- Microsoft OAuth (connect Outlook calendar, read-only) — US-E1-API-3 ----
+def _ms_config_error(missing: list[str]):
+    return jsonify({
+        "error": "oauth_not_configured",
+        "message": "Microsoft OAuth is not configured on the backend.",
+        "missing_config": missing,
+    }), 503
+
+
+@auth_bp.get("/login/microsoft")
+@login_required
+@limiter.limit(_oauth_limit)
+def login_microsoft():
+    """Start connecting the signed-in user's Outlook calendar. Returns the consent URL."""
+    missing = msauth.missing_config()
+    if missing:
+        return _ms_config_error(missing)
+
+    return_to = request.args.get("return_to")
+    if return_to and not _origin_allowed(return_to):
+        return jsonify({"error": "invalid_return_to",
+                        "message": "return_to origin is not allowed."}), 400
+
+    url, _ = msauth.build_authorization_url(user_id=str(g.current_user.id), return_to=return_to)
+    return jsonify({"authorization_url": url})
+
+
+@microsoft_oauth_bp.get("/oauth/callback")
+@limiter.limit(_oauth_limit)
+def microsoft_oauth_callback():
+    """Microsoft redirect URI: validate state, exchange code, store the connection."""
+    if request.args.get("error"):
+        return _frontend_redirect("/", connect_error=request.args.get("error"))
+
+    code = request.args.get("code")
+    state_raw = request.args.get("state")
+    if not code or not state_raw:
+        return _frontend_redirect("/", connect_error="missing_code_or_state")
+
+    try:
+        state = msauth.read_state(state_raw)  # forged/expired -> raises (CSRF guard)
+    except Exception:
+        return _frontend_redirect("/", connect_error="invalid_state")
+
+    # The encrypted state is unforgeable, so trusting its user_id is safe.
+    user = User.objects(id=state.get("user_id")).first() if state.get("user_id") else None
+    if user is None:
+        return _frontend_redirect("/", connect_error="session_mismatch")
+
+    try:
+        tokens = msauth.exchange_code(code, state["cv"])
+    except Exception:
+        return _frontend_redirect("/", connect_error="token_exchange_failed")
+
+    account_id, email = msauth.account_identity(tokens)
+    token_manager.save_connection(
+        user=user,
+        provider="microsoft",
+        provider_account_id=account_id or email or "microsoft",
+        refresh_token=tokens.get("refresh_token"),
+        scopes=msauth.granted_scope_list(tokens),
+        access_token=tokens.get("access_token"),
+        expires_in=tokens.get("expires_in"),
+    )
+
+    return_to = state.get("return_to")
+    if return_to and _origin_allowed(return_to):
+        return redirect_to_client(return_to, connected="microsoft")
+    return _frontend_redirect("/dashboard", connected="microsoft")
 
 
 def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):

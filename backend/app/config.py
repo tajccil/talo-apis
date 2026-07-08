@@ -50,6 +50,19 @@ class Config:
     # Optional: iOS OAuth client id (id_token aud on native iOS sign-in).
     GOOGLE_IOS_CLIENT_ID = os.getenv("GOOGLE_IOS_CLIENT_ID", "")
 
+    # --- Microsoft Entra / Graph OAuth (server-side only; US-E1-API-3) ---
+    MICROSOFT_OAUTH_CLIENT_ID = os.getenv("MICROSOFT_OAUTH_CLIENT_ID", "")
+    MICROSOFT_OAUTH_CLIENT_SECRET = os.getenv("MICROSOFT_OAUTH_CLIENT_SECRET", "")
+    # "common" allows any Microsoft (work/school/personal) account; a specific
+    # tenant id locks sign-in to one organisation.
+    MICROSOFT_TENANT_ID = os.getenv("MICROSOFT_TENANT_ID", "common")
+    MICROSOFT_OAUTH_REDIRECT_URI = os.getenv(
+        "MICROSOFT_OAUTH_REDIRECT_URI", "http://localhost:5000/api/microsoft/oauth/callback"
+    )
+
+    # --- Apple Sign-In (native id_token verification; US-E1-API-4) ---
+    APPLE_CLIENT_ID = os.getenv("APPLE_CLIENT_ID", "")
+
     # --- Token encryption (Fernet key; never exposed) ---
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
 

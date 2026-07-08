@@ -34,10 +34,11 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.chat import chat_bp
     from app.api.connections import connections_bp
     from app.api.maps import maps_bp
-    from app.auth.routes import auth_bp, google_oauth_bp
+    from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(google_oauth_bp)
+    app.register_blueprint(microsoft_oauth_bp)
     app.register_blueprint(connections_bp)
     app.register_blueprint(maps_bp)
     app.register_blueprint(automation_bp)
