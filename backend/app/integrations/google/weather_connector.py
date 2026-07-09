@@ -35,11 +35,11 @@ def summarize_current(r: dict) -> str:
     temp = _deg(r.get("temperature_c"))
     cond = (r.get("condition") or "").strip().lower()
     if temp and cond:
-        lead = f"It's {temp} and {cond} in {loc}"
+        lead = f"The weather of {loc} is {temp} and {cond}"
     elif temp:
-        lead = f"It's {temp} in {loc}"
+        lead = f"The weather of {loc} is {temp}"
     elif cond:
-        lead = f"It's {cond} in {loc}"
+        lead = f"The weather of {loc} is {cond}"
     else:
         lead = f"Here's the current weather for {loc}"
 
@@ -61,7 +61,10 @@ def summarize_current(r: dict) -> str:
     if isinstance(uv, (int, float)):
         extras.append(f"UV index {round(uv)}")
 
-    return f"{lead} ({', '.join(extras)})." if extras else f"{lead}."
+    base = f"{lead} ({', '.join(extras)})" if extras else lead
+    # A gentle prompt to refine to a specific area (only when we know the place).
+    follow_up = f" Which area of {loc} are you looking for specifically?" if r.get("location") else ""
+    return f"{base}.{follow_up}"
 
 
 def summarize_forecast(r: dict) -> str:

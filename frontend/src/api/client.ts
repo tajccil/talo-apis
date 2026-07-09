@@ -10,12 +10,15 @@ export interface ApiError {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
+  // FormData (file uploads) is sent as-is: the browser sets the multipart
+  // Content-Type (with boundary) itself, so we must NOT set it here.
+  const isForm = typeof FormData !== "undefined" && body instanceof FormData;
   try {
     res = await fetch(path, {
       method,
       credentials: "include",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
+      headers: body && !isForm ? { "Content-Type": "application/json" } : undefined,
+      body: body === undefined ? undefined : isForm ? (body as FormData) : JSON.stringify(body),
     });
   } catch {
     throw Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
@@ -51,6 +54,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
+  postForm: <T>(path: string, form: FormData) => request<T>("POST", path, form),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
   del: <T>(path: string) => request<T>("DELETE", path),
 };

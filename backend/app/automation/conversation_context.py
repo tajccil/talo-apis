@@ -19,6 +19,17 @@ _ATTACHMENT_HINTS = (
     "pdf", "document", "the doc", "attachment", "file i", "the file",
     "uploaded", "upload", "photo", "image", "picture", "earlier",
 )
+# Phrases that mean "answer about the file I just uploaded" even without naming
+# it explicitly (e.g. "what is in the content", "summarise this"). Specific
+# enough that they don't hijack ordinary requests.
+_CONTENT_CUES = (
+    "content", "what is in", "what's in", "whats in", "in this", "in the file",
+    "read this", "read the", "what does it say", "what does this say",
+    "what does it contain", "summarize this", "summarise this", "summary of this",
+    "explain this", "describe this", "extract", "this file", "this pdf",
+    "this image", "this photo", "this document", "about this file",
+    "tell me about this", "analyse this", "analyze this",
+)
 
 # Deterministic follow-up suggestions per tool, used when the LLM assist is off.
 _TOOL_SUGGESTIONS = {
@@ -92,6 +103,32 @@ def resolve_referenced_attachment(message, user, conversation_id):
         if img:
             return img.to_public_dict()
     return atts[0].to_public_dict()
+
+
+def attachment_query_target(message, user, conversation_id):
+    """Return the ChatAttachment a message is asking about, else ``None``.
+
+    Triggers when the message explicitly references an upload (``_ATTACHMENT_HINTS``)
+    or carries a content-question cue (``_CONTENT_CUES``) AND the conversation has
+    at least one attachment. Prefers a type named in the text (pdf/photo),
+    otherwise the newest upload. Returns the model object (not a dict) so the
+    caller can read its stored file.
+    """
+    low = (message or "").lower()
+    if not (any(h in low for h in _ATTACHMENT_HINTS) or any(c in low for c in _CONTENT_CUES)):
+        return None
+    atts = recent_attachments(user, conversation_id)  # newest-first
+    if not atts:
+        return None
+    if "pdf" in low or "document" in low:
+        pdf = next((a for a in atts if a.content_type == "application/pdf"), None)
+        if pdf:
+            return pdf
+    if any(w in low for w in ("photo", "image", "picture", "png", "jpg", "jpeg")):
+        img = next((a for a in atts if (a.content_type or "").startswith("image/")), None)
+        if img:
+            return img
+    return atts[0]
 
 
 def follow_up_suggestions(config, schema, history_text, message):

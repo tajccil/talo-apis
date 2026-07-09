@@ -153,6 +153,20 @@ body {
 }
 .send:disabled { opacity: .45; cursor: not-allowed; }
 
+/* Attach (file upload) button in the composer — mirrors the mic button. */
+.attach {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
+  border: 1px solid var(--line); background: #fff; color: var(--ink); display: grid; place-items: center;
+}
+.attach:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); }
+.attach:disabled { opacity: .45; cursor: not-allowed; }
+
+/* An uploaded-file chip inside a user bubble. */
+.attach-chip { display: inline-flex; align-items: center; gap: 8px; }
+.attach-chip .attach-icon { font-size: 16px; line-height: 1; }
+.attach-chip .attach-name { font-weight: 600; word-break: break-all; }
+.attach-chip .attach-meta { opacity: .7; font-size: 12px; }
+
 /* Mic (dictation) button in the composer. */
 .mic {
   flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
@@ -248,3 +262,48 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
   .event-when { flex-basis: 100%; }
   .event-link { margin-left: 0; }
 }
+
+/* ---- Conversation history sidebar (ChatGPT-style) ---- */
+.chat-shell { display: flex; height: 100dvh; overflow: hidden; }
+.chat-shell .chat { flex: 1 1 auto; min-width: 0; height: 100dvh; }
+
+.chat-sidebar {
+  flex: 0 0 264px; width: 264px;
+  background: var(--card); border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; height: 100dvh;
+  transition: margin-left .2s ease;
+}
+.chat-shell.collapsed .chat-sidebar { margin-left: -264px; }
+
+.sidebar-head { display: flex; align-items: center; gap: 8px; padding: 12px; border-bottom: 1px solid var(--line); }
+.sidebar-new { flex: 1 1 auto; }
+
+.conv-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+.conv-empty { color: var(--muted); font-size: 13px; padding: 10px 8px; }
+
+.conv-item {
+  display: flex; align-items: center; gap: 6px;
+  padding: 9px 10px; border-radius: 8px; border: 1px solid transparent;
+  color: var(--ink); cursor: pointer; font-size: 13.5px;
+}
+.conv-item:hover { background: var(--bg); }
+.conv-item.active { background: var(--bg); border-color: var(--line); font-weight: 600; }
+.conv-title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-del {
+  flex: 0 0 auto; border: none; background: transparent; color: var(--muted);
+  font-size: 16px; line-height: 1; cursor: pointer; padding: 0 4px; border-radius: 6px;
+  opacity: 0; transition: opacity .15s ease;
+}
+.conv-item:hover .conv-del, .conv-item.active .conv-del { opacity: 1; }
+.conv-del:hover { color: var(--danger); background: #fdecea; }
+
+.sidebar-toggle { margin-right: 4px; }
+
+/* On small screens the sidebar overlays the chat instead of pushing it. */
+@media (max-width: 720px) {
+  .chat-sidebar { position: fixed; top: 0; left: 0; z-index: 40; box-shadow: var(--shadow); }
+  .chat-shell.collapsed .chat-sidebar { margin-left: -264px; }
+}
+
+/* A summarised read (e.g. weather) shown as normal reply text, not a banner. */
+.result-text { margin: 0; color: var(--ink); line-height: 1.5; white-space: pre-wrap; }

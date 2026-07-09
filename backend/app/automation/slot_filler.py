@@ -236,6 +236,29 @@ def find_emails(text: str) -> list[str]:
     return _EMAIL_RE.findall(text or "")
 
 
+# "no", "that's everyone", "bob@x.com and that's all" — the ways a user closes an
+# optional "anyone else?" round.
+_DECLINE = re.compile(
+    r"^(?:no|nope|nah|none|no\s?one|nobody|nothing|no more|not really|"
+    r"no thanks?|no thank you|skip(?: it)?|done|finished?|"
+    r"that'?s (?:all|it|everyone|enough)|that is all|just me|only me|"
+    r"go ahead|proceed|book it|create it|all set)"
+    r"(?:\s+else)?[\s.!,]*$",
+    re.I,
+)
+_CONJUNCTIONS = re.compile(r"\b(?:and|also|plus|add|invite)\b", re.I)
+
+
+def is_decline(message: str) -> bool:
+    """True when the message declines to add anything more.
+
+    Any addresses it carries are extracted separately, so they are stripped out
+    first: "bob@x.com and that's all" both invites Bob and closes the round.
+    """
+    text = _CONJUNCTIONS.sub(" ", _EMAIL_RE.sub(" ", message or ""))
+    return bool(_DECLINE.match(text.strip()))
+
+
 # Phrases that begin a date/time/duration/attendee clause; the title ends here.
 _CLAUSE_START = re.compile(
     r"\b(?:on|at|from|for|with|to|till|until|by|next|this|coming|today|tonight|tomorrow|"
@@ -408,6 +431,72 @@ def extract_cancel_event(message: str, collected: dict, asked: list[str], now: d
     if iso_date and not collected.get("startDate"):
         out["startDate"] = iso_date
 
+    return out
+
+
+# --- reminder extractor -----------------------------------------------------
+
+# "set a reminder to …", "remind me about …", "create a reminder that …".
+_REMINDER_LEAD = re.compile(
+    r"^\s*(?:please\s+|kindly\s+|can\s+you\s+|could\s+you\s+|"
+    r"i\s+(?:need|want|would\s+like|'?d\s+like)\s+(?:you\s+)?to\s+)?"
+    r"(?:(?:set|create|add|make|put|schedule)\s+(?:up\s+)?(?:an?\s+|the\s+|another\s+|new\s+)*"
+    r"reminders?(?:\s+(?:to|for|about|that|saying))?"
+    r"|remind\s+me(?:\s+(?:to|about|that))?)\s*",
+    re.I,
+)
+_REMINDER_ARTICLE = re.compile(r"^(?:the|a|an|my)\s+", re.I)
+
+
+def _clean_reminder_title(raw: str) -> str | None:
+    """Trim and capitalise. Unlike ``_clean_title`` this keeps a leading object
+    noun, because "call mom" and "meeting notes" are the reminder itself."""
+    t = re.sub(r"^[\s:,;.\-\"']+|[\s:,;.\-\"']+$", "", raw or "")
+    if not t or t.lower() in _OBJECT_NOUNS:
+        return None
+    return t[0].upper() + t[1:]
+
+
+def extract_reminder_title(message: str, asking_title: bool) -> str | None:
+    """What the reminder is *about*, minus the "remind me to" lead-in.
+
+    "set a reminder to call mom tomorrow at 4pm" -> "Call mom". When the message
+    leads with the time ("remind me at 4pm to …") the head is empty and we return
+    None, so the flow simply asks what the reminder is about.
+    """
+    if not message:
+        return None
+    marker = _TRAILING_MARKER.search(message)
+    if marker:
+        cand = _head_before_clause(message[marker.end():])
+        if cand:
+            return cand
+
+    stripped = _REMINDER_LEAD.sub("", message, count=1)
+    if stripped == message and not asking_title:
+        return None
+    return _head_before_clause(stripped)
+
+
+def _head_before_clause(rest: str) -> str | None:
+    """Everything up to the first date/time clause, minus a lead-in article."""
+    rest = _REMINDER_ARTICLE.sub("", rest.strip(), count=1)
+    clause = _CLAUSE_START.search(rest)
+    return _clean_reminder_title(rest[: clause.start() if clause else len(rest)])
+
+
+def extract_reminder(message: str, collected: dict, asked: list, now: datetime | None) -> dict:
+    """Date/time for the reminder plus what it is about. Reminders have no invitees."""
+    collected = collected or {}
+    out = dict(extract_calendar(message, collected, asked, now))
+    out.pop("attendees", None)
+    out.pop("endDate", None)
+
+    out.pop("title", None)
+    if not collected.get("title"):
+        title = extract_reminder_title(message, "title" in (asked or []))
+        if title:
+            out["title"] = title
     return out
 
 

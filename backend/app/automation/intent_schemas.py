@@ -43,6 +43,7 @@ class Requirement:
 
 
 _EVENT_TITLES = ("Client meeting", "Interview", "Project sync", "1:1", "Team standup", "Doctor appointment")
+_REMINDER_TITLES = ("Call the dentist", "Pay the invoice", "Submit the report", "Take a break")
 
 
 def _is_blank(value) -> bool:
@@ -100,7 +101,26 @@ class IntentSchema:
 
 
 class _CalendarSchema(IntentSchema):
-    """Calendar/Meet: granular date+time collection, end-from-duration, no re-asking the date."""
+    """Calendar/Meet: granular date+time collection, end-from-duration, no re-asking the date.
+
+    A Meet also needs people. It asks for one invitee (a Meet with nobody in it
+    is not a meeting), then offers one optional round per extra person: the
+    round closes as soon as a reply carries no new address — "no", "that's all",
+    or anything else without an @ in it. ``attendees_done`` records that close.
+    """
+
+    def _wants_attendees(self) -> bool:
+        return self.intent == "create_meeting"
+
+    def _needs_first_attendee(self, collected: dict) -> bool:
+        return self._wants_attendees() and _is_blank(collected.get("attendees"))
+
+    def _needs_more_attendees(self, collected: dict) -> bool:
+        return (
+            self._wants_attendees()
+            and not _is_blank(collected.get("attendees"))
+            and not collected.get("attendees_done")
+        )
 
     def questions_for(self, collected: dict) -> list[dict]:
         collected = collected or {}
@@ -142,11 +162,19 @@ class _CalendarSchema(IntentSchema):
             })
 
         # Attendees are required only for a Meet meeting.
-        if self.intent == "create_meeting" and _is_blank(collected.get("attendees")):
+        if self._needs_first_attendee(collected):
             qs.append({
                 "field": "attendees", "fields": ["attendees"],
-                "question": "Who should be invited? (email addresses)",
+                "question": "Who should I invite? Share at least one email address.",
                 "input_type": "email_list", "placeholder": "name@example.com", "suggestions": [],
+            })
+        elif not qs and self._needs_more_attendees(collected):
+            # Only once the meeting itself is fully specified — never interleave
+            # "anyone else?" with a still-missing end time.
+            qs.append({
+                "field": "attendees_more", "fields": ["attendees_done"],
+                "question": "Anyone else to invite? Send another email address, or say no to skip.",
+                "input_type": "text", "placeholder": "no", "suggestions": [],
             })
         return qs
 
@@ -156,7 +184,7 @@ class _CalendarSchema(IntentSchema):
             return False
         if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
             return False
-        if self.intent == "create_meeting" and _is_blank(collected.get("attendees")):
+        if self._needs_first_attendee(collected) or self._needs_more_attendees(collected):
             return False
         return True
 
@@ -207,6 +235,84 @@ def _combine(iso_date: str, hm: str) -> datetime | None:
         return datetime(y, mo, d, h, m)
     except (ValueError, TypeError):
         return None
+
+
+class _ReminderSchema(IntentSchema):
+    """A reminder: what to be reminded about, and when.
+
+    Google dropped standalone Reminders into Tasks, whose ``due`` field discards
+    the time of day — so a timed reminder is a short calendar event with a popup
+    firing *at* the moment it is due. It shares ``calendar_create_event`` with
+    ``create_calendar_event``, which is why it is keyed by intent, not by tool.
+    """
+
+    default_minutes = 15
+
+    def questions_for(self, collected: dict) -> list[dict]:
+        collected = collected or {}
+        qs: list[dict] = []
+        has_date = not _is_blank(collected.get("startDate"))
+        has_time = not _is_blank(collected.get("startTime"))
+
+        if _is_blank(collected.get("title")):
+            qs.append({
+                "field": "title", "fields": ["title"],
+                "question": "What should I remind you about?",
+                "input_type": "text", "placeholder": "Call the dentist",
+                "suggestions": list(_REMINDER_TITLES),
+            })
+
+        if not has_date and not has_time:
+            qs.append({
+                "field": "start", "fields": ["startDate", "startTime"],
+                "question": "When should I remind you?",
+                "input_type": "text", "placeholder": "tomorrow at 4 pm", "suggestions": [],
+            })
+        elif not has_time:
+            qs.append({
+                "field": "startTime", "fields": ["startTime"],
+                "question": "What time should I remind you?",
+                "input_type": "text", "placeholder": "4 pm", "suggestions": [],
+            })
+        elif not has_date:
+            qs.append({
+                "field": "startDate", "fields": ["startDate"],
+                "question": "Which day should I remind you?",
+                "input_type": "text", "placeholder": "tomorrow", "suggestions": [],
+            })
+        return qs
+
+    def is_complete(self, collected: dict) -> bool:
+        collected = collected or {}
+        return not any(_is_blank(collected.get(k)) for k in ("title", "startDate", "startTime"))
+
+    def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
+        collected = collected or {}
+        start_date = slot_filler.resolve_date(collected.get("startDate"), now)
+        start_dt = _combine(start_date, collected.get("startTime")) if start_date else None
+        if not start_dt:
+            return {}
+
+        minutes = collected.get("duration") or self.default_minutes
+        if isinstance(minutes, str):
+            minutes = slot_filler.parse_duration(minutes) or self.default_minutes
+        end_dt = _combine(start_date, collected["endTime"]) if not _is_blank(collected.get("endTime")) else None
+        if end_dt is None or end_dt <= start_dt:
+            end_dt = start_dt + timedelta(minutes=int(minutes))
+
+        payload = {
+            "title": collected.get("title"),
+            "start": start_dt.isoformat(),
+            "end": end_dt.isoformat(),
+            # Notify at the moment it is due rather than the calendar's default
+            # "10 minutes before" — otherwise "remind me at 4" pings at 3:50.
+            "reminder_minutes": 0,
+        }
+        if timezone:
+            payload["timezone"] = timezone
+        if not _is_blank(collected.get("description")):
+            payload["description"] = collected["description"]
+        return payload
 
 
 class _CancelEventSchema(IntentSchema):
@@ -398,6 +504,15 @@ _SCHEMAS: list[IntentSchema] = [
         intent="create_meeting", tool="meet_create_meeting", mode="write",
         fields=_calendar_fields(meet=True), requirements=[], extractor="calendar",
     ),
+    _ReminderSchema(
+        intent="create_reminder", tool="calendar_create_event", mode="write",
+        fields=[
+            Field("title", "What should I remind you about?", "text", "Call the dentist", _REMINDER_TITLES),
+            Field("startDate", "Which day should I remind you?", "text", "tomorrow"),
+            Field("startTime", "What time should I remind you?", "text", "4 pm"),
+        ],
+        requirements=[], extractor="reminder",
+    ),
     _CancelEventSchema(
         intent="cancel_calendar_event", tool="calendar_cancel_event", mode="write",
         fields=[
@@ -539,8 +654,12 @@ _SCHEMAS: list[IntentSchema] = [
     ),
 ]
 
-_BY_TOOL = {s.tool: s for s in _SCHEMAS}
 _BY_INTENT = {s.intent: s for s in _SCHEMAS}
+# First schema wins per tool: several intents can share one tool (a reminder is a
+# calendar event), and the first listed is that tool's default reading.
+_BY_TOOL: dict[str, IntentSchema] = {}
+for _s in _SCHEMAS:
+    _BY_TOOL.setdefault(_s.tool, _s)
 
 
 def for_tool(tool_name: str) -> IntentSchema | None:
@@ -549,3 +668,12 @@ def for_tool(tool_name: str) -> IntentSchema | None:
 
 def for_intent(intent_name: str) -> IntentSchema | None:
     return _BY_INTENT.get(intent_name)
+
+
+def resolve(name: str) -> IntentSchema | None:
+    """Look up by intent name first, then by tool name.
+
+    Intent routing yields tool names for most requests but an intent name where
+    two intents share a tool (``create_reminder`` vs ``create_calendar_event``).
+    """
+    return _BY_INTENT.get(name) or _BY_TOOL.get(name)

@@ -17,6 +17,23 @@ const GREETING =
   "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then run it " +
   "and show you what happened. Keep typing to refine the same request.";
 
+// Attachments: what the backend /api/chat/attachments endpoint accepts.
+const ATTACH_ACCEPT = "application/pdf,image/jpeg,image/png";
+const ATTACH_MAX_BYTES = 10 * 1024 * 1024; // mirror CHAT_ATTACHMENT_MAX_BYTES
+
+interface Attachment {
+  attachment_id: string;
+  filename: string | null;
+  content_type: string;
+  size_bytes: number;
+  status: string;
+}
+
+const humanSize = (bytes: number) =>
+  bytes < 1024 ? `${bytes} B`
+  : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(0)} KB`
+  : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
 interface Question {
   field: string;
   fields?: string[];
@@ -24,6 +41,25 @@ interface Question {
   input_type: "text" | "textarea" | "email_list" | "email" | "datetime";
   placeholder?: string;
   suggestions?: string[];
+}
+
+// A conversation summary for the left sidebar (GET /api/chat/conversations).
+interface ConvSummary {
+  conversation_id: string;
+  title: string | null;
+  updated_at?: string | null;
+  message_count?: number;
+}
+
+// A stored message when reopening a conversation (GET /api/chat/conversations/:id).
+interface StoredMessage {
+  message_id: string;
+  role: "user" | "assistant";
+  kind?: string | null;
+  text?: string | null;
+  tool?: string | null;
+  result?: unknown;
+  attachments?: Attachment[];
 }
 
 // One backend turn of the requirement-collection flow.
@@ -51,6 +87,7 @@ interface CollectResponse {
 // the collecting bubble; only the last bubble is actionable.
 type ChatMessage =
   | { role: "user"; kind: "text"; text: string }
+  | { role: "user"; kind: "attachment"; attachment: Attachment }
   | { role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err" }
   | { role: "assistant"; kind: "collecting"; flow: CollectResponse }
   | { role: "assistant"; kind: "result"; text: string; result?: unknown };
@@ -119,46 +156,54 @@ const fmtMailDate = (raw?: string): string => {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 
-// Human-readable "when" from a compiled payload's start/end ISO strings.
+const fmtDay = (d: Date) => d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+const fmtTime = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+// "on Friday, 10 July from 4:00 pm to 5:00 pm", from a payload's ISO strings.
 function fmtWhen(startISO?: string, endISO?: string): string {
   if (!startISO) return "";
   const s = new Date(startISO);
   if (Number.isNaN(s.getTime())) return String(startISO);
-  const day = s.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
-  const st = s.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  if (endISO) {
-    const e = new Date(endISO);
-    if (!Number.isNaN(e.getTime())) {
-      const et = e.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-      return `${day}, ${st}–${et}`;
-    }
+  const e = endISO ? new Date(endISO) : null;
+  if (!e || Number.isNaN(e.getTime())) return `on ${fmtDay(s)} at ${fmtTime(s)}`;
+  if (e.toDateString() === s.toDateString()) {
+    return `on ${fmtDay(s)} from ${fmtTime(s)} to ${fmtTime(e)}`;
   }
-  return `${day}, ${st}`;
+  return `from ${fmtDay(s)} at ${fmtTime(s)} to ${fmtDay(e)} at ${fmtTime(e)}`;
 }
 
 const quote = (s: unknown) => (s ? `“${s}”` : "(untitled)");
 const toList = (to: unknown) => (Array.isArray(to) ? to.join(", ") : to ? String(to) : "");
+const join = (xs: unknown) =>
+  Array.isArray(xs) && xs.length
+    ? xs.length === 1 ? String(xs[0]) : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`
+    : "";
 
-// Plain-language description of what a completed write action just did — built
-// from the intent + compiled payload, so no raw JSON is ever shown.
+// Fallback for when /approve returns no `summary` (the backend owns the wording
+// so every client says the same thing). Built from the intent + compiled payload,
+// so a raw JSON payload is never shown back to the user.
 function describeAction(intent: string | undefined, payload?: Record<string, unknown>): string {
   const p = (payload || {}) as Record<string, any>;
   const when = fmtWhen(p.start, p.end);
-  const whenSuffix = when ? ` for ${when}` : "";
+  const whenSuffix = when ? ` ${when}` : "";
   switch (intent) {
-    case "create_calendar_event":
-      return `Created the calendar event ${quote(p.title)}${whenSuffix}.`;
-    case "create_meeting": {
-      const who = Array.isArray(p.attendees) && p.attendees.length ? ` with ${p.attendees.join(", ")}` : "";
-      return `Set up the Google Meet ${quote(p.title)}${whenSuffix}${who}.`;
+    case "create_calendar_event": {
+      const who = join(p.attendees);
+      return `Added a calendar event ${quote(p.title)}${whenSuffix}${who ? ` with ${who}` : ""}.`;
     }
+    case "create_meeting": {
+      const who = join(p.attendees);
+      return `Added a Google Meet ${quote(p.title)}${whenSuffix}${who ? ` with ${who}` : ""}.`;
+    }
+    case "create_reminder":
+      return `Added a reminder ${quote(p.title)}${fmtWhen(p.start) ? ` ${fmtWhen(p.start)}` : ""}.`;
     case "send_email": {
       const to = toList(p.to);
-      return `Sent your email${to ? ` to ${to}` : ""}${p.subject ? ` — “${p.subject}”` : ""}.`;
+      return `Sent your email${to ? ` to ${to}` : ""}${p.subject ? ` about ${quote(p.subject)}` : ""}.`;
     }
     case "create_draft": {
       const to = toList(p.to);
-      return `Saved a draft${to ? ` to ${to}` : ""}${p.subject ? ` — “${p.subject}”` : ""}.`;
+      return `Saved a draft${to ? ` to ${to}` : ""}${p.subject ? ` about ${quote(p.subject)}` : ""}.`;
     }
     case "create_task":
       return `Added the task ${quote(p.title)}.`;
@@ -214,15 +259,119 @@ export default function AutomationChat() {
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
 
+  // Conversation history (ChatGPT-style): the left sidebar lists past chats and
+  // the active one is persisted + reloaded via /api/chat/conversations.
+  const [conversations, setConversations] = useState<ConvSummary[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const spokenRef = useRef(-1); // index of the last assistant bubble read aloud
   // The single result bubble for the current automation. When the user re-prompts
   // to refine, we drop this one and append the updated result so it "changes in
   // place" at the tail instead of stacking a new card each turn.
   const activeResultRef = useRef<ChatMessage | null>(null);
+  // Mirror of conversationId for use inside async handlers (avoids stale closures
+  // when a fresh conversation is created mid-send).
+  const conversationIdRef = useRef<string | null>(null);
 
   const push = (m: ChatMessage) => setMessages((prev) => [...prev, m]);
+
+  function setConvId(id: string | null) {
+    conversationIdRef.current = id;
+    setConversationId(id);
+  }
+
+  // --- conversation history helpers ---
+  async function loadConversations() {
+    try {
+      const data = await api.get<{ conversations: ConvSummary[] }>("/api/chat/conversations");
+      setConversations(data.conversations || []);
+    } catch {
+      /* sidebar is best-effort; ignore load failures */
+    }
+  }
+
+  // Return the active conversation id, creating one on first use.
+  async function ensureConversation(firstText?: string): Promise<string> {
+    if (conversationIdRef.current) return conversationIdRef.current;
+    const convo = await api.post<ConvSummary>(
+      "/api/chat/conversations",
+      firstText ? { title: firstText.slice(0, 80) } : {},
+    );
+    setConvId(convo.conversation_id);
+    return convo.conversation_id;
+  }
+
+  // Persist one rendered bubble so the conversation can be reopened later.
+  async function persistMessage(
+    convId: string,
+    body: {
+      role: "user" | "assistant";
+      kind?: string;
+      text?: string;
+      tool?: string;
+      result?: unknown;
+      attachment_ids?: string[];
+    },
+  ) {
+    try {
+      await api.post(`/api/chat/conversations/${convId}/messages`, body);
+    } catch {
+      /* persistence is best-effort; never block the chat on it */
+    }
+  }
+
+  // Rebuild the visible transcript from stored messages when reopening a chat.
+  function toUiMessages(stored: StoredMessage[]): ChatMessage[] {
+    const out: ChatMessage[] = [];
+    for (const m of stored) {
+      if (m.role === "user") {
+        for (const att of m.attachments || []) {
+          out.push({ role: "user", kind: "attachment", attachment: att });
+        }
+        if (m.text) out.push({ role: "user", kind: "text", text: m.text });
+      } else if (m.kind === "result") {
+        out.push({ role: "assistant", kind: "result", text: m.text || "Here's what I found.", result: m.result });
+      } else if (m.text) {
+        out.push({ role: "assistant", kind: "text", text: m.text });
+      }
+    }
+    return out;
+  }
+
+  async function openConversation(id: string) {
+    stopSpeaking();
+    dictation.stop();
+    try {
+      const data = await api.get<{ conversation: ConvSummary; messages: StoredMessage[] }>(
+        `/api/chat/conversations/${id}`,
+      );
+      const ui = toUiMessages(data.messages || []);
+      setConvId(id);
+      setFlow(null);
+      activeResultRef.current = null;
+      spokenRef.current = ui.length - 1; // don't read reloaded history aloud
+      setMessages(ui);
+      if (window.matchMedia("(max-width: 720px)").matches) setSidebarOpen(false);
+    } catch (e: any) {
+      push({ role: "assistant", kind: "text", tone: "err",
+             text: e?.payload?.message || "Couldn't open that conversation." });
+    }
+  }
+
+  async function deleteConversation(id: string, e: React.MouseEvent) {
+    e.stopPropagation(); // don't also open it
+    try {
+      await api.del(`/api/chat/conversations/${id}`);
+    } catch {
+      /* ignore */
+    }
+    if (conversationIdRef.current === id) newChat();
+    void loadConversations();
+  }
 
   // Speech-to-text: interim words stream into the composer so the user sees what
   // was heard, then the final transcript auto-sends — no need to tap send.
@@ -288,11 +437,18 @@ export default function AutomationChat() {
     dictation.stop();
     spokenRef.current = -1;
     activeResultRef.current = null;
+    setConvId(null); // next message starts a fresh conversation
     setMessages([]);
     setFlow(null);
     setInput("");
     setBusy(false);
   }
+
+  // Load the conversation list once on mount so the sidebar is populated.
+  useEffect(() => {
+    void loadConversations();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Append the result, or — when refining an already-run automation — replace the
   // previous result bubble so a single, evolving result stays at the tail.
@@ -304,6 +460,50 @@ export default function AutomationChat() {
       activeResultRef.current = msg;
       return [...base, msg];
     });
+  }
+
+  // Upload a file to /api/chat/attachments (multipart). Shows the file as a user
+  // bubble and the backend's stored-attachment metadata as an assistant reply.
+  async function onAttach(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // allow re-selecting the same file
+    if (!file || busy) return;
+
+    if (!ATTACH_ACCEPT.split(",").includes(file.type)) {
+      push({ role: "assistant", kind: "text", tone: "warn",
+        text: "Only PDF, JPEG, and PNG files can be attached." });
+      return;
+    }
+    if (file.size > ATTACH_MAX_BYTES) {
+      push({ role: "assistant", kind: "text", tone: "warn",
+        text: `That file is too large — the limit is ${ATTACH_MAX_BYTES / (1024 * 1024)}MB.` });
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const att = await api.postForm<Attachment>("/api/chat/attachments", form);
+      push({ role: "user", kind: "attachment", attachment: att });
+      const reply = `Got "${att.filename ?? file.name}" (${humanSize(att.size_bytes)}). Ask me anything about it — e.g. "what's in this?", "summarise it", or "what dates are in here?".`;
+      push({ role: "assistant", kind: "text", text: reply });
+      // Save the upload into the conversation so it reappears on reopen.
+      try {
+        const convId = await ensureConversation(att.filename ?? file.name);
+        await persistMessage(convId, { role: "user", attachment_ids: [att.attachment_id] });
+        void persistMessage(convId, { role: "assistant", kind: "text", text: reply });
+        void loadConversations();
+      } catch {
+        /* best-effort */
+      }
+    } catch (err) {
+      const msg = (err as { payload?: { message?: string } })?.payload?.message
+        || "Upload failed. Please try again.";
+      push({ role: "assistant", kind: "text", tone: "err", text: msg });
+    } finally {
+      setBusy(false);
+    }
   }
 
   // Send one user message. It continues/refines the current request when a flow is
@@ -319,10 +519,21 @@ export default function AutomationChat() {
     setInput("");
     setBusy(true);
 
+    // Ensure a conversation exists so the turn is saved and its history feeds
+    // context; failure to create one must not block the chat.
+    let convId: string | null = null;
+    try {
+      convId = await ensureConversation(text);
+      void persistMessage(convId, { role: "user", kind: "text", text });
+    } catch {
+      convId = null;
+    }
+
     try {
       const data = await api.post<CollectResponse>("/api/automation/collect", {
         message: text,
         state: carryState,
+        conversation_id: convId, // per-conversation memory of previous turns
       });
 
       if (!data.matched) {
@@ -331,25 +542,26 @@ export default function AutomationChat() {
         // friendly reply — so render it as a normal bubble, not a warning.
         setFlow(null);
         activeResultRef.current = null;
-        push({ role: "assistant", kind: "text", text: data.message || "I couldn't match that to an automation." });
+        const reply = data.message || "I couldn't match that to an automation.";
+        push({ role: "assistant", kind: "text", text: reply });
+        if (convId) void persistMessage(convId, { role: "assistant", kind: "text", text: reply });
         return;
       }
 
       if (!data.complete) {
         setFlow(data);
         push({ role: "assistant", kind: "collecting", flow: data });
+        const ask = data.ask || (data.questions || []).map((q) => q.question).join(" ");
+        if (convId && ask) void persistMessage(convId, { role: "assistant", kind: "text", text: ask });
         return;
       }
 
       // Complete. A write needs a connected Google account before it can run.
       if (data.connected === false) {
         setFlow(data);
-        push({
-          role: "assistant",
-          kind: "text",
-          tone: "warn",
-          text: "This needs a connected Google account — open the Dashboard to connect it, then try again.",
-        });
+        const warn = "This needs a connected Google account — open the Dashboard to connect it, then try again.";
+        push({ role: "assistant", kind: "text", tone: "warn", text: warn });
+        if (convId) void persistMessage(convId, { role: "assistant", kind: "text", text: warn });
         return;
       }
 
@@ -362,23 +574,38 @@ export default function AutomationChat() {
       );
       const isWrite = data.mode === "write";
       const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
-      const outcome = await api.post<{ result?: unknown }>(path, {
+      const outcome = await api.post<{ result?: unknown; summary?: string }>(path, {
         tool: data.tool,
+        // Several intents share one tool (a reminder is a calendar event), so the
+        // backend needs the intent to describe what it did.
+        intent: data.intent,
         params: data.payload,
       });
       // For reads, prefer a backend-provided plain-English summary (e.g. weather)
       // as the spoken/headline line so the user never sees a raw JSON dump.
       const readText = summaryFrom(outcome.result) || "Here's what I found.";
+      const resultText = isWrite
+        ? outcome.summary || describeAction(data.intent, data.payload)
+        : readText;
       commitResult(
         {
           role: "assistant",
           kind: "result",
-          text: isWrite ? describeAction(data.intent, data.payload) : readText,
+          text: resultText,
           // Writes show only the plain-language line; reads show their data.
           result: isWrite ? undefined : outcome.result,
         },
         refining,
       );
+      if (convId) {
+        void persistMessage(convId, {
+          role: "assistant",
+          kind: "result",
+          text: resultText,
+          tool: data.tool,
+          result: isWrite ? undefined : (outcome.result as Record<string, unknown>),
+        });
+      }
     } catch (e: any) {
       push({
         role: "assistant",
@@ -388,6 +615,7 @@ export default function AutomationChat() {
       });
     } finally {
       setBusy(false);
+      void loadConversations(); // refresh titles/order (first message titles the chat)
     }
   }
 
@@ -401,9 +629,58 @@ export default function AutomationChat() {
   const lastIndex = messages.length - 1;
 
   return (
-    <div className="chat">
-      <div className="chat-topbar">
-        <div className="brand">Google Automation Hub</div>
+    <div className={`chat-shell${sidebarOpen ? "" : " collapsed"}`}>
+      <aside className="chat-sidebar" aria-label="Conversation history">
+        <div className="sidebar-head">
+          <button className="btn sidebar-new" onClick={newChat} title="Start a new chat">
+            ＋ New chat
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Hide conversations"
+            title="Hide conversations"
+          >
+            «
+          </button>
+        </div>
+        <nav className="conv-list">
+          {conversations.length === 0 && <p className="conv-empty">No conversations yet.</p>}
+          {conversations.map((c) => (
+            <div
+              key={c.conversation_id}
+              className={`conv-item ${c.conversation_id === conversationId ? "active" : ""}`}
+              onClick={() => openConversation(c.conversation_id)}
+              role="button"
+              tabIndex={0}
+              title={c.title || "New conversation"}
+            >
+              <span className="conv-title">{c.title || "New conversation"}</span>
+              <button
+                className="conv-del"
+                aria-label="Delete conversation"
+                title="Delete"
+                onClick={(e) => deleteConversation(c.conversation_id, e)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </nav>
+      </aside>
+
+      <div className="chat">
+        <div className="chat-topbar">
+          <button
+            className="icon-btn sidebar-toggle"
+            onClick={() => setSidebarOpen((o) => !o)}
+            aria-label="Toggle conversations"
+            aria-pressed={sidebarOpen}
+            title="Conversations"
+          >
+            ☰
+          </button>
+          <div className="brand">Google Automation Hub</div>
         <div className="row chat-actions">
           {ttsSupported && (
             <button
@@ -445,7 +722,17 @@ export default function AutomationChat() {
             if (m.role === "user") {
               return (
                 <div key={i} className="msg user">
-                  <div className="bubble">{m.text}</div>
+                  <div className="bubble">
+                    {m.kind === "attachment" ? (
+                      <span className="attach-chip">
+                        <span className="attach-icon" aria-hidden>📎</span>
+                        <span className="attach-name">{m.attachment.filename ?? "attachment"}</span>
+                        <span className="attach-meta">{humanSize(m.attachment.size_bytes)}</span>
+                      </span>
+                    ) : (
+                      m.text
+                    )}
+                  </div>
                 </div>
               );
             }
@@ -491,6 +778,31 @@ export default function AutomationChat() {
             onKeyDown={onKey}
             rows={1}
           />
+          <input
+            ref={fileRef}
+            type="file"
+            accept={ATTACH_ACCEPT}
+            style={{ display: "none" }}
+            onChange={onAttach}
+          />
+          <button
+            className="attach"
+            aria-label="Attach a file"
+            title="Attach a PDF or image"
+            disabled={busy}
+            onClick={() => fileRef.current?.click()}
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden>
+              <path
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M21.44 11.05l-8.49 8.49a5 5 0 0 1-7.07-7.07l8.49-8.49a3 3 0 0 1 4.24 4.24l-8.49 8.49a1 1 0 0 1-1.41-1.41l7.78-7.78"
+              />
+            </svg>
+          </button>
           {dictation.supported && (
             <button
               className={`mic ${dictation.listening ? "on" : ""}`}
@@ -514,6 +826,7 @@ export default function AutomationChat() {
             </svg>
           </button>
         </div>
+      </div>
       </div>
     </div>
   );
@@ -552,9 +865,17 @@ function ResultCard({ text, result }: { text: string; result?: unknown }) {
   const events = eventsFrom(result);
   const messages = messagesFrom(result);
   const summary = summaryFrom(result);
+  // A sentence with no list under it — a completed write ("Added a Google Meet …")
+  // or a summarised read (weather) — reads as a normal reply. The green banner is
+  // only a heading for the calendar/email cards that follow it.
+  const sentenceOnly = !events && !messages && (result === undefined || !!summary);
   return (
     <div className="turn">
-      <div className="banner ok small">{text}</div>
+      {sentenceOnly ? (
+        <p className="result-text">{text}</p>
+      ) : (
+        <div className="banner ok small">{text}</div>
+      )}
       {events ? (
         events.length === 0 ? (
           <p className="muted small">Nothing on your calendar for that time.</p>

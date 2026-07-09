@@ -29,7 +29,8 @@ class CalendarConnector(GoogleConnector):
          "description": "Create a calendar event (optionally with a Meet link). Requires approval.",
          "params": {"title": "string", "start": "ISO8601", "end": "ISO8601", "all_day_date": "YYYY-MM-DD",
                     "timezone": "IANA", "location": "string", "description": "string",
-                    "attendees": "[email]", "add_meet": "bool", "calendar_id": "string=primary"}},
+                    "attendees": "[email]", "add_meet": "bool", "calendar_id": "string=primary",
+                    "reminder_minutes": "int minutes before start to notify"}},
         {"name": "update_event", "mode": WRITE,
          "description": "Update an existing event. Requires approval.",
          "params": {"event_id": "string", "calendar_id": "string=primary", "title": "string",
@@ -58,6 +59,13 @@ class CalendarConnector(GoogleConnector):
                 body["end"] = {"dateTime": params["end"], **({"timeZone": tz} if tz else {})}
         if params.get("attendees"):
             body["attendees"] = [{"email": e} for e in params["attendees"]]
+        if params.get("reminder_minutes") is not None:
+            # 0 means "notify at the start", which the calendar's default
+            # reminders (typically 10 minutes before) would otherwise override.
+            body["reminders"] = {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": int(params["reminder_minutes"])}],
+            }
         return body
 
     # --- reads ---

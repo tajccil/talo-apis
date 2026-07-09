@@ -9,14 +9,18 @@ def test_current_summary_reads_naturally():
         "wind_direction": "NW", "precipitation_chance_percent": 20, "uv_index": 4,
     }
     s = summarize_current(r)
-    assert s == ("It's 18°C and partly cloudy in London "
+    assert s == ("The weather of London is 18°C and partly cloudy "
                  "(feels like 17°C, humidity 62%, wind 12 km/h NW, "
-                 "20% chance of rain, UV index 4).")
+                 "20% chance of rain, UV index 4). "
+                 "Which area of London are you looking for specifically?")
 
 
 def test_current_summary_handles_missing_fields():
-    assert summarize_current({"location": "Paris"}) == "Here's the current weather for Paris."
-    assert summarize_current({"location": "Paris", "temperature_c": 9}) == "It's 9°C in Paris."
+    # No location at all -> no follow-up question appended.
+    assert summarize_current({}) == "Here's the current weather for that location."
+    assert summarize_current({"location": "Paris", "temperature_c": 9}) == (
+        "The weather of Paris is 9°C. Which area of Paris are you looking for specifically?"
+    )
 
 
 def test_forecast_summary_lists_days():

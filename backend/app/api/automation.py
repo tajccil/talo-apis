@@ -10,11 +10,13 @@ from flask import Blueprint, abort, current_app, g, jsonify, request
 
 from app.auth.session import login_required
 from app.automation import (
+    action_summary,
     clarifier,
     calendar_flow,
     collect_service,
     execution_policy,
     intent_router,
+    intent_schemas,
     llm_extractor,
     tool_registry,
     workflow_service,
@@ -147,17 +149,35 @@ def execute():
     return jsonify(outcome)
 
 
+def _intent_for(tool: str, requested: str | None) -> str | None:
+    """The caller's intent, or the tool's default one (tools can back several)."""
+    if requested and intent_schemas.for_intent(requested):
+        return requested
+    schema = intent_schemas.for_tool(tool)
+    return schema.intent if schema else None
+
+
 @automation_bp.post("/approve")
 @login_required
 @limiter.limit(_automation_limit)
 def approve():
-    """Execute a previously-previewed write action after explicit user approval."""
+    """Execute a previously-previewed write action after explicit user approval.
+
+    Responds with a ``summary``: one plain-English sentence describing what was
+    done, so no client has to render the payload back at the user.
+    """
     data = request.get_json(silent=True) or {}
     tool = data.get("tool")
     params = data.get("params") or {}
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
-    return jsonify(execution_policy.run(g.current_user, tool, params, confirmed=True))
+    outcome = execution_policy.run(g.current_user, tool, params, confirmed=True)
+    summary = action_summary.describe(
+        _intent_for(tool, data.get("intent")), params, outcome.get("result"),
+    )
+    if summary:
+        outcome["summary"] = summary
+    return jsonify(outcome)
 
 
 # --- workflows ---

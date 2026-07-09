@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from app.automation import gmail_query
+
 # (keywords -> tool). First match wins per phrase; multiple suggestions returned.
 _RULES = [
     (("unread",), "gmail_list_unread"),
@@ -82,7 +84,7 @@ _RULES = [
 def _extract_params(tool: str, text: str) -> dict:
     params: dict = {}
     if tool == "gmail_search_messages":
-        params["query"] = text
+        params["query"] = gmail_query.build_gmail_query(text)
     elif tool == "maps_search_places":
         m = re.search(r"(?:near|nearby|around)\s+(.+)", text, re.I)
         params["query"] = (m.group(1).strip() if m else text)

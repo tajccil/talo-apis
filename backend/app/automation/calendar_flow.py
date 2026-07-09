@@ -23,9 +23,36 @@ _THAT_ONE = re.compile(
     r"\b(that one|that meeting|that event|the one|this one|it)\b", re.I
 )
 
+# "book a meet" — the standalone noun, which \b keeps distinct from "meeting".
+_MEET_WORD = re.compile(r"\bmeet\b", re.I)
+_REMINDER = re.compile(r"\b(remind me|reminder|reminders)\b", re.I)
+
+
+def is_meet_request(message: str) -> bool:
+    """True when the user wants a *Google Meet*, not a plain calendar event.
+
+    Three ways to say it: an explicit phrase ("google meet", "video call"), the
+    bare noun ("book a meet"), or "meeting" qualified by the people in it
+    ("meeting with bob@example.com"). A plain "schedule a meeting" is not one —
+    that stays a calendar event, which needs no attendees.
+    """
+    low = (message or "").lower()
+    if any(k in low for k in MEET_KEYWORDS) or _MEET_WORD.search(low):
+        return True
+    return "meet" in low and ("with" in low or "@" in low)
+
+
+def is_reminder_request(message: str) -> bool:
+    return bool(_REMINDER.search(message or ""))
+
 
 def classify_calendar_intent(message: str) -> str | None:
-    """Return a calendar tool name when the message is clearly calendar-related."""
+    """Return a calendar tool name when the message is clearly calendar-related.
+
+    Reminders are the one exception: they resolve to the ``create_reminder``
+    *intent* because they share the ``calendar_create_event`` tool with a plain
+    event. ``intent_schemas.resolve`` accepts either name.
+    """
     low = (message or "").lower()
 
     if any(w in low for w in CANCEL_WORDS):
@@ -42,6 +69,10 @@ def classify_calendar_intent(message: str) -> str | None:
         if any(n in low for n in CALENDAR_NOUNS) or has_time:
             return "calendar_update_event"
 
+    # After cancel/update so "delete my reminder" still cancels the event.
+    if is_reminder_request(low):
+        return "create_reminder"
+
     if (
         any(w in low for w in FREE_WORDS)
         or "am i free" in low
@@ -54,9 +85,7 @@ def classify_calendar_intent(message: str) -> str | None:
     if "which calendars" in low or "list calendars" in low or "my calendars" in low:
         return "calendar_list_calendars"
 
-    if any(k in low for k in MEET_KEYWORDS) or (
-        "meet" in low and ("with" in low or "@" in low)
-    ):
+    if is_meet_request(low):
         return "meet_create_meeting"
 
     if any(w in low for w in ("create", "add", "book", "schedule", "set", "new")) and any(

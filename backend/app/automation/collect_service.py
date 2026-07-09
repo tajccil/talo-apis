@@ -9,8 +9,10 @@ except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
 from app.automation import (
+    attachment_qa,
     calendar_flow,
     conversation_context,
+    gmail_query,
     intent_router,
     intent_schemas,
     llm_extractor,
@@ -57,21 +59,27 @@ def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -
     return "calendar_list_events"
 
 
+def _demote_meet(tool: str | None, message: str) -> str | None:
+    """A plain "schedule a meeting" is a calendar event; only an actual Meet ask
+    (a "meet", a video call, a meeting *with* people) needs a Meet link."""
+    if tool == "meet_create_meeting" and not calendar_flow.is_meet_request(message):
+        return "calendar_create_event"
+    return tool
+
+
 def _detect_tool(config, message: str, history: str | None = None) -> str | None:
-    """Pick the tool for a brand-new request (calendar rules first, then router/LLM)."""
+    """Pick the tool (or intent) for a brand-new request.
+
+    Calendar rules run first, then the keyword router, then the LLM. May return
+    an intent name where intents share a tool — see ``intent_schemas.resolve``.
+    """
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
-        low = (message or "").lower()
-        if cal_tool == "meet_create_meeting" and not any(k in low for k in calendar_flow.MEET_KEYWORDS):
-            return "calendar_create_event"
-        return cal_tool
+        return _demote_meet(cal_tool, message)
 
     routed = intent_router.route(message)
     tool = routed["suggestions"][0]["tool"] if routed.get("suggestions") else None
-
-    low = (message or "").lower()
-    if tool == "meet_create_meeting" and not any(k in low for k in calendar_flow.MEET_KEYWORDS):
-        tool = "calendar_create_event"
+    tool = _demote_meet(tool, message)
 
     if llm_extractor.is_enabled(config):
         llm = llm_extractor.route(config, message, tool_registry.catalog(), history=history)
@@ -80,9 +88,7 @@ def _detect_tool(config, message: str, history: str | None = None) -> str | None
 
     override = calendar_flow.classify_calendar_intent(message)
     if override:
-        if override == "meet_create_meeting" and not any(k in low for k in calendar_flow.MEET_KEYWORDS):
-            return "calendar_create_event"
-        return override
+        return _demote_meet(override, message)
 
     return tool
 
@@ -115,6 +121,8 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
 def _extract(config, schema, collected, asked, message, now, history: str | None = None) -> dict:
     if schema.extractor == "calendar":
         updates = dict(slot_filler.extract_calendar(message, collected, asked, now))
+    elif schema.extractor == "reminder":
+        updates = dict(slot_filler.extract_reminder(message, collected, asked, now))
     elif schema.extractor == "calendar_list":
         updates = dict(slot_filler.extract_event_query(message, collected, now))
     elif schema.extractor == "calendar_free":
@@ -188,12 +196,37 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     carried_collected = dict(state.get("collected") or {})
     carried_complete = bool(carried_schema and carried_schema.is_complete(carried_collected))
 
+    # If the user is asking about a file they uploaded (e.g. "what's in this?"),
+    # read it with Gemini and answer — instead of falling through to intent
+    # routing, which would misfire (a content question isn't a Gmail search).
+    # Skipped while mid-way through collecting details for another action.
+    if not (carried_schema and not carried_complete):
+        target = conversation_context.attachment_query_target(message, user, conversation_id)
+        if target is not None:
+            reply = attachment_qa.answer(config, target, message, history=history_text)
+            return {
+                "matched": False,
+                "reply": "attachment",
+                "message": reply or attachment_qa.unavailable_message(target),
+                "referenced_attachment": target.to_public_dict(),
+            }
+
     if carried_schema and not carried_complete:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
     else:
         tool = _detect_tool(config, message, history=history_text)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
-        schema = intent_schemas.for_tool(tool) if tool else None
+        # A bare refinement like "yesterday" or "unread" right after an email
+        # search should continue that search, not fall through to the off-topic
+        # reply. (The router can't classify "yesterday" on its own.)
+        if (
+            tool is None
+            and carried_schema is not None
+            and carried_schema.intent == "search_emails"
+            and gmail_query.is_search_refinement(message)
+        ):
+            tool = carried_schema.tool
+        schema = intent_schemas.resolve(tool) if tool else None
         if schema is None:
             chat = smalltalk.reply(message)
             return {"matched": False, "reply": chat["kind"], "message": chat["message"],
@@ -220,6 +253,18 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
 
     updates = _extract(config, schema, collected, asked, message, now, history=history_text)
     collected = _merge(collected, updates)
+
+    # The optional "anyone else?" round closes only on an explicit decline. Any
+    # other reply re-asks: completing here books the meeting and emails everyone
+    # invited, which is far worse than one more question.
+    if "attendees_done" in asked and slot_filler.is_decline(message):
+        collected["attendees_done"] = True
+
+    # Gmail search: translate the plain-English request ("mails I got today",
+    # "unread from Amazon") into real Gmail operators. Without this the whole
+    # sentence is used as a literal full-text query and matches nothing.
+    if schema.tool == "gmail_search_messages":
+        collected["query"] = gmail_query.build_gmail_query(message, now)
 
     svc = scope_registry.get_service(connector_key) if connector_key else None
     base = {
