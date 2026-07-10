@@ -26,6 +26,7 @@ import requests
 from flask import current_app
 
 from app.integrations.core import crypto
+from app.integrations.core.permission_policy import NotConnectedError
 
 _AUTH_URI_TMPL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
 _TOKEN_URI_TMPL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
@@ -38,6 +39,13 @@ DEFAULT_SCOPES = [
     "offline_access",
     "https://graph.microsoft.com/Calendars.Read",
 ]
+
+FLOW_SIGNIN = "signin"
+FLOW_CONNECT = "connect"
+
+# 'Continue with Microsoft' proves identity only. Calendar access is a separate,
+# later consent -- see build_authorization_url.
+SIGNIN_SCOPES = ["openid", "email", "profile"]
 
 REQUIRED_CONFIG = (
     "MICROSOFT_OAUTH_CLIENT_ID",
@@ -79,12 +87,34 @@ def read_state(state: str) -> dict:
     return data
 
 
-def build_authorization_url(*, user_id: str, return_to: str | None = None) -> tuple[str, str]:
-    """Return (authorization_url, state) for a connect flow (PKCE S256)."""
+def build_authorization_url(
+    *,
+    flow: str = FLOW_CONNECT,
+    user_id: str | None = None,
+    connect_scopes: list[str] | None = None,
+    return_to: str | None = None,
+) -> tuple[str, str]:
+    """Return (authorization_url, state) for a sign-in or connect flow (PKCE S256).
+
+    Sign-in asks only for identity scopes: a user proving who they are should not
+    also be handing over their mailbox. A connect flow requests exactly the
+    service's scopes (``connect_scopes``) plus ``openid`` so the callback can
+    identify the account -- Microsoft merges them into the one grant by
+    incremental consent, so connecting Mail after Calendar keeps both.
+    """
+    if flow == FLOW_CONNECT and not user_id:
+        raise ValueError("A connect flow requires the user_id to attach the account to.")
+
     verifier, challenge = _pkce_pair()
-    scopes = _scopes()
+    if flow == FLOW_SIGNIN:
+        scopes = list(SIGNIN_SCOPES)
+    elif connect_scopes:
+        # "openid" so the token response carries an id_token to key the account.
+        scopes = sorted({"openid", *connect_scopes})
+    else:
+        scopes = _scopes()
     state = create_state({
-        "flow": "connect",
+        "flow": flow,
         "user_id": user_id,
         "scopes": scopes,
         "cv": verifier,
@@ -103,7 +133,13 @@ def build_authorization_url(*, user_id: str, return_to: str | None = None) -> tu
     return f"{_AUTH_URI_TMPL.format(tenant=_tenant())}?{urlencode(params)}", state
 
 
-def exchange_code(code: str, code_verifier: str) -> dict:
+def exchange_code(code: str, code_verifier: str, scopes: list[str] | None = None) -> dict:
+    """Redeem an authorization code.
+
+    ``scopes`` must be the scopes the code was actually issued for -- they are
+    carried in the OAuth state. Asking here for a superset (e.g. the connect
+    scopes when redeeming a sign-in code) makes Microsoft reject the exchange.
+    """
     resp = requests.post(
         _TOKEN_URI_TMPL.format(tenant=_tenant()),
         data={
@@ -113,7 +149,7 @@ def exchange_code(code: str, code_verifier: str) -> dict:
             "code_verifier": code_verifier,
             "grant_type": "authorization_code",
             "redirect_uri": current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
-            "scope": " ".join(_scopes()),
+            "scope": " ".join(scopes or _scopes()),
         },
         timeout=20,
     )
@@ -122,6 +158,13 @@ def exchange_code(code: str, code_verifier: str) -> dict:
 
 
 def refresh_access_token(refresh_token: str) -> dict:
+    """Exchange a refresh token for a fresh access token.
+
+    Microsoft ROTATES refresh tokens: the response carries a new one and the
+    presented token stops working. Callers must persist ``refresh_token`` from
+    the result -- ``token_manager`` does. Discarding it breaks the connection as
+    soon as the current access token expires.
+    """
     resp = requests.post(
         _TOKEN_URI_TMPL.format(tenant=_tenant()),
         data={
@@ -133,6 +176,14 @@ def refresh_access_token(refresh_token: str) -> dict:
         },
         timeout=15,
     )
+    # A user who revokes access from their Microsoft account page lands here.
+    # That is a reconnect, not a 500.
+    if resp.status_code == 400 and "invalid_grant" in resp.text:
+        raise NotConnectedError(
+            "Microsoft connection was revoked or expired; please reconnect.",
+            provider="microsoft",
+            service="calendar",
+        )
     resp.raise_for_status()
     return resp.json()
 
@@ -159,5 +210,23 @@ def account_identity(tokens: dict) -> tuple[str | None, str | None]:
     return account_id, email
 
 
+_GRAPH_RESOURCE = "https://graph.microsoft.com/"
+_OIDC_SCOPES = {"openid", "profile", "email", "offline_access"}
+
+
 def granted_scope_list(token_response: dict) -> list[str]:
-    return [s for s in (token_response.get("scope") or "").split(" ") if s]
+    """Scopes actually granted, normalised to their fully-qualified form.
+
+    Microsoft may echo a Graph permission back bare (``Calendars.Read``) rather
+    than fully qualified. `scope_registry` stores the qualified form, so without
+    this a successful connect would still read as "not connected".
+    """
+    granted = []
+    for scope in (token_response.get("scope") or "").split(" "):
+        if not scope:
+            continue
+        if scope in _OIDC_SCOPES or "://" in scope:
+            granted.append(scope)
+        else:
+            granted.append(_GRAPH_RESOURCE + scope)
+    return granted

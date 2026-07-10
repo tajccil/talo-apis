@@ -22,8 +22,12 @@ services:
     environment:
       MONGODB_URI: mongodb://db:27017/automation_hub
       FRONTEND_URL: http://localhost:8080
-      GOOGLE_ALLOWED_ORIGINS: http://localhost:8080
+      # localhost:5000 is the backend itself, allowed so the /api/dev/login
+      # harness can pass its own URL as `return_to` after a connect.
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:8080,http://localhost:5000
       GOOGLE_OAUTH_REDIRECT_URI: http://localhost:5000/api/google/oauth/callback
+      # Browser harness at /api/dev/login. Dev only -- it mints session tokens.
+      ENABLE_DEV_LOGIN_PAGE: "true"
     ports:
       - "5000:5000"
     volumes:

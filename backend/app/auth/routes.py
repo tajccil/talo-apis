@@ -428,8 +428,101 @@ def login_microsoft():
         return jsonify({"error": "invalid_return_to",
                         "message": "return_to origin is not allowed."}), 400
 
-    url, _ = msauth.build_authorization_url(user_id=str(g.current_user.id), return_to=return_to)
+    url, _ = msauth.build_authorization_url(
+        flow=msauth.FLOW_CONNECT,
+        user_id=str(g.current_user.id),
+        return_to=return_to,
+    )
     return jsonify({"authorization_url": url})
+
+
+@auth_bp.get("/signin/microsoft")
+@limiter.limit(_oauth_limit)
+def signin_microsoft():
+    """Start 'Continue with Microsoft'. Returns the consent URL for the frontend.
+
+    Unlike ``/login/microsoft`` (which connects a calendar to an existing
+    session), this creates or signs in a user. No session is required.
+    """
+    missing = msauth.missing_config()
+    if missing:
+        return _ms_config_error(missing)
+
+    return_to = request.args.get("return_to")
+    if return_to and not _origin_allowed(return_to):
+        return jsonify({"error": "invalid_return_to",
+                        "message": "return_to origin is not allowed."}), 400
+
+    url, _ = msauth.build_authorization_url(flow=msauth.FLOW_SIGNIN, return_to=return_to)
+    return jsonify({"authorization_url": url})
+
+
+def _upsert_user_from_microsoft_claims(sub: str, email: str | None, name: str | None):
+    """Find-or-create the user for a Microsoft ``oid``/``sub``.
+
+    Cross-provider consistency, as with Apple: if the email already belongs to a
+    Google/password account we LINK Microsoft to it rather than colliding on the
+    unique-email index or creating a duplicate person.
+    """
+    user = User.objects(microsoft_subject_id=sub).first()
+    if user is not None:
+        if email and not user.email:
+            user.email = email
+        if name and not user.display_name:
+            user.display_name = name
+        user.last_login_at = utcnow()
+        user.save()
+        return user, False
+
+    if email:
+        existing = User.objects(email=email).first()
+        if existing is not None:
+            existing.microsoft_subject_id = sub  # link Microsoft to the existing account
+            existing.display_name = existing.display_name or name
+            existing.last_login_at = utcnow()
+            existing.save()
+            return existing, False
+
+    user = User(
+        microsoft_subject_id=sub,
+        # A work account may expose only a UPN; keep a stable unique value.
+        email=email or f"{sub}@microsoft.local",
+        display_name=name,
+        last_login_at=utcnow(),
+    )
+    user.save()
+    return user, True
+
+
+def _handle_microsoft_signin(state: dict, tokens: dict):
+    """Turn a Microsoft id_token into an app session."""
+    return_to = state.get("return_to")
+    client_return = return_to if return_to and _origin_allowed(return_to) else None
+
+    def fail(slug: str):
+        if client_return:
+            return _redirect_to_client(client_return, auth_error=slug)
+        return _frontend_redirect("/", auth_error=slug)
+
+    # The id_token came straight from Microsoft's token endpoint over TLS in
+    # exchange for our client secret, so its claims are trusted unverified.
+    claims = msauth.read_id_token_claims(tokens.get("id_token") or "")
+    sub = claims.get("oid") or claims.get("sub")
+    if not sub:
+        return fail("no_id_token")
+
+    email = (claims.get("email") or claims.get("preferred_username") or "").strip() or None
+    try:
+        user, _created = _upsert_user_from_microsoft_claims(sub, email, claims.get("name"))
+    except Exception:
+        return fail("invalid_id_token")
+
+    token = issue_session_token(user)
+    if client_return:
+        return _redirect_to_client(client_return, token=token)
+
+    resp = _frontend_redirect("/dashboard", signed_in="1")
+    return set_session_cookie(resp, token)
 
 
 @microsoft_oauth_bp.get("/oauth/callback")
@@ -449,15 +542,26 @@ def microsoft_oauth_callback():
     except Exception:
         return _frontend_redirect("/", connect_error="invalid_state")
 
-    # The encrypted state is unforgeable, so trusting its user_id is safe.
+    # Only now is the flow known, so failures below can name the right error param.
+    is_signin = state.get("flow") == msauth.FLOW_SIGNIN
+    error_key = "auth_error" if is_signin else "connect_error"
+
+    # Redeem for exactly the scopes this flow consented to, never the union: a
+    # sign-in code redeemed for Calendars.Read is rejected by Microsoft. States
+    # minted before scopes were recorded fall back on the flow, not on _scopes().
+    scopes = state.get("scopes") or (msauth.SIGNIN_SCOPES if is_signin else None)
+    try:
+        tokens = msauth.exchange_code(code, state["cv"], scopes=scopes)
+    except Exception:
+        return _frontend_redirect("/", **{error_key: "token_exchange_failed"})
+
+    if is_signin:
+        return _handle_microsoft_signin(state, tokens)
+
+    # Connect: the encrypted state is unforgeable, so trusting its user_id is safe.
     user = User.objects(id=state.get("user_id")).first() if state.get("user_id") else None
     if user is None:
         return _frontend_redirect("/", connect_error="session_mismatch")
-
-    try:
-        tokens = msauth.exchange_code(code, state["cv"])
-    except Exception:
-        return _frontend_redirect("/", connect_error="token_exchange_failed")
 
     account_id, email = msauth.account_identity(tokens)
     token_manager.save_connection(

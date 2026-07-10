@@ -13,9 +13,8 @@ from datetime import datetime
 
 import requests
 
-from app.integrations.core import crypto
+from app.integrations.core import token_manager
 from app.integrations.core.circuit_breaker import CircuitBreaker, CircuitOpenError
-from app.integrations.microsoft import auth as ms_auth
 from app.integrations.core.permission_policy import NotConnectedError, UpstreamServiceError
 
 _GRAPH_CALENDAR_VIEW = "https://graph.microsoft.com/v1.0/me/calendarView"
@@ -30,12 +29,12 @@ def _iso(value) -> str:
 
 
 def _access_token(account) -> str:
+    """Delegate to token_manager: it caches, persists the rotated refresh token,
+    and marks the account revoked when Microsoft rejects the grant."""
     if not account.encrypted_refresh_token:
         raise NotConnectedError("No Microsoft refresh token stored; reconnect required.",
                                 provider="microsoft", service="calendar")
-    refresh_token = crypto.decrypt(account.encrypted_refresh_token)
-    data = ms_auth.refresh_access_token(refresh_token)
-    token = data.get("access_token")
+    token = token_manager.get_access_token(account)
     if not token:
         raise NotConnectedError("Microsoft did not return an access token; reconnect required.",
                                 provider="microsoft", service="calendar")

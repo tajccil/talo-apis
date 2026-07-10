@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.integrations.core import registry
 from app.integrations.core.base_connector import READ, WRITE
 from app.integrations.core.permission_policy import IntegrationError
-from app.integrations.google import registry
 from app.integrations.google.schemas import capability_to_json_schema
 
 

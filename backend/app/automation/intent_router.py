@@ -76,6 +76,9 @@ _RULES = [
     (("directions",), "maps_get_directions"),
     (("how", "far"), "maps_get_directions"),
     (("route",), "maps_get_directions"),
+    (("where", "am", "i"), "maps_reverse_geocode"),
+    (("my", "location"), "maps_reverse_geocode"),
+    (("current", "location"), "maps_reverse_geocode"),
 ]
 
 

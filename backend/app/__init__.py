@@ -47,6 +47,16 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(chat_bp)
     app.register_blueprint(calendar_bp)
 
+    if app.config.get("ENABLE_API_DOCS"):
+        from app.api.docs import docs_bp
+
+        app.register_blueprint(docs_bp)
+
+    if app.config.get("ENABLE_DEV_LOGIN_PAGE"):
+        from app.api.dev import dev_bp
+
+        app.register_blueprint(dev_bp)
+
 
 def _register_health(app: Flask) -> None:
     @app.get("/api/health")

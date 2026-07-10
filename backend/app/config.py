@@ -101,6 +101,17 @@ class Config:
     # --- OAuth transaction security ---
     OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "600"))
 
+    # --- API docs ---
+    # Serves Swagger UI at /api/docs and the spec at /api/openapi.json. Both are
+    # unauthenticated and expose the full route surface; set false to disable.
+    ENABLE_API_DOCS = _bool("ENABLE_API_DOCS", True)
+
+    # --- Dev OAuth harness ---
+    # Serves /api/dev/login, a browser page that registers a user and drives the
+    # Microsoft connect flow. It mints session tokens from a form, so it defaults
+    # off and must never be enabled in production.
+    ENABLE_DEV_LOGIN_PAGE = _bool("ENABLE_DEV_LOGIN_PAGE", False)
+
     # --- Email/password auth (US-E1-API-1) ---
     # HIBP breach check on signup/reset; disabled in tests for determinism.
     PASSWORD_BREACH_CHECK_ENABLED = _bool("PASSWORD_BREACH_CHECK_ENABLED", True)

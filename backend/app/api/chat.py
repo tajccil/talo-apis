@@ -20,6 +20,7 @@ from flask import Blueprint, current_app, g, jsonify, request, send_file
 from mongoengine.errors import ValidationError
 from werkzeug.utils import secure_filename
 
+from app.api.params import int_arg
 from app.auth.session import login_required
 from app.models.chat_attachment import ATTACHMENT_QUEUED, ChatAttachment
 from app.models.chat_message import ROLE_ASSISTANT, ROLE_USER, ChatMessage
@@ -43,6 +44,17 @@ def _uid() -> str:
     return str(g.current_user.id)
 
 
+def _optional_str(value) -> str | None:
+    """Coerce an untrusted JSON value to a string field, or None.
+
+    Anything non-string (a number, a list) would reach a StringField and raise a
+    ValidationError at save time, i.e. a 500 from a malformed body.
+    """
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def _err(slug: str, message: str, status: int):
     return jsonify({"error": slug, "message": message}), status
 
@@ -53,18 +65,6 @@ def _stream_size(stream) -> int:
     size = stream.tell()
     stream.seek(0)
     return size
-
-
-def _int_arg(name: str, default: int, maximum: int) -> int:
-    """Parse a non-negative int query param, clamped to ``maximum``."""
-    raw = request.args.get(name)
-    if raw is None:
-        return default
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return default
-    return max(0, min(value, maximum))
 
 
 def _owned_conversation(conversation_id: str) -> Conversation | None:
@@ -184,8 +184,8 @@ def create_conversation():
 @login_required
 def list_conversations():
     """List the current user's conversations, most-recently-updated first."""
-    limit = _int_arg("limit", 50, 100)
-    offset = _int_arg("offset", 0, 100_000)
+    limit = int_arg("limit", default=50, maximum=100, minimum=1)
+    offset = int_arg("offset", default=0, maximum=100_000)
     query = Conversation.objects(user_id=_uid()).order_by("-updated_at")
     total = query.count()
     convos = query.skip(offset).limit(limit)
@@ -218,8 +218,8 @@ def list_messages(conversation_id):
     convo = _owned_conversation(conversation_id)
     if convo is None:
         return _err("not_found", "Conversation not found.", 404)
-    limit = _int_arg("limit", 200, 500)
-    offset = _int_arg("offset", 0, 1_000_000)
+    limit = int_arg("limit", default=200, maximum=500, minimum=1)
+    offset = int_arg("offset", default=0, maximum=1_000_000)
     by_message = _attachments_by_message(conversation_id)
     query = ChatMessage.objects(conversation_id=conversation_id).order_by("created_at")
     total = query.count()
@@ -239,7 +239,8 @@ def add_message(conversation_id):
         return _err("not_found", "Conversation not found.", 404)
 
     data = request.get_json(silent=True) or {}
-    role = (data.get("role") or "").strip().lower()
+    role_raw = data.get("role")
+    role = role_raw.strip().lower() if isinstance(role_raw, str) else ""
     if role not in _VALID_ROLES:
         return _err("bad_request", "'role' must be 'user' or 'assistant'.", 400)
 
@@ -252,9 +253,9 @@ def add_message(conversation_id):
         conversation_id=conversation_id,
         user_id=_uid(),
         role=role,
-        kind=(data.get("kind") or None),
+        kind=_optional_str(data.get("kind")),
         text=(text if isinstance(text, str) else None),
-        tool=(data.get("tool") or None),
+        tool=_optional_str(data.get("tool")),
         result=result or None,
     )
     message.save()
@@ -262,7 +263,8 @@ def add_message(conversation_id):
     # Link owned attachments to this message (and this conversation). Skip any
     # already bound to a different message so uploads can't be re-parented.
     linked = []
-    for aid in (data.get("attachment_ids") or []):
+    requested_ids = data.get("attachment_ids")
+    for aid in (requested_ids if isinstance(requested_ids, list) else []):
         att = _owned_attachment(str(aid))
         if att is None or (att.message_id and att.message_id != str(message.id)):
             continue

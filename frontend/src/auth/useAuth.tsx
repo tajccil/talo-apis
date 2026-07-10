@@ -14,6 +14,7 @@ interface AuthState {
   refresh: () => Promise<void>;
   logout: () => Promise<void>;
   loginWithGoogle: () => Promise<string>;
+  loginWithMicrosoft: () => Promise<string>;
 }
 
 const AuthContext = createContext<AuthState | undefined>(undefined);
@@ -43,12 +44,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return data.authorization_url;
   }
 
+  // Note the path: /api/auth/login/microsoft *connects a calendar* to an existing
+  // session. Signing in is /api/auth/signin/microsoft.
+  async function loginWithMicrosoft() {
+    const data = await api.get<{ authorization_url: string }>("/api/auth/signin/microsoft");
+    return data.authorization_url;
+  }
+
   useEffect(() => {
     refresh();
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, refresh, logout, loginWithGoogle }}>
+    <AuthContext.Provider value={{ user, loading, refresh, logout, loginWithGoogle, loginWithMicrosoft }}>
       {children}
     </AuthContext.Provider>
   );

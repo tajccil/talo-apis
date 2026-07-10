@@ -4,7 +4,8 @@ These exercise the spec's acceptance criteria: extract every field from each
 reply, never re-ask for a known date, and jump straight to the approval preview
 when one message already contains everything.
 """
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.automation import collect_service, intent_schemas, slot_filler
 
@@ -47,9 +48,21 @@ def _collect(client, headers, message, state=None):
                        json={"message": message, "state": state}, headers=headers).get_json()
 
 
+def _app_today(client):
+    """Today's date in the app's configured timezone.
+
+    The collect flow resolves 'today'/'tomorrow' in DEFAULT_TIMEZONE, so a naive
+    date.today() (UTC) is a day off whenever UTC and that timezone fall on
+    different calendar days (e.g. an IST evening). Compute the expectation the
+    same way the app does so these tests are correct at every hour.
+    """
+    tz = client.application.config.get("DEFAULT_TIMEZONE") or "UTC"
+    return datetime.now(ZoneInfo(tz)).date()
+
+
 def test_example1_asks_only_missing_fields_and_never_reasks_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
 
     r1 = _collect(client, headers, "I need to add a calendar event.")
     assert r1["matched"] is True
@@ -79,7 +92,7 @@ def test_example1_asks_only_missing_fields_and_never_reasks_date(client, make_us
 
 def test_example2_full_request_goes_straight_to_preview(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "Create a calendar event called client meeting tomorrow at 4 pm for 1 hour.")
     assert r["complete"] is True
     assert r["collected"]["title"] == "Client meeting"
@@ -90,7 +103,7 @@ def test_example2_full_request_goes_straight_to_preview(client, make_user, auth_
 
 def test_example3_explicit_end_time_goes_straight_to_preview(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "Schedule client meeting tomorrow 4 pm to 5 pm.")
     assert r["complete"] is True
     assert r["collected"]["title"] == "Client meeting"
@@ -99,7 +112,7 @@ def test_example3_explicit_end_time_goes_straight_to_preview(client, make_user, 
 
 def test_end_time_answer_reuses_start_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r1 = _collect(client, headers, "add a calendar event called standup tomorrow at 9 am")
     assert r1["complete"] is False
     assert r1["questions"][0]["field"] == "end"
@@ -131,8 +144,8 @@ def test_collect_weather_asks_for_location_if_missing(client, make_user, auth_he
 
 def test_list_events_today_completes_from_first_message(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today().isoformat()
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    today = _app_today(client).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "what do I have on my calendar today")
     assert r["matched"] is True
     assert r["intent"] == "list_events"
@@ -145,7 +158,7 @@ def test_list_events_today_completes_from_first_message(client, make_user, auth_
 
 def test_list_events_defaults_to_today_without_a_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today().isoformat()
+    today = _app_today(client).isoformat()
     r = _collect(client, headers, "what's on my agenda")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
@@ -154,8 +167,8 @@ def test_list_events_defaults_to_today_without_a_date(client, make_user, auth_he
 
 def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    day_after = (date.today() + timedelta(days=2)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
+    day_after = (_app_today(client) + timedelta(days=2)).isoformat()
     r = _collect(client, headers, "what do I have tomorrow")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
@@ -165,7 +178,7 @@ def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers)
 
 def test_list_events_this_week_spans_seven_days(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today()
+    today = _app_today(client)
     r = _collect(client, headers, "what's on my calendar this week")
     assert r["intent"] == "list_events"
     assert r["complete"] is True

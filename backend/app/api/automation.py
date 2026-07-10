@@ -119,10 +119,14 @@ def collect():
     message = data.get("message", "")
     state = data.get("state")
     conversation_id = data.get("conversation_id")
+    # Ephemeral: the browser sends the device position (with the user's
+    # permission) only to resolve a "here"-style query. It is never stored.
+    user_location = data.get("user_location")
     if not str(message).strip():
         return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
     return jsonify(collect_service.collect(
-        g.current_user, current_app.config, message, state, conversation_id=conversation_id,
+        g.current_user, current_app.config, message, state,
+        conversation_id=conversation_id, user_location=user_location,
     ))
 
 

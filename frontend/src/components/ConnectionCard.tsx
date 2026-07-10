@@ -5,12 +5,18 @@ export interface Connection {
   service: string;
   label: string;
   description?: string;
+  provider: string;
   requires_oauth: boolean;
   connected: boolean;
   status: string;
   granted_scopes: string[];
   last_synced_at?: string | null;
 }
+
+const PROVIDER_LABEL: Record<string, string> = {
+  google: "Google",
+  microsoft: "Microsoft",
+};
 
 export default function ConnectionCard({ conn, onChange }: { conn: Connection; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
@@ -52,6 +58,9 @@ export default function ConnectionCard({ conn, onChange }: { conn: Connection; o
       <div className="row spread">
         <h3>{conn.label}</h3>
         {pill}
+      </div>
+      <div className="muted" style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 0.5 }}>
+        {PROVIDER_LABEL[conn.provider] || conn.provider}
       </div>
       <div className="muted" style={{ fontSize: 13 }}>{conn.description}</div>
 

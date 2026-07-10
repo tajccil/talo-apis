@@ -1,7 +1,9 @@
-"""Connection management API: list/connect/disconnect Google services.
+"""Connection management API: list/connect/disconnect connectable services.
 
-Per-service connection uses incremental authorization -- each "Connect" only
-requests that service's scopes, added to one accumulating Google grant.
+Services span providers. Google uses incremental authorization -- each "Connect"
+adds that service's scopes to one accumulating Google grant. Microsoft keeps its
+own separate grant. Which consent screen a user sees is decided by the service's
+``provider``, never by how they signed in.
 """
 from __future__ import annotations
 
@@ -11,9 +13,10 @@ from app.auth.client_redirect import origin_allowed
 from app.auth.session import login_required
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
-from app.integrations.core import scope_registry
+from app.integrations.core import registry, scope_registry
 from app.integrations.google import auth as gauth
-from app.integrations.google import registry
+from app.integrations.microsoft import auth as msauth
+from app.models import ConnectedAccount
 
 connections_bp = Blueprint("connections", __name__, url_prefix="/api/connections")
 
@@ -22,10 +25,10 @@ def _oauth_limit():
     return current_app.config["OAUTH_RATE_LIMIT"]
 
 
-def _oauth_config_error(missing: list[str]):
+def _oauth_config_error(provider_label: str, missing: list[str]):
     return jsonify({
         "error": "oauth_not_configured",
-        "message": "Google OAuth is not configured on the backend.",
+        "message": f"{provider_label} OAuth is not configured on the backend.",
         "missing_config": missing,
     }), 503
 
@@ -59,10 +62,6 @@ def connect(service: str):
         connector = registry.get_connector(service, g.current_user)
         return jsonify({"requires_oauth": False, "status": connector.connection_status()})
 
-    missing = gauth.missing_oauth_config()
-    if missing:
-        return _oauth_config_error(missing)
-
     body = request.get_json(silent=True) or {}
     return_to = body.get("return_to")
     if return_to and not origin_allowed(return_to):
@@ -70,6 +69,27 @@ def connect(service: str):
             "error": "invalid_return_to",
             "message": "return_to origin is not allowed.",
         }), 400
+
+    # Each provider has its own grant and its own consent screen. Connecting
+    # Outlook must never send the user to Google, and vice versa.
+    if svc.provider == scope_registry.MICROSOFT:
+        missing = msauth.missing_config()
+        if missing:
+            return _oauth_config_error("Microsoft", missing)
+        # Incremental consent: request ONLY this service's scopes. Microsoft
+        # merges them into the single Microsoft grant, so connecting Mail after
+        # Calendar (or vice versa) keeps both.
+        url, _ = msauth.build_authorization_url(
+            flow=msauth.FLOW_CONNECT,
+            user_id=str(g.current_user.id),
+            connect_scopes=svc.scopes,
+            return_to=return_to,
+        )
+        return jsonify({"requires_oauth": True, "authorization_url": url})
+
+    missing = gauth.missing_oauth_config()
+    if missing:
+        return _oauth_config_error("Google", missing)
 
     # Incremental authorization: request ONLY this service's scopes.
     url, _ = gauth.build_authorization_url(
@@ -95,11 +115,22 @@ def disconnect(service: str):
 @connections_bp.post("/account/revoke")
 @login_required
 def revoke_account():
-    """Full disconnect: revoke the Google grant and delete stored tokens."""
+    """Full disconnect: revoke every provider grant and delete stored tokens.
+
+    "Disconnect everything" must mean everything. Revoking only Google would
+    leave a live Microsoft grant and its encrypted refresh token behind.
+    """
     from app.integrations.core import token_manager
 
-    account = pp.get_connected_account(g.current_user)
-    if account is None:
-        return jsonify({"ok": True, "message": "No connected Google account."})
-    token_manager.revoke_account(account)
-    return jsonify({"ok": True, "message": "Google account disconnected and tokens removed."})
+    accounts = ConnectedAccount.objects(user_id=str(g.current_user.id))
+    revoked = sorted({account.provider for account in accounts})
+    for account in accounts:
+        token_manager.revoke_account(account)
+
+    if not revoked:
+        return jsonify({"ok": True, "revoked": [], "message": "No connected accounts."})
+    return jsonify({
+        "ok": True,
+        "revoked": revoked,
+        "message": f"Disconnected: {', '.join(revoked)}. Stored tokens removed.",
+    })

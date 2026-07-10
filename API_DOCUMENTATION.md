@@ -2189,16 +2189,62 @@ Unchanged surface (`GET /api/auth/login/google`, `POST /api/auth/google/mobile`,
 `GET /api/google/oauth/callback`). Now PKCE **S256** on every flow, encrypted TTL
 state, and the auth rate limit tightened to **5 req/min/IP**.
 
-### Microsoft / Outlook connect (US-E1-API-3)
+### Microsoft / Outlook (US-E1-API-3)
+
+Microsoft Entra ID (Azure AD) OAuth 2.0, same security posture as Google: PKCE
+**S256** on every request, Fernet-encrypted TTL-bounded `state`, and the client
+secret only ever sent server→Microsoft (never to native). Two entry points share
+one callback, distinguished by the `flow` carried inside the encrypted state.
 
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
-| GET | `/api/auth/login/microsoft` | **Yes** | Returns `{"authorization_url"}` (PKCE S256) to connect Outlook read-only |
-| GET | `/api/microsoft/oauth/callback` | No | Microsoft redirect URI; validates state, stores the connection, redirects with `connected=microsoft` |
+| GET | `/api/auth/signin/microsoft` | No | **Continue with Microsoft** — creates or signs in a user. Returns `{"authorization_url"}`. Scopes: `openid email profile` only |
+| GET | `/api/auth/login/microsoft` | **Yes** | **Connect Outlook** for the signed-in user. Returns `{"authorization_url"}`. Scopes add read-only `Calendars.Read` + `offline_access` |
+| GET | `/api/microsoft/oauth/callback` | No | Microsoft redirect URI. Validates state (CSRF guard), redeems the code for **exactly** that flow's scopes, then branches |
 
-Read-only `Calendars.Read`; tokens stored server-side (client secret never sent
-to native). Graph calls are wrapped in a 10s-timeout circuit breaker. Requires
-`MICROSOFT_OAUTH_CLIENT_ID/SECRET/TENANT_ID` (else `503 oauth_not_configured`).
+Both `signin`/`login` accept an optional `return_to` (validated against allowed
+origins, else `400 invalid_return_to`) and return `503 oauth_not_configured`
+with a `missing_config` list when credentials are unset.
+
+**Callback branching** (all redirects carry the outcome as query params, so the
+SPA / mobile deep-link reads them off the URL):
+- Sign-in flow → upserts the user by Microsoft `oid`/`sub`, issues a session, and
+  redirects to `/dashboard?signed_in=1` (or `return_to?token=…` for mobile). If
+  the id_token's email already belongs to a Google/password/Apple account it
+  **links** Microsoft to it (`microsoft_subject_id`) rather than duplicating.
+  Failures redirect with `auth_error=<slug>` (`no_id_token`, `invalid_id_token`,
+  `token_exchange_failed`).
+- Connect flow → stores the encrypted refresh token as a `provider="microsoft"`
+  connected account and redirects with `connected=microsoft`. Failures use
+  `connect_error=<slug>` (`invalid_state`, `token_exchange_failed`,
+  `missing_code_or_state`).
+
+Read-only `Calendars.Read`; tokens encrypted at rest with the shared
+`GOOGLE_TOKEN_ENCRYPTION_KEY` Fernet key. Graph calls are wrapped in a
+10s-timeout circuit breaker.
+
+**Backend configuration.** Register the app in the **Microsoft Entra admin
+center** (entra.microsoft.com) → *App registrations* — this is the Entra
+equivalent of a Google Cloud OAuth client, and it is **free** (no Azure
+subscription or payment method; app registration and Graph `Calendars.Read` are
+not billable resources). Requires an *active* Entra tenant to register into.
+
+- Platform **Web** (not SPA/Mobile — a confidential client that accepts the
+  `client_secret`). Add the full redirect **URI** verbatim, path included:
+  - Dev: `http://localhost:5000/api/microsoft/oauth/callback`
+    (Microsoft permits plain `http` only for `localhost`)
+  - Prod: `https://<your-domain>/api/microsoft/oauth/callback`
+- Delegated Graph permissions: `openid`, `email`, `profile`, `offline_access`,
+  `Calendars.Read` (exactly `DEFAULT_SCOPES`; `offline_access` is what yields the
+  refresh token).
+- Env vars (`backend/.env`; prod also sets these in `docker-compose.prod.yml`):
+  `MICROSOFT_OAUTH_CLIENT_ID`, `MICROSOFT_OAUTH_CLIENT_SECRET` (secret **Value**,
+  not Secret ID), `MICROSOFT_TENANT_ID` (`common` for any account, or a tenant id
+  to lock to one org), `MICROSOFT_OAUTH_REDIRECT_URI`. No new encryption key —
+  `GOOGLE_TOKEN_ENCRYPTION_KEY` is reused.
+
+A redirect-URI mismatch between the portal and `MICROSOFT_OAUTH_REDIRECT_URI`
+surfaces as `AADSTS50011` — the most common setup failure.
 
 ### Apple Sign-In (US-E1-API-4)
 

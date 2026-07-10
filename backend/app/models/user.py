@@ -1,10 +1,14 @@
 """Application user.
 
-Identity can come from any of: Google (``google_subject_id``), Apple
-(``apple_subject_id``), or email + password (``password_hash``). All are
-optional so a user may have one or several; ``email`` is the one always-present
-key. OAuth-only users have no ``password_hash``; password users have no
-provider subject id.
+Identity can come from any of: Google (``google_subject_id``), Microsoft
+(``microsoft_subject_id``), Apple (``apple_subject_id``), or email + password
+(``password_hash``). All are optional so a user may have one or several;
+``email`` is the one always-present key. OAuth-only users have no
+``password_hash``; password users have no provider subject id.
+
+Each subject-id index is ``sparse``: users without that provider are absent from
+the index entirely. A non-sparse unique index would collide across every
+document sharing a null value, 401-ing the whole app.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ class User(Document):
         "collection": "users",
         "indexes": [
             {"fields": ["google_subject_id"], "unique": True, "sparse": True},
+            {"fields": ["microsoft_subject_id"], "unique": True, "sparse": True},
             {"fields": ["apple_subject_id"], "unique": True, "sparse": True},
             {"fields": ["email"], "unique": True},
         ],
@@ -25,6 +30,7 @@ class User(Document):
 
     # --- Identity (any subset may be set; email is always present) ---
     google_subject_id = StringField(unique=True, sparse=True, max_length=255)
+    microsoft_subject_id = StringField(unique=True, sparse=True, max_length=255)
     apple_subject_id = StringField(unique=True, sparse=True, max_length=255)
     email = StringField(required=True, unique=True, max_length=320)
     display_name = StringField(max_length=255)

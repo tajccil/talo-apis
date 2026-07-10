@@ -35,7 +35,7 @@ function apiErrorMessage(err: unknown) {
 }
 
 export default function Landing() {
-  const { loginWithGoogle } = useAuth();
+  const { loginWithGoogle, loginWithMicrosoft } = useAuth();
   const params = new URLSearchParams(window.location.search);
   const error = params.get("auth_error");
   const [backend, setBackend] = useState<Notice>({
@@ -79,6 +79,17 @@ export default function Landing() {
     }
   }
 
+  async function handleMicrosoftSignIn() {
+    setSignin({ kind: "checking", message: "Calling backend: GET /api/auth/signin/microsoft" });
+    try {
+      const authorizationUrl = await loginWithMicrosoft();
+      setSignin({ kind: "ok", message: "Backend replied. Redirecting to Microsoft..." });
+      window.location.href = authorizationUrl;
+    } catch (err) {
+      setSignin({ kind: "err", message: apiErrorMessage(err) });
+    }
+  }
+
   return (
     <div className="wrap">
       <div className="hero">
@@ -113,6 +124,16 @@ export default function Landing() {
             <path fill="#34A853" d="M24 48c6.1 0 11.3-2 15.1-5.5l-7.4-5.7c-2 1.4-4.7 2.3-7.7 2.3-6.4 0-11.8-3.7-13.7-8.9l-7.8 6.1C6.4 42.6 14.6 48 24 48z" />
           </svg>
           {signin?.kind === "checking" ? "Calling backend..." : "Continue with Google"}
+        </button>
+
+        <button className="gbtn" onClick={handleMicrosoftSignIn} disabled={signin?.kind === "checking"}>
+          <svg className="glogo" viewBox="0 0 48 48" aria-hidden>
+            <path fill="#F25022" d="M6 6h18v18H6z" />
+            <path fill="#7FBA00" d="M24 6h18v18H24z" />
+            <path fill="#00A4EF" d="M6 24h18v18H6z" />
+            <path fill="#FFB900" d="M24 24h18v18H24z" />
+          </svg>
+          {signin?.kind === "checking" ? "Calling backend..." : "Continue with Microsoft"}
         </button>
 
         <div className="permissions">

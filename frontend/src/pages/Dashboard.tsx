@@ -61,8 +61,8 @@ export default function Dashboard() {
         )}
 
         <p className="muted" style={{ marginTop: 24 }}>
-          Each service requests only its own Google permissions. Disconnecting removes the stored
-          authorization for that service.
+          Each service requests only its own permissions from its provider. Disconnecting removes
+          the stored authorization for that service.
         </p>
       </div>
     </>

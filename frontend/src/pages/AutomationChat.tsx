@@ -3,6 +3,13 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth/useAuth";
 import { speak, stopSpeaking, ttsSupported, useDictation } from "../voice";
+import {
+  cachedLocation,
+  locationErrorMessage,
+  requestLocation,
+  type LocationError,
+  type UserLocation,
+} from "../geolocation";
 
 const EXAMPLES = [
   "What do I have on my calendar today?",
@@ -39,6 +46,8 @@ interface CollectResponse {
   mode?: "read" | "write";
   collected?: Record<string, unknown>;
   connected?: boolean;
+  connector?: string;
+  service_label?: string;
   complete?: boolean;
   missing_fields?: string[];
   questions?: Question[];
@@ -319,11 +328,34 @@ export default function AutomationChat() {
     setInput("");
     setBusy(true);
 
-    try {
-      const data = await api.post<CollectResponse>("/api/automation/collect", {
+    const runCollect = (loc: UserLocation | null) =>
+      api.post<CollectResponse>("/api/automation/collect", {
         message: text,
         state: carryState,
+        user_location: loc ? { lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy } : undefined,
       });
+
+    try {
+      // Send a recent fix if we already have one; otherwise ask only when the
+      // backend says the query actually needs "here" (below).
+      let data = await runCollect(cachedLocation());
+
+      // The query referenced the user's location and we have none yet: trigger
+      // the browser permission prompt, then retry the same message with coords.
+      if (!data.matched && data.reply === "needs_location") {
+        try {
+          const loc = await requestLocation();
+          data = await runCollect(loc);
+        } catch (geoErr) {
+          push({
+            role: "assistant",
+            kind: "text",
+            tone: "warn",
+            text: locationErrorMessage(geoErr as LocationError),
+          });
+          return;
+        }
+      }
 
       if (!data.matched) {
         // Not an automation: the backend classifies it as small talk (greeting,
@@ -341,14 +373,15 @@ export default function AutomationChat() {
         return;
       }
 
-      // Complete. A write needs a connected Google account before it can run.
+      // Complete, but the service this maps to isn't connected yet.
       if (data.connected === false) {
         setFlow(data);
+        const service = data.service_label || "account";
         push({
           role: "assistant",
           kind: "text",
           tone: "warn",
-          text: "This needs a connected Google account — open the Dashboard to connect it, then try again.",
+          text: `This needs ${service} connected — open the Dashboard to connect it, then try again.`,
         });
         return;
       }

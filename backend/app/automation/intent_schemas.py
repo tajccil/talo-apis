@@ -517,10 +517,24 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[Requirement("query", ("query",), "What place or type of place should I search for?", "text", "cafes near me")],
     ),
     IntentSchema(
+        # "Where am I": the location field is auto-filled from the user's
+        # coordinates (resolve_here), so it is never asked -- it completes and
+        # runs straight away. The field must exist so compile() passes it through.
+        intent="where_am_i", tool="maps_reverse_geocode", mode="read",
+        fields=[Field("location", "Which coordinates?", "text", "19.07,72.87")],
+        requirements=[],
+    ),
+    IntentSchema(
         intent="get_directions", tool="maps_get_directions", mode="read",
         fields=[
             Field("origin", "Where should the route start?", "text", "Mumbai Airport"),
             Field("destination", "Where should the route end?", "text", "Gateway of India"),
+            # Optional (never asked): filled by the LLM for multi-stop / traffic
+            # requests, and passed straight through to the connector.
+            Field("intermediates", "Any stops along the way?", "place_list", "Dadar, Bandra"),
+            Field("travel_mode", "How are you travelling?", "text", "DRIVE"),
+            Field("traffic_aware", "Factor in current traffic?", "bool", "true"),
+            Field("optimize_order", "Reorder the stops for the fastest route?", "bool", "true"),
         ],
         requirements=[
             Requirement("origin", ("origin",), "Where should the route start?", "text", "Mumbai Airport"),
@@ -538,6 +552,24 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[Requirement("location", ("location",), "Which city or place should I forecast?", "text", "Bengaluru")],
     ),
 ]
+
+# Outlook mail twins. The intent/slots are identical to the Gmail versions --
+# provider is a routing detail (see collect_service._route_email_by_connection) --
+# so they are derived rather than re-declared, keeping the fields from drifting.
+# Each needs its own intent, because state round-trips `intent` to rebuild the
+# schema across turns, and its own tool, so execution hits the Outlook connector.
+from dataclasses import replace as _replace  # noqa: E402
+
+_OUTLOOK_MAIL_TWINS = {
+    "gmail_send_message": ("send_email_outlook", "outlook_mail_send_message"),
+    "gmail_search_messages": ("search_emails_outlook", "outlook_mail_search_messages"),
+    "gmail_list_unread": ("list_unread_outlook", "outlook_mail_list_unread"),
+}
+
+for _s in list(_SCHEMAS):
+    _twin = _OUTLOOK_MAIL_TWINS.get(_s.tool)
+    if _twin:
+        _SCHEMAS.append(_replace(_s, intent=_twin[0], tool=_twin[1]))
 
 _BY_TOOL = {s.tool: s for s in _SCHEMAS}
 _BY_INTENT = {s.intent: s for s in _SCHEMAS}

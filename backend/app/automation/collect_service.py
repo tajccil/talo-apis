@@ -1,6 +1,7 @@
 """Requirement-collection orchestration for the automation page."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 try:
@@ -14,6 +15,7 @@ from app.automation import (
     intent_router,
     intent_schemas,
     llm_extractor,
+    location as location_mod,
     slot_filler,
     smalltalk,
     tool_registry,
@@ -55,6 +57,61 @@ def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -
     if _is_google_tasks_specific(message):
         return tool
     return "calendar_list_events"
+
+
+# An email intent is provider-neutral; the concrete tool is chosen by which
+# mailbox is connected. Each pair is (gmail tool, outlook tool).
+_EMAIL_TOOL_PAIRS = [
+    ("gmail_send_message", "outlook_mail_send_message"),
+    ("gmail_search_messages", "outlook_mail_search_messages"),
+    ("gmail_list_unread", "outlook_mail_list_unread"),
+]
+_EMAIL_PAIR_BY_TOOL = {t: pair for pair in _EMAIL_TOOL_PAIRS for t in pair}
+
+_GMAIL_CUES = ("gmail", "google mail", "google account", "via google")
+_OUTLOOK_CUES = ("outlook", "microsoft", "office 365", "o365", "via outlook", "hotmail")
+
+
+def _email_provider_cue(message: str) -> str | None:
+    low = (message or "").lower()
+    if any(cue in low for cue in _OUTLOOK_CUES):
+        return "microsoft"
+    if any(cue in low for cue in _GMAIL_CUES):
+        return "google"
+    return None
+
+
+def _route_email_by_connection(user, tool: str | None, message: str):
+    """Point an email tool at the connected mailbox.
+
+    Returns ``(tool, ask_provider)``. ``ask_provider`` is True only when both
+    mailboxes are connected and the message gives no cue -- the caller then asks
+    which to use instead of guessing.
+    """
+    pair = _EMAIL_PAIR_BY_TOOL.get(tool)
+    if not pair:
+        return tool, False
+    gmail_tool, outlook_tool = pair
+
+    gmail_ok = pp.has_service(user, "gmail")
+    outlook_ok = pp.has_service(user, "outlook_mail")
+
+    if gmail_ok and outlook_ok:
+        cue = _email_provider_cue(message)
+        if cue == "microsoft":
+            return outlook_tool, False
+        if cue == "google":
+            return gmail_tool, False
+        return tool, True  # ambiguous -> ask
+    if outlook_ok:
+        return outlook_tool, False
+    if gmail_ok:
+        return gmail_tool, False
+    # Neither connected: honour any explicit cue so the connect prompt names the
+    # provider the user actually asked for; otherwise leave the tool unchanged.
+    if _email_provider_cue(message) == "microsoft":
+        return outlook_tool, False
+    return gmail_tool if tool == outlook_tool else tool, False
 
 
 def _detect_tool(config, message: str, history: str | None = None) -> str | None:
@@ -109,6 +166,19 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
         if isinstance(value, str):
             return slot_filler.find_emails(value) or [value] if "@" in value else None
         return [str(v) for v in value] if isinstance(value, list) else None
+    if input_type == "place_list":
+        if isinstance(value, list):
+            items = [str(v).strip() for v in value if str(v).strip()]
+        elif isinstance(value, str):
+            # "A, then B and C via D" -> ["A","B","C","D"]
+            items = [p.strip() for p in re.split(r"\s*(?:,|;|\bthen\b|\band\b|\bvia\b)\s*", value) if p.strip()]
+        else:
+            items = []
+        return items or None
+    if input_type == "bool":
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("true", "yes", "1", "on")
     return value
 
 
@@ -169,11 +239,69 @@ def _resolve_event_payload(
     return None, error, collected
 
 
+# Tools whose location fields can mean "the user's current position". The first
+# field is the primary one an implicit "here" fills.
+_LOCATION_FIELDS = {
+    "maps_get_directions": ("origin", "destination"),
+    "maps_distance_matrix": ("origins", "destinations"),
+    "maps_reverse_geocode": ("location",),
+    "weather_current": ("location",),
+    "weather_forecast": ("location",),
+}
+
+# Tools where an EMPTY primary field means "here": the query is inherently about
+# the user's own position ("where am I").
+_HERE_WHEN_BLANK = {"maps_reverse_geocode"}
+
+
+def _resolve_here(schema, collected: dict, message: str, user_location: dict | None):
+    """Substitute 'here'/'my location' with the user's coordinates.
+
+    Returns ``"needs_location"`` when the request references the user's location
+    but no coordinates are available, so the caller can prompt for permission.
+    Mutates ``collected`` in place otherwise.
+    """
+    fields = _LOCATION_FIELDS.get(schema.tool)
+    if not fields:
+        return None
+
+    coords = location_mod.coords_str(user_location)
+    primary = fields[0]
+
+    # Fill an implicit "here": either the tool is inherently about the user
+    # ("where am I"), or the message says so ("weather near me", "from here").
+    if not collected.get(primary) and (
+        schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message)
+    ):
+        collected[primary] = "here"
+
+    needs_location = False
+    for field in fields:
+        value = collected.get(field)
+        if isinstance(value, list):  # distance_matrix origins/destinations
+            resolved = []
+            for item in value:
+                if location_mod.is_here_token(item):
+                    resolved.append(coords) if coords else resolved.append(item)
+                    needs_location = needs_location or not coords
+                else:
+                    resolved.append(item)
+            collected[field] = resolved
+        elif location_mod.is_here_token(value):
+            if coords:
+                collected[field] = coords
+            else:
+                needs_location = True
+
+    return "needs_location" if needs_location else None
+
+
 def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
-            conversation_id: str | None = None) -> dict:
+            conversation_id: str | None = None, user_location: dict | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config)
     state = state or {}
+    user_location = location_mod.normalize_user_location(user_location)
     calendar_context = calendar_flow.calendar_context_from_state(state)
 
     # Per-conversation context (empty when no conversation_id / no history).
@@ -193,6 +321,12 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     else:
         tool = _detect_tool(config, message, history=history_text)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
+        tool, ask_provider = _route_email_by_connection(user, tool, message)
+        if ask_provider:
+            return {"matched": False, "reply": "clarify_provider",
+                    "message": "You have both Gmail and Outlook connected. Which should I use "
+                               "for this email — Gmail or Outlook?",
+                    "referenced_attachment": referenced}
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
             chat = smalltalk.reply(message)
@@ -220,6 +354,12 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
 
     updates = _extract(config, schema, collected, asked, message, now, history=history_text)
     collected = _merge(collected, updates)
+
+    if _resolve_here(schema, collected, message, user_location) == "needs_location":
+        return {"matched": False, "reply": "needs_location",
+                "message": "To answer that from your current location, I need to use your "
+                           "location. Please allow location access and try again.",
+                "referenced_attachment": referenced}
 
     svc = scope_registry.get_service(connector_key) if connector_key else None
     base = {

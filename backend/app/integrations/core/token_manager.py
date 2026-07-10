@@ -21,6 +21,9 @@ from app.integrations.core.permission_policy import NotConnectedError
 from app.models import CONNECTION_ACTIVE, CONNECTION_REVOKED, ConnectedAccount
 from app.models.types import utcnow
 
+GOOGLE = "google"
+MICROSOFT = "microsoft"
+
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 REVOKE_URI = "https://oauth2.googleapis.com/revoke"
 
@@ -96,6 +99,32 @@ def _refresh_access_token(account: ConnectedAccount) -> tuple[str, object]:
         raise NotConnectedError("No refresh token stored for this account; reconnect required.")
     refresh_token = crypto.decrypt(account.encrypted_refresh_token)
 
+    if account.provider == MICROSOFT:
+        data = _refresh_microsoft(account, refresh_token)
+    else:
+        data = _refresh_google(account, refresh_token)
+
+    # Microsoft ROTATES refresh tokens: the presented one is now dead and the
+    # response carries its replacement. Google usually omits the key entirely.
+    rotated = data.get("refresh_token")
+    if rotated and rotated != refresh_token:
+        account.encrypted_refresh_token = crypto.encrypt(rotated)
+
+    token = data["access_token"]
+    expiry = utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)))
+    account.token_expiry = expiry
+    account.updated_at = utcnow()
+    account.save()
+    return token, expiry
+
+
+def _mark_revoked(account: ConnectedAccount) -> None:
+    account.connection_status = CONNECTION_REVOKED
+    account.save()
+    _drop_cache(account)
+
+
+def _refresh_google(account: ConnectedAccount, refresh_token: str) -> dict:
     resp = requests.post(
         TOKEN_URI,
         data={
@@ -106,26 +135,33 @@ def _refresh_access_token(account: ConnectedAccount) -> tuple[str, object]:
         },
         timeout=15,
     )
-
     if resp.status_code == 400 and "invalid_grant" in resp.text:
-        account.connection_status = CONNECTION_REVOKED
-        account.save()
-        _drop_cache(account)
+        _mark_revoked(account)
         raise NotConnectedError("Google connection was revoked or expired; please reconnect.")
     resp.raise_for_status()
+    return resp.json()
 
-    data = resp.json()
-    token = data["access_token"]
-    expiry = utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)))
-    account.token_expiry = expiry
-    account.updated_at = utcnow()
-    account.save()
-    return token, expiry
+
+def _refresh_microsoft(account: ConnectedAccount, refresh_token: str) -> dict:
+    # Imported lazily: core must not depend on a provider package at import time.
+    from app.integrations.microsoft import auth as ms_auth
+
+    try:
+        return ms_auth.refresh_access_token(refresh_token)
+    except NotConnectedError:
+        _mark_revoked(account)
+        raise
 
 
 def revoke_account(account: ConnectedAccount) -> None:
-    """Revoke the Google grant and delete the stored connection."""
-    if account.encrypted_refresh_token:
+    """Revoke the upstream grant where possible, then delete the connection.
+
+    Only Google exposes a token-revocation endpoint. Microsoft has none, and
+    posting its refresh token to Google's would hand a live Microsoft credential
+    to the wrong provider -- so Microsoft accounts are dropped locally and the
+    user revokes at account.microsoft.com if they want the grant gone upstream.
+    """
+    if account.provider == GOOGLE and account.encrypted_refresh_token:
         try:
             refresh_token = crypto.decrypt(account.encrypted_refresh_token)
             requests.post(REVOKE_URI, params={"token": refresh_token}, timeout=15)

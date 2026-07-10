@@ -119,6 +119,7 @@ class WeatherConnector(GoogleConnector):
             "service": "weather",
             "label": self.label,
             "description": "Current conditions and daily forecast via a server API key.",
+            "provider": self.provider,
             "requires_oauth": False,
             "connected": configured,
             "status": "available" if configured else "not_configured",
