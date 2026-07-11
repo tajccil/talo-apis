@@ -85,11 +85,11 @@ def register():
         last_login_at=utcnow(),
     )
     user.save()
-    return jsonify({
-        "token": issue_session_token(user),
-        "user": user.to_public_dict(),
-        "created": True,
-    }), 201
+    token = issue_session_token(user)
+    # Return the token for API/mobile clients AND set the httpOnly cookie the
+    # browser SPA authenticates with -- both share the same session JWT.
+    resp = jsonify({"token": token, "user": user.to_public_dict(), "created": True})
+    return set_session_cookie(resp, token), 201
 
 
 @auth_bp.post("/login")
@@ -134,11 +134,9 @@ def login():
     password_service.reset_lockout(user)
     user.last_login_at = utcnow()
     user.save()
-    return jsonify({
-        "token": issue_session_token(user),
-        "user": user.to_public_dict(),
-        "created": False,
-    }), 200
+    token = issue_session_token(user)
+    resp = jsonify({"token": token, "user": user.to_public_dict(), "created": False})
+    return set_session_cookie(resp, token), 200
 
 
 @auth_bp.post("/forgot-password")

@@ -83,7 +83,31 @@ for i in $(seq 1 6); do curl -s -o /dev/null -w "%{http_code}\n" http://localhos
 - **Native sign-in:** run the Google SDK, POST the `id_token` to `/api/auth/google/mobile`, store the returned `token` as a Bearer credential.
 - **Security guarantees you can rely on:** PKCE S256, unforgeable/expiring `state`, and the client secret confined to the server — all now covered by tests.
 
+#### Frontend integration (this repo's web app)
+
+The React SPA is cookie-based (`credentials: "include"`), so the browser never handles the token — it just follows the redirect and the session cookie does the rest. The whole "Continue with Google" button is two steps:
+
+```tsx
+// src/auth/useAuth.tsx — fetch the consent URL, then hand off to Google
+async function loginWithGoogle() {
+  const { authorization_url } = await api.get<{ authorization_url: string }>(
+    "/api/auth/login/google",
+  );
+  return authorization_url;
+}
+
+// src/pages/Landing.tsx — on click, redirect the whole tab to Google
+async function handleGoogleSignIn() {
+  const url = await loginWithGoogle();
+  window.location.href = url;                 // Google consent → callback → /dashboard
+}
+```
+
+After the callback sets the cookie, `useAuth` calls `GET /api/auth/me` on load to hydrate `user`; a truthy `user` routes `/` → `/dashboard`. No token is read or stored in JavaScript. (For a **native** app instead, skip the redirect: get the `id_token` from the Google SDK, `POST /api/auth/google/mobile`, and send the returned `token` as `Authorization: Bearer …`.)
+
 ### Acceptance criteria — verified (`tests/test_oauth.py`, +4 tests)
 - ✅ `test_authorization_url_uses_pkce_s256` · ✅ `test_authorization_url_never_exposes_client_secret`
 - ✅ `test_state_rejects_forged_or_expired_payload` · ✅ `test_oauth_rate_limit_enforced_at_5_per_minute`
 - ✅ Existing sign-in / mobile / connect / session-mismatch tests still green.
+
+**Re-verified 2026-07-11** (after the E1 Microsoft sign-in and E1-01 cookie changes): all 16 `test_oauth.py` tests pass, and a live `GET /api/auth/login/google` returns `code_challenge_method=S256`, a `code_challenge` and `state`, and **no** `client_secret`. Mobile token exchange verification is genuine — `verify_id_token` uses Google's `verify_oauth2_token` (signature + expiry + audience) plus an explicit `iss` check against `accounts.google.com`, over the allowed web/mobile client IDs.

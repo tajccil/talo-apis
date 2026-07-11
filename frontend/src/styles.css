@@ -58,6 +58,30 @@ body {
 }
 .gbtn:hover { background: #f7f8fc; }
 .glogo { width: 18px; height: 18px; }
+
+/* Email + password form on the landing page */
+.or-divider {
+  display: flex; align-items: center; gap: 12px;
+  max-width: 320px; margin: 22px auto 14px; color: var(--muted); font-size: 13px;
+}
+.or-divider::before, .or-divider::after {
+  content: ""; flex: 1; height: 1px; background: var(--line);
+}
+.cred-form {
+  display: flex; flex-direction: column; gap: 10px;
+  max-width: 320px; margin: 0 auto;
+}
+.cred-form input {
+  padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px;
+  font-size: 15px; background: #fff;
+}
+.cred-form input:focus { outline: 2px solid var(--brand); outline-offset: 0; border-color: var(--brand); }
+.cred-form .btn.primary { padding: 11px; font-weight: 700; }
+.cred-toggle { color: var(--muted); font-size: 14px; margin: 12px auto 0; }
+.linklike {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--brand); font: inherit; font-weight: 700; text-decoration: underline;
+}
 .statusline {
   display: inline-flex; align-items: center; gap: 8px;
   max-width: 560px; margin: 0 auto 16px; padding: 8px 12px;

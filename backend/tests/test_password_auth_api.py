@@ -24,6 +24,32 @@ def test_register_creates_account_and_session(client):
     assert "password_hash" not in body["user"]
 
 
+def _session_cookie(app, response):
+    name = app.config["SESSION_COOKIE_NAME"]
+    return any(name in h for h in response.headers.getlist("Set-Cookie"))
+
+
+def test_register_sets_the_session_cookie(client, app):
+    """The browser SPA is cookie-based, so register must set the httpOnly cookie."""
+    r = _register(client, email="cookie1@example.com")
+    assert _session_cookie(app, r)
+
+
+def test_login_sets_the_session_cookie(client, app):
+    _register(client, email="cookie2@example.com")
+    r = client.post("/api/auth/login", json={"email": "cookie2@example.com", "password": VALID_PW})
+    assert r.status_code == 200
+    assert _session_cookie(app, r)
+
+
+def test_cookie_from_register_authenticates_me(client, app):
+    """End to end: after register, the cookie alone (no Bearer) authorises /me."""
+    _register(client, email="cookie3@example.com")  # test client keeps the cookie jar
+    r = client.get("/api/auth/me")
+    assert r.status_code == 200
+    assert r.get_json()["user"]["email"] == "cookie3@example.com"
+
+
 def test_register_rejects_breached_password(client, monkeypatch):
     monkeypatch.setattr(password_service, "is_password_breached", lambda pw: True)
     r = _register(client, password="breachedpassword123")

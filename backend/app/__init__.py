@@ -31,6 +31,7 @@ def create_app(config_object=Config) -> Flask:
 def _register_blueprints(app: Flask) -> None:
     from app.api.audit import audit_bp
     from app.api.automation import automation_bp
+    from app.api.brief import brief_bp
     from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
     from app.api.connections import connections_bp
@@ -46,6 +47,7 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(audit_bp)
     app.register_blueprint(chat_bp)
     app.register_blueprint(calendar_bp)
+    app.register_blueprint(brief_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp

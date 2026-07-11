@@ -53,6 +53,7 @@ _TAG_DESCRIPTIONS = {
     "audit": "Read-only audit trail, scoped to the signed-in user.",
     "auth": "Registration, sign-in, and OAuth sign-in flows.",
     "automation": "Workflow interpretation, approval, and execution.",
+    "brief": "The Daily Brief home-screen feed (today's events, plus placeholders).",
     "calendar": "Unified calendar across Google, Microsoft, and iOS.",
     "chat": "Conversations, messages, and attachments.",
     "connections": "Connect and revoke third-party accounts.",

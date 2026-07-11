@@ -22,6 +22,8 @@ connecting a React (or any JS/TS) app to this Flask backend.
 13. [All Tool Names Reference](#13-all-tool-names-reference)
 14. [Error Reference](#14-error-reference)
 15. [Complete Application Wiring Guide](#15-complete-application-wiring-guide)
+16. [Auth & Calendar (Epic E1)](#16-auth--calendar-epic-e1)
+17. [Daily Brief (Epic E3)](#17-daily-brief-epic-e3)
 
 ---
 
@@ -2278,3 +2280,62 @@ by start. Canonical event shape:
 `{"id","title","start_time","end_time","location","provider"}`.
 → `200 {"events":[...],"count":n}`. One provider failing still returns the others;
 no connected calendars → `{"events":[],"count":0}`.
+
+---
+
+## 17. Daily Brief (Epic E3)
+
+### Daily Brief — events-only MVP (US-E3-API-1)
+
+| Method | Path | Auth | Query |
+|--------|------|------|-------|
+| GET | `/api/brief/daily` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
+
+The home-screen feed. This first slice returns **today's events only**; `weather`,
+`travel`, and `greeting` are present but `null`, and `suggestions` is `[]` — they
+are filled by later stories (US-E3-API-2/-3, US-E4-API-2) as purely **additive**
+fields, so the native home screen can build against the final envelope now.
+
+Events are read through the same aggregator as `GET /api/calendar/events` and use
+the identical shape (`{"id","title","start_time","end_time","location","provider"}`),
+filtered to the target day and sorted by `start_time`. No connected calendar →
+`events: []` with `200` (never an error). An external provider outage degrades
+gracefully (that provider is skipped), so the brief never returns 5xx because a
+third party is down.
+
+**Request**
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief/daily
+# optional explicit day:
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?date=2026-07-11"
+```
+
+**Response** `200`
+
+```json
+{
+  "date": "2026-07-11",
+  "events": [
+    {
+      "id": "abc123",
+      "title": "Standup",
+      "start_time": "2026-07-11T09:00:00Z",
+      "end_time": "2026-07-11T09:30:00Z",
+      "location": "Zoom",
+      "provider": "google"
+    }
+  ],
+  "weather": null,
+  "travel": null,
+  "greeting": null,
+  "suggestions": []
+}
+```
+
+**Errors**
+
+| Situation | HTTP | Body |
+|-----------|------|------|
+| No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
+| Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
