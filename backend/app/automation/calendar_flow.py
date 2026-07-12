@@ -28,14 +28,18 @@ def classify_calendar_intent(message: str) -> str | None:
     """Return a calendar tool name when the message is clearly calendar-related."""
     low = (message or "").lower()
 
-    if any(w in low for w in CANCEL_WORDS):
+    # "delete/complete/update ... task" is the Tasks domain, not calendar. Let the
+    # cancel/update branches below skip it so the router's task rules can win.
+    task_context = "task" in low
+
+    if any(w in low for w in CANCEL_WORDS) and not task_context:
         if any(n in low for n in CALENDAR_NOUNS):
             return "calendar_cancel_event"
         # "cancel testing talo" / "delete standup" — verb + event name, no noun required.
         if re.search(r"\b(?:cancel|delete|remove|drop)\s+\S", low):
             return "calendar_cancel_event"
 
-    if any(w in low for w in UPDATE_WORDS):
+    if any(w in low for w in UPDATE_WORDS) and not task_context:
         has_time = bool(re.search(r"\b\d", low)) or any(
             w in low for w in ("tomorrow", "today", "noon", "morning", "afternoon", "evening", " am", " pm")
         )
@@ -93,7 +97,8 @@ def calendar_context_from_state(state: dict | None) -> dict:
 def seed_from_calendar_context(collected: dict, calendar_context: dict, tool: str) -> dict:
     """Pre-fill date/title from prior list when starting cancel/update."""
     out = dict(collected or {})
-    if tool not in ("calendar_cancel_event", "calendar_update_event"):
+    if tool not in ("calendar_cancel_event", "calendar_update_event",
+                    "outlook_calendar_cancel_event", "outlook_calendar_update_event"):
         return out
 
     window = calendar_context.get("lastWindow") or {}
@@ -165,6 +170,31 @@ def _pick_event(events: list[dict], title: str) -> dict | None:
     return None
 
 
+def _list_events_for_resolution(user, provider: str, collected: dict, now: datetime, title: str) -> list[dict]:
+    """List candidate events from the provider whose event we are resolving.
+
+    Outlook events key on ``title``/``id``; we expose ``summary`` alongside so
+    ``_pick_event`` and the ambiguity message (which read ``summary``) work
+    unchanged across both providers.
+    """
+    start, end = _search_window(collected, now)
+    if provider == "microsoft":
+        from app.integrations.microsoft import registry as ms_registry
+        conn = ms_registry.get_connector("outlook_calendar", user)
+        resp = conn.execute_read_action("list_events", {
+            "start": start.isoformat(), "end": end.isoformat(),
+        })
+        return [{**e, "summary": e.get("title")} for e in (resp.get("events") or [])]
+    conn = google_registry.get_connector("calendar", user)
+    resp = conn.execute_read_action("list_events", {
+        "time_min": start.isoformat(),
+        "time_max": end.isoformat(),
+        "query": title,
+        "max_results": 20,
+    })
+    return resp.get("events") or []
+
+
 def resolve_event_by_title(
     user,
     collected: dict,
@@ -172,8 +202,13 @@ def resolve_event_by_title(
     *,
     action: Literal["cancel", "update"] = "cancel",
     calendar_context: dict | None = None,
+    provider: str = "google",
 ) -> tuple[dict | None, str | None]:
-    """Resolve event_id from title; uses lastEvents cache when possible."""
+    """Resolve event_id from title; uses lastEvents cache when possible.
+
+    ``provider`` selects which calendar to search -- "google" or "microsoft" --
+    so an Outlook cancel/update resolves against the Outlook calendar.
+    """
     collected = collected or {}
     calendar_context = calendar_context or {}
 
@@ -192,15 +227,7 @@ def resolve_event_by_title(
     if not title:
         return None, None
 
-    conn = google_registry.get_connector("calendar", user)
-    start, end = _search_window(collected, now)
-    resp = conn.execute_read_action("list_events", {
-        "time_min": start.isoformat(),
-        "time_max": end.isoformat(),
-        "query": title,
-        "max_results": 20,
-    })
-    events = resp.get("events") or []
+    events = _list_events_for_resolution(user, provider, collected, now, title)
     match = _pick_event(events, title)
     verb = "cancel" if action == "cancel" else "update"
 
@@ -226,9 +253,15 @@ def build_calendar_context(
     collected: dict,
     result: dict | None,
 ) -> dict:
-    """Build context blob to persist after a calendar list read."""
+    """Build context blob to persist after a calendar list read.
+
+    Handles both the Google (``list_events``, events keyed on ``summary``/
+    ``start``) and Outlook (``list_events_outlook``, keyed on ``title``/
+    ``start_time``) list intents, so a "cancel that meeting" follow-up resolves
+    from the cache regardless of provider.
+    """
     ctx: dict = {}
-    if intent == "list_events" and result:
+    if intent in ("list_events", "list_events_outlook") and result:
         events = result.get("events") or []
         ctx["lastIntent"] = intent
         ctx["lastWindow"] = {
@@ -238,8 +271,8 @@ def build_calendar_context(
         ctx["lastEvents"] = [
             {
                 "id": e.get("id"),
-                "summary": e.get("summary"),
-                "start": e.get("start"),
+                "summary": e.get("summary") or e.get("title"),
+                "start": e.get("start") or e.get("start_time"),
             }
             for e in events[:20]
         ]
@@ -267,16 +300,26 @@ def enrich_execute_response(
     prior_state: dict | None,
 ) -> dict | None:
     """Return collect state to preserve after a calendar read execute."""
-    if tool != "calendar_list_events" or not result:
+    if not result:
         return None
-    collected = {
-        "startDate": _date_from_time_min(params.get("time_min")),
-        "range": "week" if _is_week_window(params) else "day",
-    }
-    ctx = build_calendar_context("list_events", collected, result)
+    if tool == "calendar_list_events":
+        intent = "list_events"
+        collected = {
+            "startDate": _date_from_time_min(params.get("time_min")),
+            "range": "week" if _is_week_window(params) else "day",
+        }
+    elif tool == "outlook_calendar_list_events":
+        intent = "list_events_outlook"
+        collected = {
+            "startDate": _date_from_time_min(params.get("start") or params.get("time_min")),
+            "range": "day",
+        }
+    else:
+        return None
+    ctx = build_calendar_context(intent, collected, result)
     if not ctx:
         return None
-    return state_with_calendar_context("list_events", collected, [], ctx)
+    return state_with_calendar_context(intent, collected, [], ctx)
 
 
 def _date_from_time_min(time_min: str | None) -> str | None:

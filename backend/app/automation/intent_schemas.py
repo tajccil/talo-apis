@@ -507,9 +507,66 @@ _SCHEMAS: list[IntentSchema] = [
         intent="list_tasks", tool="tasks_list_tasks", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
+        # `title` names the task to act on; it is resolved to a task_id at collect
+        # time (collect_service._resolve_task_payload), like calendar cancel/update.
+        intent="complete_task", tool="tasks_complete_task", mode="write",
+        fields=[Field("title", "Which task should I mark done?", "text", "Buy milk")],
+        requirements=[Requirement("title", ("title", "task_id"),
+                                  "Which task should I mark done?", "text", "Buy milk")],
+    ),
+    IntentSchema(
+        intent="update_task", tool="tasks_update_task", mode="write",
+        fields=[
+            Field("title", "Which task should I update?", "text", "Buy milk"),
+            Field("newTitle", "What should the new title be?", "text", "Buy oat milk"),
+            Field("notes", "What notes should I set?", "textarea", "Get the barista blend"),
+        ],
+        requirements=[
+            Requirement("title", ("title", "task_id"), "Which task should I update?", "text", "Buy milk"),
+            Requirement("change", ("newTitle", "notes"),
+                        "What should I change — a new title or new notes?", "text", "Buy oat milk"),
+        ],
+    ),
+    IntentSchema(
+        intent="delete_task", tool="tasks_delete_task", mode="write",
+        fields=[Field("title", "Which task should I delete?", "text", "Buy milk")],
+        requirements=[Requirement("title", ("title", "task_id"),
+                                  "Which task should I delete?", "text", "Buy milk")],
+    ),
+    IntentSchema(
         intent="search_contacts", tool="contacts_search_contacts", mode="read",
         fields=[Field("query", "Whose contact should I look up?", "text", "Alex")],
         requirements=[Requirement("query", ("query",), "Whose contact should I look up?", "text", "Alex")],
+    ),
+    # --- Microsoft-only services (no Google twin; route directly when connected) ---
+    IntentSchema(
+        intent="create_note", tool="onenote_create_page", mode="write",
+        fields=[
+            Field("title", "What should the note be titled?", "text", "Meeting notes"),
+            Field("content", "What should the note say?", "textarea", "Write the note body"),
+        ],
+        requirements=[
+            Requirement("title", ("title",), "What should the note be titled?", "text", "Meeting notes"),
+        ],
+    ),
+    IntentSchema(
+        intent="list_notes", tool="onenote_list_pages", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="list_notebooks", tool="onenote_list_notebooks", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="search_notes", tool="onenote_search_pages", mode="read",
+        fields=[Field("query", "What should I search your notes for?", "text", "project ideas")],
+        requirements=[Requirement("query", ("query",), "What should I search your notes for?", "text", "project ideas")],
+    ),
+    IntentSchema(
+        # Teams reads work only on an org account with admin consent; on a personal
+        # account these return a friendly upstream error rather than data.
+        intent="list_team_chats", tool="microsoft_teams_list_chats", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="list_joined_teams", tool="microsoft_teams_list_teams", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
         intent="search_places", tool="maps_search_places", mode="read",
@@ -553,21 +610,42 @@ _SCHEMAS: list[IntentSchema] = [
     ),
 ]
 
-# Outlook mail twins. The intent/slots are identical to the Gmail versions --
-# provider is a routing detail (see collect_service._route_email_by_connection) --
-# so they are derived rather than re-declared, keeping the fields from drifting.
-# Each needs its own intent, because state round-trips `intent` to rebuild the
-# schema across turns, and its own tool, so execution hits the Outlook connector.
+# Microsoft twins of the Google intents. The intent/slots are identical to the
+# Google versions -- provider is a routing detail (see
+# collect_service._route_by_connection) -- so they are derived rather than
+# re-declared, keeping the fields from drifting. Each needs its own intent,
+# because state round-trips `intent` to rebuild the schema across turns, and its
+# own tool, so execution hits the Microsoft connector. `_replace` preserves the
+# source schema's class (and thus its compile()/extractor), so a calendar twin
+# behaves exactly like its Google original.
 from dataclasses import replace as _replace  # noqa: E402
 
-_OUTLOOK_MAIL_TWINS = {
+_MS_TWINS = {
+    # Mail: Gmail -> Outlook Mail.
     "gmail_send_message": ("send_email_outlook", "outlook_mail_send_message"),
     "gmail_search_messages": ("search_emails_outlook", "outlook_mail_search_messages"),
     "gmail_list_unread": ("list_unread_outlook", "outlook_mail_list_unread"),
+    # Calendar: Google Calendar -> Outlook Calendar. `meet_create_meeting` maps to
+    # a dedicated Outlook capability that adds a Teams online meeting (the Google
+    # Meet equivalent), so it needs its own tool distinct from a plain event.
+    "calendar_create_event": ("create_calendar_event_outlook", "outlook_calendar_create_event"),
+    "meet_create_meeting": ("create_meeting_outlook", "outlook_calendar_create_meeting"),
+    "calendar_update_event": ("update_calendar_event_outlook", "outlook_calendar_update_event"),
+    "calendar_cancel_event": ("cancel_calendar_event_outlook", "outlook_calendar_cancel_event"),
+    "calendar_list_events": ("list_events_outlook", "outlook_calendar_list_events"),
+    # Tasks: Google Tasks -> Microsoft To Do.
+    "tasks_create_task": ("create_task_todo", "microsoft_todo_create_task"),
+    "tasks_list_tasks": ("list_tasks_todo", "microsoft_todo_list_tasks"),
+    "tasks_complete_task": ("complete_task_todo", "microsoft_todo_complete_task"),
+    "tasks_update_task": ("update_task_todo", "microsoft_todo_update_task"),
+    "tasks_delete_task": ("delete_task_todo", "microsoft_todo_delete_task"),
+    # Contacts: Google Contacts -> Outlook Contacts.
+    "contacts_create_contact": ("create_contact_outlook", "outlook_contacts_create_contact"),
+    "contacts_search_contacts": ("search_contacts_outlook", "outlook_contacts_search_contacts"),
 }
 
 for _s in list(_SCHEMAS):
-    _twin = _OUTLOOK_MAIL_TWINS.get(_s.tool)
+    _twin = _MS_TWINS.get(_s.tool)
     if _twin:
         _SCHEMAS.append(_replace(_s, intent=_twin[0], tool=_twin[1]))
 

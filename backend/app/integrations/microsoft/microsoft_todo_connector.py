@@ -52,6 +52,13 @@ class MicrosoftTodoConnector(MicrosoftConnector):
         {"name": "complete_task", "mode": WRITE,
          "description": "Mark a Microsoft To Do task complete. Requires explicit approval.",
          "params": {"task_id": "string", "list_id": "string (optional)"}},
+        {"name": "update_task", "mode": WRITE,
+         "description": "Update a Microsoft To Do task's title/notes. Requires explicit approval.",
+         "params": {"task_id": "string", "title": "string", "notes": "string",
+                    "list_id": "string (optional)"}},
+        {"name": "delete_task", "mode": WRITE,
+         "description": "Delete a Microsoft To Do task. Requires explicit approval.",
+         "params": {"task_id": "string", "list_id": "string (optional)"}},
     ]
 
     def _resolve_list_id(self, list_id: str | None) -> str:
@@ -126,3 +133,54 @@ class MicrosoftTodoConnector(MicrosoftConnector):
         result["list_id"] = list_id
         result["_audit"] = {"status": "completed", "task_id": task_id, "list_id": list_id}
         return result
+
+    # --- write: update ---
+    # `notes` mirrors the Google Tasks param name so one compiled payload drives
+    # both providers' twin (Graph calls it the task `body`).
+    def preview_update_task(self, params: dict) -> dict:
+        return {
+            "summary": "Update a Microsoft To Do task",
+            "task_id": params.get("task_id"),
+            "title": params.get("title"),
+            "notes": params.get("notes") if params.get("notes") is not None else params.get("body"),
+            "warning": "Approving this will change the task in your Microsoft To Do.",
+        }
+
+    def execute_update_task(self, params: dict) -> dict:
+        task_id = params.get("task_id")
+        if not task_id:
+            raise IntegrationError("'task_id' is required.")
+        body: dict = {}
+        if params.get("title") is not None:
+            body["title"] = params["title"]
+        notes = params.get("notes") if params.get("notes") is not None else params.get("body")
+        if notes is not None:
+            body["body"] = {"content": notes, "contentType": "text"}
+        if not body:
+            raise IntegrationError("Nothing to update.")
+        list_id = self._resolve_list_id(params.get("list_id"))
+        updated = self._graph().patch(f"/me/todo/lists/{list_id}/tasks/{task_id}", json=body)
+        result = _normalize_task(updated)
+        result["list_id"] = list_id
+        result["_audit"] = {"status": "updated", "task_id": task_id, "list_id": list_id}
+        return result
+
+    # --- write: delete ---
+    def preview_delete_task(self, params: dict) -> dict:
+        return {
+            "summary": "Delete a Microsoft To Do task",
+            "task_id": params.get("task_id"),
+            "list_id": params.get("list_id") or "(your default list)",
+            "warning": "Approving this permanently deletes the task from your Microsoft To Do.",
+        }
+
+    def execute_delete_task(self, params: dict) -> dict:
+        task_id = params.get("task_id")
+        if not task_id:
+            raise IntegrationError("'task_id' is required.")
+        list_id = self._resolve_list_id(params.get("list_id"))
+        self._graph().delete(f"/me/todo/lists/{list_id}/tasks/{task_id}")
+        return {
+            "status": "deleted", "task_id": task_id, "list_id": list_id,
+            "_audit": {"status": "deleted", "task_id": task_id, "list_id": list_id},
+        }

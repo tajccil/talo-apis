@@ -15,6 +15,7 @@ from app.integrations.microsoft import auth as ms_auth
 from app.models import ConnectedAccount
 
 CALENDARS_READ = "https://graph.microsoft.com/Calendars.Read"
+CALENDARS_READWRITE = "https://graph.microsoft.com/Calendars.ReadWrite"
 
 
 def _configure_ms(app):
@@ -24,7 +25,9 @@ def _configure_ms(app):
 
 @pytest.fixture()
 def connect_outlook(app):
-    def _connect(user, scopes=(CALENDARS_READ, "offline_access")):
+    # Calendars.ReadWrite is now the required scope (it supersedes Read and
+    # enables create/update/cancel); a plain Read grant reads as disconnected.
+    def _connect(user, scopes=(CALENDARS_READWRITE, "offline_access")):
         return ConnectedAccount(
             user_id=str(user.id),
             provider="microsoft",
@@ -49,11 +52,14 @@ def test_outlook_connector_resolves_and_is_microsoft(make_user):
     assert connector.service_key == "outlook_calendar"
 
 
-def test_service_definition_is_read_only_microsoft():
+def test_service_definition_requests_readwrite_microsoft():
     svc = scope_registry.get_service("outlook_calendar")
     assert svc.provider == scope_registry.MICROSOFT
     assert svc.requires_oauth is True
-    assert CALENDARS_READ in svc.scopes
+    # ReadWrite (supersedes Read) is what enables create/update/cancel; it is
+    # the primary "connected" scope (required_scopes_for returns scopes[:1]).
+    assert CALENDARS_READWRITE in svc.scopes
+    assert scope_registry.required_scopes_for("outlook_calendar") == [CALENDARS_READWRITE]
     assert "offline_access" in svc.scopes
 
 
@@ -77,7 +83,7 @@ def test_card_reports_connected_once_outlook_is_linked(client, app, make_user, a
     cards = {c["service"]: c for c in response.get_json()["connections"]}
 
     assert cards["outlook_calendar"]["connected"] is True
-    assert CALENDARS_READ in cards["outlook_calendar"]["granted_scopes"]
+    assert CALENDARS_READWRITE in cards["outlook_calendar"]["granted_scopes"]
 
 
 def test_a_google_grant_does_not_make_outlook_look_connected(app, make_user, connect_account):
@@ -135,13 +141,16 @@ def test_outlook_connect_rejects_a_foreign_return_to(client, app, make_user, aut
     assert response.status_code == 400
 
 
-def test_outlook_capabilities_are_read_only(client, app, make_user, auth_headers):
+def test_outlook_capabilities_include_reads_and_writes(client, app, make_user, auth_headers):
     response = client.get("/api/connections/outlook_calendar/capabilities",
                           headers=auth_headers(make_user()))
     assert response.status_code == 200
-    caps = response.get_json()["capabilities"]
-    assert [c["name"] for c in caps] == ["list_events"]
-    assert all(c["mode"] == "read" for c in caps)
+    caps = {c["name"]: c for c in response.get_json()["capabilities"]}
+    assert set(caps) == {"list_events", "create_event", "create_meeting",
+                         "update_event", "cancel_event"}
+    assert caps["list_events"]["mode"] == "read"
+    for name in ("create_event", "create_meeting", "update_event", "cancel_event"):
+        assert caps[name]["mode"] == "write"
 
 
 # --- disconnect / revoke -------------------------------------------------

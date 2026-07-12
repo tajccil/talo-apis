@@ -50,7 +50,9 @@ def _is_google_tasks_specific(message: str) -> bool:
 def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -> str | None:
     if tool not in ("tasks_list_tasks", "tasks_create_task"):
         return tool
-    if pp.has_service(user, "tasks"):
+    # Either tasks provider connected -> keep the tool; _route_by_connection then
+    # points it at whichever (Google Tasks / Microsoft To Do) is connected.
+    if pp.has_service(user, "tasks") or pp.has_service(user, "microsoft_todo"):
         return tool
     if not pp.has_service(user, "calendar"):
         return tool
@@ -59,59 +61,85 @@ def _fallback_tool_for_unconnected_tasks(user, tool: str | None, message: str) -
     return "calendar_list_events"
 
 
-# An email intent is provider-neutral; the concrete tool is chosen by which
-# mailbox is connected. Each pair is (gmail tool, outlook tool).
-_EMAIL_TOOL_PAIRS = [
-    ("gmail_send_message", "outlook_mail_send_message"),
-    ("gmail_search_messages", "outlook_mail_search_messages"),
-    ("gmail_list_unread", "outlook_mail_list_unread"),
+# Provider-neutral intents whose concrete tool is chosen by which provider is
+# connected -- the same mechanism for every paired service (mail, calendar,
+# meet, tasks, contacts). Each entry is
+# ``(google_tool, microsoft_tool, google_service, microsoft_service)``.
+_PROVIDER_TWINS = [
+    ("gmail_send_message", "outlook_mail_send_message", "gmail", "outlook_mail"),
+    ("gmail_search_messages", "outlook_mail_search_messages", "gmail", "outlook_mail"),
+    ("gmail_list_unread", "outlook_mail_list_unread", "gmail", "outlook_mail"),
+    ("calendar_create_event", "outlook_calendar_create_event", "calendar", "outlook_calendar"),
+    # A "meet" maps to a Teams online meeting, which lives on the Outlook calendar.
+    ("meet_create_meeting", "outlook_calendar_create_meeting", "meet", "outlook_calendar"),
+    ("calendar_update_event", "outlook_calendar_update_event", "calendar", "outlook_calendar"),
+    ("calendar_cancel_event", "outlook_calendar_cancel_event", "calendar", "outlook_calendar"),
+    ("calendar_list_events", "outlook_calendar_list_events", "calendar", "outlook_calendar"),
+    ("tasks_create_task", "microsoft_todo_create_task", "tasks", "microsoft_todo"),
+    ("tasks_list_tasks", "microsoft_todo_list_tasks", "tasks", "microsoft_todo"),
+    ("tasks_complete_task", "microsoft_todo_complete_task", "tasks", "microsoft_todo"),
+    ("tasks_update_task", "microsoft_todo_update_task", "tasks", "microsoft_todo"),
+    ("tasks_delete_task", "microsoft_todo_delete_task", "tasks", "microsoft_todo"),
+    ("contacts_create_contact", "outlook_contacts_create_contact", "contacts", "outlook_contacts"),
+    ("contacts_search_contacts", "outlook_contacts_search_contacts", "contacts", "outlook_contacts"),
 ]
-_EMAIL_PAIR_BY_TOOL = {t: pair for pair in _EMAIL_TOOL_PAIRS for t in pair}
+_TWIN_BY_TOOL: dict[str, dict] = {}
+for _g, _m, _gs, _ms in _PROVIDER_TWINS:
+    _entry = {"google": _g, "microsoft": _m, "google_service": _gs, "microsoft_service": _ms}
+    _TWIN_BY_TOOL[_g] = _entry
+    _TWIN_BY_TOOL[_m] = _entry
 
-_GMAIL_CUES = ("gmail", "google mail", "google account", "via google")
-_OUTLOOK_CUES = ("outlook", "microsoft", "office 365", "o365", "via outlook", "hotmail")
+# Words that name the provider explicitly, used only to disambiguate when BOTH
+# providers are connected (or to name the provider in a connect prompt).
+_MICROSOFT_CUES = ("outlook", "microsoft", "office 365", "o365", "via outlook",
+                   "hotmail", "teams", "entra", "live.com")
+_GOOGLE_CUES = ("gmail", "google", "google mail", "google account", "via google", "hangout")
 
 
-def _email_provider_cue(message: str) -> str | None:
+def _provider_cue(message: str) -> str | None:
     low = (message or "").lower()
-    if any(cue in low for cue in _OUTLOOK_CUES):
+    if any(cue in low for cue in _MICROSOFT_CUES):
         return "microsoft"
-    if any(cue in low for cue in _GMAIL_CUES):
+    if any(cue in low for cue in _GOOGLE_CUES):
         return "google"
     return None
 
 
-def _route_email_by_connection(user, tool: str | None, message: str):
-    """Point an email tool at the connected mailbox.
+def _route_by_connection(user, tool: str | None, message: str):
+    """Point a provider-neutral tool at the connected provider.
 
-    Returns ``(tool, ask_provider)``. ``ask_provider`` is True only when both
-    mailboxes are connected and the message gives no cue -- the caller then asks
-    which to use instead of guessing.
+    Returns ``(tool, ask_provider)``. ``ask_provider`` is True only when BOTH
+    providers are connected for this intent and the message gives no cue -- the
+    caller then asks which to use instead of guessing. Unpaired tools (maps,
+    weather, OneNote, Teams) pass through unchanged.
     """
-    pair = _EMAIL_PAIR_BY_TOOL.get(tool)
-    if not pair:
+    entry = _TWIN_BY_TOOL.get(tool)
+    if not entry:
         return tool, False
-    gmail_tool, outlook_tool = pair
+    google_tool, ms_tool = entry["google"], entry["microsoft"]
 
-    gmail_ok = pp.has_service(user, "gmail")
-    outlook_ok = pp.has_service(user, "outlook_mail")
+    google_ok = pp.has_service(user, entry["google_service"])
+    ms_ok = pp.has_service(user, entry["microsoft_service"])
 
-    if gmail_ok and outlook_ok:
-        cue = _email_provider_cue(message)
+    if google_ok and ms_ok:
+        cue = _provider_cue(message)
         if cue == "microsoft":
-            return outlook_tool, False
+            return ms_tool, False
         if cue == "google":
-            return gmail_tool, False
+            return google_tool, False
         return tool, True  # ambiguous -> ask
-    if outlook_ok:
-        return outlook_tool, False
-    if gmail_ok:
-        return gmail_tool, False
-    # Neither connected: honour any explicit cue so the connect prompt names the
+    if ms_ok:
+        return ms_tool, False
+    if google_ok:
+        return google_tool, False
+    # Neither connected: honour an explicit cue so the connect prompt names the
     # provider the user actually asked for; otherwise leave the tool unchanged.
-    if _email_provider_cue(message) == "microsoft":
-        return outlook_tool, False
-    return gmail_tool if tool == outlook_tool else tool, False
+    cue = _provider_cue(message)
+    if cue == "microsoft":
+        return ms_tool, False
+    if cue == "google":
+        return google_tool, False
+    return tool, False
 
 
 def _detect_tool(config, message: str, history: str | None = None) -> str | None:
@@ -146,7 +174,15 @@ def _detect_tool(config, message: str, history: str | None = None) -> str | None
 
 def _seed_from_router(message: str, tool: str, schema: intent_schemas.IntentSchema) -> dict:
     routed = intent_router.route(message)
-    params = next((s.get("params") or {} for s in routed.get("suggestions", []) if s.get("tool") == tool), {})
+    # The router only emits Google tool names; when `tool` is a Microsoft twin,
+    # also match its Google counterpart so router-extracted params (e.g. a task
+    # title) still seed the twin's schema. Values are provider-agnostic.
+    entry = _TWIN_BY_TOOL.get(tool)
+    candidates = {tool, entry["google"]} if entry else {tool}
+    params = next(
+        (s.get("params") or {} for s in routed.get("suggestions", []) if s.get("tool") in candidates),
+        {},
+    )
     names = {f.name for f in schema.fields}
     return {k: v for k, v in params.items() if k in names and v not in (None, "", [], {})}
 
@@ -221,6 +257,10 @@ def _build_state(intent: str, collected: dict, asked: list, calendar_context: di
     return calendar_flow.state_with_calendar_context(intent, collected, asked, calendar_context)
 
 
+_CANCEL_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
+_RESOLVE_TOOLS = _CANCEL_TOOLS + ("calendar_update_event", "outlook_calendar_update_event")
+
+
 def _resolve_event_payload(
     user,
     tool: str,
@@ -229,14 +269,80 @@ def _resolve_event_payload(
     now: datetime,
     calendar_context: dict,
 ) -> tuple[dict | None, str | None, dict]:
-    action = "cancel" if tool == "calendar_cancel_event" else "update"
+    action = "cancel" if tool in _CANCEL_TOOLS else "update"
+    provider = "microsoft" if tool.startswith("outlook_calendar_") else "google"
     merged = {**collected, **payload}
     resolved, error = calendar_flow.resolve_event_by_title(
-        user, merged, now, action=action, calendar_context=calendar_context,
+        user, merged, now, action=action, calendar_context=calendar_context, provider=provider,
     )
     if resolved:
         return {**payload, **resolved}, None, {**collected, **resolved}
     return None, error, collected
+
+
+# Task complete/update/delete need a task_id, but a user names the task by title
+# ("mark buy milk done"). Resolve title -> id against the connected provider,
+# mirroring calendar's resolve-by-title.
+_TASK_CONNECTOR = {"google": "tasks", "microsoft": "microsoft_todo"}
+_TASK_RESOLVE_TOOLS = (
+    "tasks_complete_task", "tasks_update_task", "tasks_delete_task",
+    "microsoft_todo_complete_task", "microsoft_todo_update_task", "microsoft_todo_delete_task",
+)
+
+
+def _pick_task(tasks: list[dict], title: str) -> dict | None:
+    low = title.lower()
+    exact = [t for t in tasks if (t.get("title") or "").lower() == low]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [t for t in tasks if low in (t.get("title") or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def _resolve_task_by_title(user, provider: str, title: str) -> tuple[str | None, str | None]:
+    """Return (task_id, error). Lists the provider's tasks and matches by title."""
+    if provider == "microsoft":
+        from app.integrations.microsoft import registry as ms_registry
+        conn = ms_registry.get_connector("microsoft_todo", user)
+    else:
+        from app.integrations.google import registry as google_registry
+        conn = google_registry.get_connector("tasks", user)
+    tasks = (conn.execute_read_action("list_tasks", {}) or {}).get("tasks") or []
+    match = _pick_task(tasks, title)
+    if match:
+        return match["id"], None
+    if not tasks:
+        return None, "You have no tasks to act on right now."
+    names = ", ".join(f'"{t.get("title") or "Untitled"}"' for t in tasks[:4])
+    suffix = "…" if len(tasks) > 4 else ""
+    return None, f'I could not find a task matching "{title}". Your tasks: {names}{suffix}.'
+
+
+def _resolve_task_payload(user, tool: str, collected: dict, payload: dict):
+    """Resolve payload's task by title -> task_id. Returns (payload, error)."""
+    provider = "microsoft" if tool.startswith("microsoft_todo_") else "google"
+    if payload.get("task_id"):
+        return payload, None
+    title = (collected.get("title") or "").strip()
+    if not title:
+        return None, "Which task did you mean? Please tell me the task name."
+    task_id, error = _resolve_task_by_title(user, provider, title)
+    if error:
+        return None, error
+    resolved = dict(payload)
+    resolved["task_id"] = task_id
+    # `title` was only the lookup key. For update, the new title lives in
+    # newTitle; promote it (so the connector renames). Otherwise drop it so a
+    # complete/delete/notes-only update never accidentally renames the task.
+    new_title = (collected.get("newTitle") or "").strip()
+    if tool in ("tasks_update_task", "microsoft_todo_update_task") and new_title:
+        resolved["title"] = new_title
+    else:
+        resolved.pop("title", None)
+    resolved.pop("newTitle", None)
+    return resolved, None
 
 
 # Tools whose location fields can mean "the user's current position". The first
@@ -321,11 +427,11 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     else:
         tool = _detect_tool(config, message, history=history_text)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
-        tool, ask_provider = _route_email_by_connection(user, tool, message)
+        tool, ask_provider = _route_by_connection(user, tool, message)
         if ask_provider:
             return {"matched": False, "reply": "clarify_provider",
-                    "message": "You have both Gmail and Outlook connected. Which should I use "
-                               "for this email — Gmail or Outlook?",
+                    "message": "You have both Google and Microsoft connected. Which should I use "
+                               "for this — Google or Microsoft?",
                     "referenced_attachment": referenced}
         schema = intent_schemas.for_tool(tool) if tool else None
         if schema is None:
@@ -339,7 +445,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
             collected, asked = {}, []
             if schema.extractor not in ("calendar", "none"):
                 collected = _seed_from_router(message, tool, schema)
-            if schema.tool in ("calendar_cancel_event", "calendar_update_event"):
+            if schema.tool in _RESOLVE_TOOLS:
                 collected = calendar_flow.seed_from_calendar_context(
                     collected, calendar_context, schema.tool,
                 )
@@ -396,10 +502,31 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
 
     payload = schema.compile(collected, now, config.get("DEFAULT_TIMEZONE"))
 
-    if schema.tool in ("calendar_cancel_event", "calendar_update_event"):
+    if schema.tool in _RESOLVE_TOOLS:
         resolved, resolve_error, collected = _resolve_event_payload(
             user, schema.tool, collected, payload, now, calendar_context,
         )
+        if resolve_error:
+            questions = schema.questions_for(collected)
+            base.update({
+                "complete": False,
+                "missing_fields": [q["field"] for q in questions] or ["title"],
+                "questions": questions,
+                "message": resolve_error,
+                "state": _build_state(
+                    schema.intent, collected,
+                    [f for q in questions for f in q.get("fields", [q["field"]])],
+                    calendar_context,
+                ),
+            })
+            return base
+        if resolved:
+            payload = resolved
+
+    # Resolve a task's title -> id, but only when connected (the list call needs a
+    # live connection; an unconnected user just gets the connect prompt instead).
+    if schema.tool in _TASK_RESOLVE_TOOLS and base["connected"]:
+        resolved, resolve_error = _resolve_task_payload(user, schema.tool, collected, payload)
         if resolve_error:
             questions = schema.questions_for(collected)
             base.update({

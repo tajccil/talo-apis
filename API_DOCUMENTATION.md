@@ -2201,7 +2201,7 @@ one callback, distinguished by the `flow` carried inside the encrypted state.
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
 | GET | `/api/auth/signin/microsoft` | No | **Continue with Microsoft** — creates or signs in a user. Returns `{"authorization_url"}`. Scopes: `openid email profile` only |
-| GET | `/api/auth/login/microsoft` | **Yes** | **Connect Outlook** for the signed-in user. Returns `{"authorization_url"}`. Scopes add read-only `Calendars.Read` + `offline_access` |
+| GET | `/api/auth/login/microsoft` | **Yes** | **Connect Outlook** for the signed-in user. Returns `{"authorization_url"}`. Scopes add `Calendars.ReadWrite` (read + create/update/cancel) + `offline_access` |
 | GET | `/api/microsoft/oauth/callback` | No | Microsoft redirect URI. Validates state (CSRF guard), redeems the code for **exactly** that flow's scopes, then branches |
 
 Both `signin`/`login` accept an optional `return_to` (validated against allowed
@@ -2221,15 +2221,18 @@ SPA / mobile deep-link reads them off the URL):
   `connect_error=<slug>` (`invalid_state`, `token_exchange_failed`,
   `missing_code_or_state`).
 
-Read-only `Calendars.Read`; tokens encrypted at rest with the shared
+`Calendars.ReadWrite` (Outlook Calendar now supports create/update/cancel and
+Teams online meetings, not just reads); tokens encrypted at rest with the shared
 `GOOGLE_TOKEN_ENCRYPTION_KEY` Fernet key. Graph calls are wrapped in a
-10s-timeout circuit breaker.
+10s-timeout circuit breaker. **Existing read-only connections must reconnect
+Outlook Calendar once** to grant write. See
+[E1-08 provider-aware routing](documentation/epic/epic-1/E1-08-provider-aware-automation-routing.md).
 
 **Backend configuration.** Register the app in the **Microsoft Entra admin
 center** (entra.microsoft.com) → *App registrations* — this is the Entra
 equivalent of a Google Cloud OAuth client, and it is **free** (no Azure
-subscription or payment method; app registration and Graph `Calendars.Read` are
-not billable resources). Requires an *active* Entra tenant to register into.
+subscription or payment method; app registration and Graph `Calendars.ReadWrite`
+are not billable resources). Requires an *active* Entra tenant to register into.
 
 - Platform **Web** (not SPA/Mobile — a confidential client that accepts the
   `client_secret`). Add the full redirect **URI** verbatim, path included:
@@ -2237,8 +2240,8 @@ not billable resources). Requires an *active* Entra tenant to register into.
     (Microsoft permits plain `http` only for `localhost`)
   - Prod: `https://<your-domain>/api/microsoft/oauth/callback`
 - Delegated Graph permissions: `openid`, `email`, `profile`, `offline_access`,
-  `Calendars.Read` (exactly `DEFAULT_SCOPES`; `offline_access` is what yields the
-  refresh token).
+  `Calendars.ReadWrite` (exactly `DEFAULT_SCOPES`; `offline_access` is what yields
+  the refresh token). All user-consentable — no admin consent required.
 - Env vars (`backend/.env`; prod also sets these in `docker-compose.prod.yml`):
   `MICROSOFT_OAUTH_CLIENT_ID`, `MICROSOFT_OAUTH_CLIENT_SECRET` (secret **Value**,
   not Secret ID), `MICROSOFT_TENANT_ID` (`common` for any account, or a tenant id

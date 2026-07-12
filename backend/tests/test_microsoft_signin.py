@@ -232,7 +232,7 @@ def test_signin_redeems_the_code_with_only_the_scopes_it_consented_to(client, ap
 
 
 def test_connect_redeems_the_code_with_the_calendar_scopes(client, app, make_user, monkeypatch):
-    """The connect flow must still get offline_access + Calendars.Read."""
+    """The connect flow must still get offline_access + Calendars.ReadWrite."""
     _configure_ms(app)
     user = make_user()
     seen = {}
@@ -250,7 +250,7 @@ def test_connect_redeems_the_code_with_the_calendar_scopes(client, app, make_use
         )
 
     client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
-    assert "https://graph.microsoft.com/Calendars.Read" in seen["scopes"]
+    assert "https://graph.microsoft.com/Calendars.ReadWrite" in seen["scopes"]
     assert "offline_access" in seen["scopes"]
 
 

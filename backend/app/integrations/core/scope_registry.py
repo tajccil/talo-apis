@@ -111,10 +111,15 @@ SERVICES: dict[str, ServiceDefinition] = {
         key="outlook_calendar",
         label="Outlook Calendar",
         provider=MICROSOFT,
-        description="See Outlook calendar events. Read-only; nothing is created or cancelled.",
+        description="See Outlook calendar events and create, update, or cancel them. Writes require approval.",
         requires_oauth=True,
+        # Calendars.ReadWrite supersedes Read (list_events still works), and
         # offline_access is what makes Microsoft issue a refresh token at all.
-        scopes=[f"{_GRAPH}Calendars.Read", "offline_access"],
+        # required_scopes_for returns scopes[:1], so "connected" keys on
+        # ReadWrite -- an existing read-only grant reads as disconnected until
+        # reconnected, which is exactly what grants write (same bundling posture
+        # as outlook_mail's Mail.Read + Mail.Send).
+        scopes=[f"{_GRAPH}Calendars.ReadWrite", "offline_access"],
         notes="Delegated Microsoft Graph permission; a tenant may require admin consent.",
     ),
     "outlook_mail": ServiceDefinition(

@@ -148,7 +148,7 @@ def test_send_payload_shape(app, make_user, connect_outlook_mail, monkeypatch):
 
 # --- provider-aware routing ---------------------------------------------
 def _route(user, message, tool):
-    return collect_service._route_email_by_connection(user, tool, message)
+    return collect_service._route_by_connection(user, tool, message)
 
 
 def test_only_outlook_connected_routes_email_to_outlook(app, make_user, connect_outlook_mail):
@@ -200,7 +200,7 @@ def test_collect_asks_which_provider_when_both_connected(app, make_user, connect
     result = collect_service.collect(user, app.config, "email bob@x.com saying hi", state={})
     assert result["matched"] is False
     assert result["reply"] == "clarify_provider"
-    assert "Gmail or Outlook" in result["message"]
+    assert "Google or Microsoft" in result["message"]
 
 
 def test_collect_routes_to_outlook_when_only_outlook_connected(app, make_user,

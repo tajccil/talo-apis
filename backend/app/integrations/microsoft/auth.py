@@ -31,13 +31,16 @@ from app.integrations.core.permission_policy import NotConnectedError
 _AUTH_URI_TMPL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
 _TOKEN_URI_TMPL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
 
-# Read-only calendar + the sign-in scopes needed for a refresh token.
+# Read/write calendar + the sign-in scopes needed for a refresh token. ReadWrite
+# lets the connect path (and the dev harness's /login/microsoft) create/update/
+# cancel events; it supersedes Read, so listing still works. Must match the
+# outlook_calendar service scope in scope_registry.
 DEFAULT_SCOPES = [
     "openid",
     "email",
     "profile",
     "offline_access",
-    "https://graph.microsoft.com/Calendars.Read",
+    "https://graph.microsoft.com/Calendars.ReadWrite",
 ]
 
 FLOW_SIGNIN = "signin"
