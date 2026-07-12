@@ -1,6 +1,6 @@
 # Epic E1 — Auth & Calendar Foundation
 
-> **Priority** P0 · **Status** ✅ Implemented (all 6 stories, tests green) · Branch `feature/E1-auth-and-calendar-foundation`
+> **Priority** P0 · **Status** ✅ Implemented (6 API stories + 2 follow-on tickets, tests green) · Branch `2-epic-e1-auth-and-calendar-foundation`
 > Internal spec: [`../../../docs/epics/E1-00-epic-auth-and-calendar-foundation.md`](../../../docs/epics/E1-00-epic-auth-and-calendar-foundation.md)
 
 ## Why this epic exists
@@ -15,11 +15,13 @@ TALO's core value — a unified Daily Brief across fragmented calendars — is i
 | **US-E1-API-4** | Apple Sign-In | `POST /api/auth/apple/mobile` (JWKS verify) | [E1-04-apple-signin.md](E1-04-apple-signin.md) |
 | **US-E1-API-5** | Calendar aggregator | `GET /api/calendar/events` — merged/deduped/sorted | [E1-05-calendar-aggregator.md](E1-05-calendar-aggregator.md) |
 | **US-E1-API-6** | iOS EventKit sync | `POST /api/calendar/ios-sync` (full-replace) | [E1-06-ios-eventkit-sync.md](E1-06-ios-eventkit-sync.md) |
+| **E1-07** (follow-on) | Microsoft Graph services | Contacts, To Do, OneNote, Teams connectors on the Microsoft token | [E1-07-microsoft-graph-services.md](E1-07-microsoft-graph-services.md) |
+| **E1-08** (follow-on) | Provider-aware automation routing | Chat automation routes to Google/Microsoft by connected provider; Outlook calendar writes + task parity | [E1-08-provider-aware-automation-routing.md](E1-08-provider-aware-automation-routing.md) |
 
 ## Status & test coverage
 
-- ✅ All six stories implemented on `feature/E1-auth-and-calendar-foundation`, one commit per ticket.
-- ✅ Full backend suite green: **154 tests** (`cd backend && ../venv/bin/python -m pytest -p no:warnings`).
+- ✅ All six API stories + two follow-on tickets implemented on `2-epic-e1-auth-and-calendar-foundation`, one commit per ticket.
+- ✅ Full backend suite green: **464 passed** (1 known env-specific crypto-tamper skip). Run in a throwaway container: `docker run --rm -v $PWD:/repo -w /repo/backend mcp-backend:latest python -m pytest -q -p no:warnings`.
 - ✅ `API_DOCUMENTATION.md` §16 and `backend/.env.example` updated; `argon2-cffi` pinned.
 - ⚠️ **Credential blockers** (code complete, need real creds for a live round-trip):
   - **Microsoft** (E1-03) needs an Azure AD / Entra app registration (`MICROSOFT_OAUTH_*`).
