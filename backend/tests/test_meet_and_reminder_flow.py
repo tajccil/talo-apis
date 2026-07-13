@@ -5,6 +5,7 @@ an optional round for extra people. A reminder only needs to know what it is
 about and when. Both finish with a plain-English sentence, never a payload.
 """
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.automation import action_summary, calendar_flow, intent_schemas, slot_filler
 
@@ -12,6 +13,13 @@ from app.automation import action_summary, calendar_flow, intent_schemas, slot_f
 def _collect(client, headers, message, state=None):
     return client.post("/api/automation/collect",
                        json={"message": message, "state": state}, headers=headers).get_json()
+
+
+def _app_today(client):
+    """Today in the app's configured timezone — 'tomorrow' resolves in that zone,
+    so a naive date.today() (UTC) is a day off across the UTC/zone date boundary."""
+    tz = client.application.config.get("DEFAULT_TIMEZONE") or "UTC"
+    return datetime.now(ZoneInfo(tz)).date()
 
 
 # --- routing ---------------------------------------------------------------
@@ -45,7 +53,7 @@ def test_reminder_shares_the_calendar_tool_without_shadowing_it():
 
 def _book_a_meet_up_to_first_invitee(client, headers):
     """Walk the conversation to the point where one invitee has been given."""
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
 
     r1 = _collect(client, headers, "i need to book a meet")
     assert r1["intent"] == "create_meeting"
@@ -151,7 +159,7 @@ def test_plain_meeting_still_needs_no_attendees(client, make_user, auth_headers)
 
 def test_reminder_asks_what_and_when(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
 
     r1 = _collect(client, headers, "set a reminder")
     assert r1["intent"] == "create_reminder"
@@ -175,7 +183,7 @@ def test_reminder_asks_what_and_when(client, make_user, auth_headers):
 
 def test_reminder_in_one_message_completes(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "remind me to call mom tomorrow at 4 pm")
     assert r["intent"] == "create_reminder"
     assert r["complete"] is True

@@ -353,6 +353,15 @@ def _build_state(intent: str, collected: dict, asked: list, calendar_context: di
 _CANCEL_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
 _RESOLVE_TOOLS = _CANCEL_TOOLS + ("calendar_update_event", "outlook_calendar_update_event")
 
+# Calendar write tools whose collected date/time must pass the past/duration
+# sanity checks before we compile a payload (create/meet/reminder share the
+# create tool; update can also move an event into the past or invert its times).
+_TIME_VALIDATED_TOOLS = (
+    "calendar_create_event", "meet_create_meeting", "calendar_update_event",
+    "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+    "outlook_calendar_update_event",
+)
+
 
 # Intents whose action operates on an existing event, so a carried `event_id`
 # (a tapped selection card) resumes the action directly instead of re-detecting.
@@ -817,6 +826,13 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         return base
 
     validation_errors = schema.validation_errors(collected)
+    # Calendar write tools also get time-sanity checks (past date/time, inverted
+    # or zero-length end) before we ever build a payload or hit the connector.
+    if schema.tool in _TIME_VALIDATED_TOOLS:
+        allow_past = bool(config.get("ALLOW_PAST_EVENTS", False))
+        validation_errors = validation_errors + intent_schemas.calendar_time_errors(
+            collected, now, allow_past=allow_past,
+        )
     if validation_errors:
         error_text = " ".join(validation_errors)
         base.update({

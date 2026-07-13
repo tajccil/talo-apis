@@ -469,6 +469,76 @@ _CALENDAR_VALIDATORS = [
     ValidationRule("reminder_minutes", _check_reminder_minutes),
 ]
 
+# User-facing validation messages for the time checks (kept as constants so tests
+# and the collect flow agree on the exact wording).
+PAST_DATE_MSG = "That date has already passed — pick a future date and I'll get it scheduled."
+PAST_TIME_MSG = (
+    "The selected time has already passed. Would you like to schedule it for a future time instead?"
+)
+ZERO_DURATION_MSG = "A meeting needs to last longer than zero minutes — how long should it be?"
+INVERTED_END_MSG = "The end time can't be before the start time — what time should it end?"
+
+
+def calendar_time_errors(collected: dict, now: datetime, *, allow_past: bool = False) -> list[str]:
+    """Time-sanity checks a calendar create/update must pass BEFORE it is executed.
+
+    Runs on the *collected* fields (not the compiled payload) so it sees the
+    user's real intent before ``compile`` silently rolls an ``end <= start`` to
+    the next day. Catches three broken cases the connector would otherwise accept:
+
+    * a start in the past — a past calendar date, or today at a time already gone
+      (``allow_past`` opts out, for a backend that permits backfilling history);
+    * a non-positive duration;
+    * an end at or before the start (an overnight event is still expressible by
+      giving an explicit end date, which makes the end resolve to a later day).
+
+    Returns a list of user-facing messages (empty when the times are fine). The
+    comparison is done in the app's local wall-clock: ``now`` is tz-aware but the
+    combined start/end are naive local times, so ``now`` is dropped to naive.
+    """
+    collected = collected or {}
+    now_naive = now.replace(tzinfo=None) if now.tzinfo else now
+
+    start_date = slot_filler.resolve_date(collected.get("startDate"), now)
+    if not start_date:
+        return []  # nothing time-like collected yet (e.g. a title-only update)
+
+    start_hm = collected.get("startTime")
+    has_time = not _is_blank(start_hm)
+    # A day anchor for the past-DATE check, whether or not a clock time was given.
+    day_anchor = _combine(start_date, start_hm if has_time else "00:00")
+    start_dt = _combine(start_date, start_hm) if has_time else None
+    if day_anchor is None:
+        return []
+
+    if not allow_past:
+        if day_anchor.date() < now_naive.date():
+            return [PAST_DATE_MSG]
+        if start_dt is not None and start_dt < now_naive:
+            return [PAST_TIME_MSG]
+
+    if start_dt is None:
+        return []
+
+    end_dt = None
+    if not _is_blank(collected.get("endTime")):
+        end_date = slot_filler.resolve_date(
+            collected.get("endDate") or collected.get("startDate"), now
+        ) or start_date
+        end_dt = _combine(end_date, collected["endTime"])
+    elif not _is_blank(collected.get("duration")):
+        minutes = collected["duration"]
+        if isinstance(minutes, str):
+            minutes = slot_filler.parse_duration(minutes)
+        if minutes is not None and int(minutes) <= 0:
+            return [ZERO_DURATION_MSG]
+        if minutes:
+            end_dt = start_dt + timedelta(minutes=int(minutes))
+
+    if end_dt is not None and end_dt <= start_dt:
+        return [INVERTED_END_MSG]
+    return []
+
 
 class _CancelEventSchema(IntentSchema):
     """Cancel/delete a calendar event by title (resolved to event_id at collect time)."""
