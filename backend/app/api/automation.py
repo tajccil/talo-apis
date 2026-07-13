@@ -279,13 +279,26 @@ def execute():
 @login_required
 @limiter.limit(_automation_limit)
 def approve():
-    """Execute a previously-previewed write action after explicit user approval."""
+    """Execute a previously-previewed write action after explicit user approval.
+
+    Mirrors ``/execute``'s ``chat_state`` enrichment: a write is exactly the
+    case that needs its pending intent cleared afterward (see
+    ``calendar_flow.enrich_execute_response`` — "no pending intent, the next
+    message starts fresh"), so this must compute it too, not just reads.
+    """
     data = request.get_json(silent=True) or {}
     tool = data.get("tool")
     params = data.get("params") or {}
+    prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
-    return jsonify(execution_policy.run(g.current_user, tool, params, confirmed=True))
+    outcome = execution_policy.run(g.current_user, tool, params, confirmed=True)
+    chat_state = calendar_flow.enrich_execute_response(
+        tool, params, outcome.get("result"), prior_state,
+    )
+    if chat_state:
+        outcome["chat_state"] = chat_state
+    return jsonify(outcome)
 
 
 # --- workflows ---

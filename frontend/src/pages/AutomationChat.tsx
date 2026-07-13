@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth/useAuth";
 import ChatSidebar from "../components/ChatSidebar";
+import MemoryPanel from "../components/MemoryPanel";
 import { speak, stopSpeaking, ttsSupported, useDictation } from "../voice";
 import {
   cachedLocation,
@@ -85,6 +86,9 @@ interface CollectResponse {
   event_selection?: EventSelection;
   // Set when the message referred to a file the user uploaded in this conversation.
   referenced_attachment?: { attachment_id: string; filename?: string; content_type?: string } | null;
+  // Set on a memory/retrieval-informed reply (reply: "context_reply") — which
+  // past conversations were actually pulled in as context for this answer.
+  retrieved_context?: { conversation_id: string; title?: string; score?: number }[];
 }
 
 // An uploaded file, as returned by POST /api/chat/attachments.
@@ -120,7 +124,10 @@ interface OrchRun {
 // the collecting bubble; only the last bubble is actionable.
 type ChatMessage =
   | { role: "user"; kind: "text"; text: string; attachments?: Attachment[] }
-  | { role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err" }
+  | {
+      role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err";
+      retrievedContext?: { conversation_id: string; title?: string; score?: number }[];
+    }
   | { role: "assistant"; kind: "collecting"; flow: CollectResponse }
   | { role: "assistant"; kind: "result"; text: string; result?: unknown }
   | { role: "assistant"; kind: "progress"; runId: string; run: OrchRun };
@@ -135,6 +142,38 @@ interface StoredMessage {
   attachments?: Attachment[];
 }
 
+// One SSE frame from POST /api/automation/chat/stream: `event: <name>` +
+// `data: <json>` separated by a blank line. Parses directly off the raw
+// response stream (no EventSource — it can't send a POST body/JSON headers).
+async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<{ event: string; data: any }> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buf.indexOf("\n\n")) !== -1) {
+      const frame = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      let eventName = "message";
+      let dataLine: string | null = null;
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLine = line.slice(5).trim();
+      }
+      if (dataLine !== null) {
+        try {
+          yield { event: eventName, data: JSON.parse(dataLine) };
+        } catch {
+          /* malformed frame — skip rather than crash the stream */
+        }
+      }
+    }
+  }
+}
+
 // Map a persisted row back onto the render union, for history replay.
 function fromStored(m: StoredMessage): ChatMessage {
   if (m.role === "user") {
@@ -143,7 +182,11 @@ function fromStored(m: StoredMessage): ChatMessage {
   if (m.kind === "result") {
     return { role: "assistant", kind: "result", text: m.text || "", result: m.result ?? undefined };
   }
-  return { role: "assistant", kind: "text", text: m.text || "" };
+  // A context-aware reply's retrieval debug info is stored on `result` itself
+  // (see collect_service._persist_assistant_turn) — restore it on reload so
+  // the reference chip still shows after a refresh, not just live.
+  const retrievedContext = (m.result as { retrieved_context?: any[] } | undefined)?.retrieved_context;
+  return { role: "assistant", kind: "text", text: m.text || "", retrievedContext: retrievedContext?.length ? retrievedContext : undefined };
 }
 
 const prettyIntent = (intent?: string) =>
@@ -314,6 +357,7 @@ export default function AutomationChat() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [memoryPanelOpen, setMemoryPanelOpen] = useState(false);
   // Bumped whenever a conversation is created/renamed so the sidebar re-fetches.
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
 
@@ -559,6 +603,82 @@ export default function AutomationChat() {
     });
   }
 
+  // Stream one turn via the SSE chat endpoint. Structured/tool-routing results
+  // (slot-filling questions, a completed payload) arrive as one `done` event —
+  // identical JSON to what /api/automation/collect already returns, so the
+  // caller can hand it straight to applyCollectResult(). Free-form prose
+  // (a vision answer or smalltalk) streams incrementally: a placeholder
+  // assistant bubble is created on the first "meta" event and grown in place
+  // as "chunk" events arrive, so by the time "done" fires the bubble already
+  // shows the final text. The backend persists both the user's and the
+  // assistant's message for this turn itself (a deliberate departure from the
+  // rest of this page, which still persists client-side — see persistMessage).
+  async function streamCollect(body: {
+    message: string;
+    state?: unknown;
+    conversation_id?: string;
+    attachment_ids?: string[];
+    user_location?: { lat: number; lng: number; accuracy?: number };
+  }): Promise<{ data: CollectResponse; streamed: boolean }> {
+    let res: Response;
+    try {
+      res = await fetch("/api/automation/chat/stream", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
+        status: 0,
+        payload: { error: "backend_unreachable" },
+      });
+    }
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => "");
+      let payload: any = {};
+      try {
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+        /* non-JSON error body */
+      }
+      throw Object.assign(new Error(payload.message || payload.error || `Request failed (${res.status})`), {
+        status: res.status,
+        payload,
+      });
+    }
+
+    let streamingIndex = -1;
+    for await (const { event, data } of parseSSE(res.body)) {
+      if (event === "meta") {
+        if (data.reply_mode === "stream") {
+          setMessages((prev) => {
+            streamingIndex = prev.length;
+            return [...prev, { role: "assistant", kind: "text", text: "" }];
+          });
+        }
+      } else if (event === "chunk") {
+        const idx = streamingIndex;
+        setMessages((prev) =>
+          prev.map((m, i) =>
+            i === idx && m.role === "assistant" && m.kind === "text"
+              ? { ...m, text: m.text + (data.text || "") }
+              : m,
+          ),
+        );
+      } else if (event === "done") {
+        return { data: data as CollectResponse, streamed: streamingIndex >= 0 };
+      } else if (event === "error") {
+        throw Object.assign(new Error(data.message || "Something went wrong generating a reply."), {
+          status: 500,
+          payload: data,
+        });
+      }
+      // "saved" event carries persisted message ids — informational only, nothing to render.
+    }
+    throw Object.assign(new Error("The connection ended unexpectedly."), { status: 0, payload: {} });
+  }
+
   // Mutate the one "progress" bubble for this run in place — same replace-by-id
   // idiom as commitResult, but keyed by runId since several runs could exist
   // across a long conversation.
@@ -610,13 +730,39 @@ export default function AutomationChat() {
     data: CollectResponse,
     cid: string | null,
     prevFlow: CollectResponse | null,
+    opts: { alreadyPersisted?: boolean } = {},
   ) {
+    // When this turn came back over the streaming endpoint, the backend has
+    // already persisted the assistant's turn itself (see streamCollect) — the
+    // client must not persist it again here. The one exception is the final
+    // "auto-run" branch below: that result only exists once /execute or
+    // /approve actually runs, which the streaming endpoint never sees.
+    const alreadyPersisted = !!opts.alreadyPersisted;
+
     if (!data.matched) {
       // Not an automation: the backend classifies it as small talk (greeting,
       // thanks, "what can you do") or an off-topic ask, and always returns a
       // friendly reply — so render it as a normal bubble, not a warning.
       setFlow(null);
       activeResultRef.current = null;
+      // A streamed prose reply already grew its own bubble chunk-by-chunk
+      // (see streamCollect) — pushing another one here would duplicate it.
+      // The retrieved-context chip data only arrives with the final `done`
+      // event though, so patch it onto that already-rendered bubble (always
+      // the last message — nothing else pushes while a turn is in flight).
+      if (alreadyPersisted) {
+        if (data.retrieved_context?.length) {
+          setMessages((prev) => {
+            const lastIdx = prev.length - 1;
+            const last = prev[lastIdx];
+            if (last && last.role === "assistant" && last.kind === "text") {
+              return prev.map((m, i) => (i === lastIdx ? { ...m, retrievedContext: data.retrieved_context } : m));
+            }
+            return prev;
+          });
+        }
+        return;
+      }
       // If the message pointed at an uploaded file but nothing could act on it,
       // be honest that files are stored but their contents can't be read yet
       // (image/PDF understanding isn't built) — clearer than the generic line.
@@ -625,7 +771,10 @@ export default function AutomationChat() {
         ref && data.reply === "offtopic"
           ? `I've saved your file (${ref.filename || "attachment"}) 📎 — but I can't read a file's contents yet, so I can't answer questions about what's inside it. I can still add calendar events, set up meetings, send emails, check your schedule, and manage tasks and contacts.`
           : data.message || "I couldn't match that to an automation.";
-      push({ role: "assistant", kind: "text", text });
+      push({
+        role: "assistant", kind: "text", text,
+        retrievedContext: data.retrieved_context?.length ? data.retrieved_context : undefined,
+      });
       if (cid) persistMessage(cid, "assistant", { kind: "text", text });
       return;
     }
@@ -633,7 +782,7 @@ export default function AutomationChat() {
     if (!data.complete) {
       setFlow(data);
       push({ role: "assistant", kind: "collecting", flow: data });
-      if (cid) {
+      if (cid && !alreadyPersisted) {
         const ask = data.ask || data.message || (data.questions || []).map((q) => q.question).join(" ");
         persistMessage(cid, "assistant", { kind: "text", text: ask });
       }
@@ -646,12 +795,11 @@ export default function AutomationChat() {
       const service = data.service_label || "account";
       const warnText = `This needs ${service} connected — open the Dashboard to connect it, then try again.`;
       push({ role: "assistant", kind: "text", tone: "warn", text: warnText });
-      if (cid) persistMessage(cid, "assistant", { kind: "text", text: warnText });
+      if (cid && !alreadyPersisted) persistMessage(cid, "assistant", { kind: "text", text: warnText });
       return;
     }
 
     // Auto-run immediately: read via /execute, write via /approve.
-    setFlow(data);
     // Replace the previous result in place only when this turn refines the SAME
     // request; a new/different intent gets its own result bubble.
     const refining = !!(
@@ -659,10 +807,19 @@ export default function AutomationChat() {
     );
     const isWrite = data.mode === "write";
     const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
-    const outcome = await api.post<{ result?: unknown }>(path, {
+    const outcome = await api.post<{ result?: unknown; chat_state?: unknown }>(path, {
       tool: data.tool,
       params: data.payload,
+      state: data.state,
     });
+    // The action just genuinely ran — its pending intent is done. Carry
+    // forward only whatever memory/calendar-context `chat_state` the backend
+    // returns for THIS finished action (e.g. "remember the event just
+    // created" so "move it to 6" works next), never the original `data`
+    // (which still describes the now-executed request). Without this, an
+    // unrelated later message that happens to re-match the same tool name
+    // would silently reuse this finished action's fields and re-run it.
+    setFlow(outcome.chat_state !== undefined ? ({ matched: true, state: outcome.chat_state } as CollectResponse) : null);
     // For reads, prefer a backend-provided plain-English summary (e.g. weather)
     // as the spoken/headline line so the user never sees a raw JSON dump.
     const readText = summaryFrom(outcome.result) || "Here's what I found.";
@@ -743,7 +900,11 @@ export default function AutomationChat() {
     const attachmentIds = sentAttachments.map((a) => a.attachment_id);
 
     // Every turn — even text-only — gets a backing conversation, so it shows up
-    // in the sidebar and later turns get real cross-turn context.
+    // in the sidebar and later turns get real cross-turn context. The user's
+    // message is persisted here, once, regardless of which path below ends up
+    // handling it (the orchestrator or the streaming chat endpoint) — the
+    // streaming endpoint persists only the assistant's reply itself, precisely
+    // so this one call is never duplicated.
     let cid: string | null = null;
     try {
       cid = await ensureConversation();
@@ -776,7 +937,7 @@ export default function AutomationChat() {
     }
 
     const runCollect = (loc: UserLocation | null) =>
-      api.post<CollectResponse>("/api/automation/collect", {
+      streamCollect({
         message: text,
         state: carryState,
         conversation_id: cid ?? conversationId ?? undefined,
@@ -787,14 +948,14 @@ export default function AutomationChat() {
     try {
       // Send a recent fix if we already have one; otherwise ask only when the
       // backend says the query actually needs "here" (below).
-      let data = await runCollect(cachedLocation());
+      let { data, streamed } = await runCollect(cachedLocation());
 
       // The query referenced the user's location and we have none yet: trigger
       // the browser permission prompt, then retry the same message with coords.
       if (!data.matched && data.reply === "needs_location") {
         try {
           const loc = await requestLocation();
-          data = await runCollect(loc);
+          ({ data, streamed } = await runCollect(loc));
         } catch (geoErr) {
           push({
             role: "assistant",
@@ -806,7 +967,7 @@ export default function AutomationChat() {
         }
       }
 
-      await applyCollectResult(data, cid, prevFlow);
+      await applyCollectResult(data, cid, prevFlow, { alreadyPersisted: streamed });
     } catch (e: any) {
       push({
         role: "assistant",
@@ -838,7 +999,9 @@ export default function AutomationChat() {
         onClose={() => setSidebarOpen(false)}
         onSelect={loadConversation}
         onNewChat={newChat}
+        onOpenMemory={() => setMemoryPanelOpen(true)}
       />
+      <MemoryPanel open={memoryPanelOpen} onClose={() => setMemoryPanelOpen(false)} />
       <div className="chat">
       <div className="chat-topbar">
         <button
@@ -921,9 +1084,26 @@ export default function AutomationChat() {
               <div key={i} className="msg assistant">
                 <div className="bubble">
                   {m.kind === "text" && (
-                    <span className={m.tone === "err" ? "tone-err" : m.tone === "warn" ? "tone-warn" : undefined}>
-                      {m.text}
-                    </span>
+                    <>
+                      <span className={m.tone === "err" ? "tone-err" : m.tone === "warn" ? "tone-warn" : undefined}>
+                        {m.text}
+                      </span>
+                      {m.retrievedContext && m.retrievedContext.length > 0 && (
+                        <div className="retrieved-context-row">
+                          {m.retrievedContext.map((r) => (
+                            <button
+                              key={r.conversation_id}
+                              type="button"
+                              className="chip retrieved-chip"
+                              title="Open this past conversation"
+                              onClick={() => loadConversation(r.conversation_id)}
+                            >
+                              🔗 {r.title || "Past conversation"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {m.kind === "collecting" && (

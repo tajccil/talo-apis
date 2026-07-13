@@ -100,7 +100,12 @@ def test_smalltalk_reply_streams_chunks_then_done(client, make_user, auth_header
     assert streamed_text.strip() == done_payload["message"].strip()
 
 
-def test_stream_persists_user_and_assistant_messages(client, app, make_user, auth_headers):
+def test_stream_persists_assistant_message_only(client, app, make_user, auth_headers):
+    """The streaming endpoint persists the assistant's reply itself, but leaves
+    the USER's message to the caller — the frontend already persists every
+    user turn client-side (for both this flow and the separate task-orchestrator
+    flow this endpoint knows nothing about), so persisting it here too would
+    create a duplicate row for the same turn."""
     headers = auth_headers(make_user())
     cid = _create_convo(client, headers)
     events = _stream(client, headers, "hi", conversation_id=cid)
@@ -109,11 +114,10 @@ def test_stream_persists_user_and_assistant_messages(client, app, make_user, aut
 
     with app.app_context():
         msgs = list(ChatMessage.objects(conversation_id=cid).order_by("created_at"))
-    assert len(msgs) == 2
-    assert msgs[0].role == "user" and msgs[0].text == "hi"
-    assert msgs[1].role == "assistant"
-    assert msgs[1].text.strip() == done_payload["message"].strip()
-    assert str(msgs[1].id) == saved_payload["assistant_message_id"]
+    assert len(msgs) == 1
+    assert msgs[0].role == "assistant"
+    assert msgs[0].text.strip() == done_payload["message"].strip()
+    assert str(msgs[0].id) == saved_payload["assistant_message_id"]
 
 
 def test_stream_error_event_on_generation_failure(client, make_user, auth_headers, monkeypatch):

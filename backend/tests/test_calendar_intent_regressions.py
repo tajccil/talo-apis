@@ -25,6 +25,22 @@ def test_agenda_in_an_email_routes_to_gmail_not_calendar():
     assert routed["suggestions"][0]["tool"] == "gmail_send_message"
 
 
+def test_incidental_mention_of_email_does_not_trigger_a_gmail_search():
+    """Same bug class as the calendar fallback, for Gmail: the bare word
+    "email"/"mail" used to fire gmail_search_messages on ANY message
+    containing it, even a pure statement with no inbox-check intent."""
+    for phrase in ("email me the details later", "I'll send you my mail address"):
+        routed = intent_router.route(phrase)
+        tool = routed["suggestions"][0]["tool"] if routed["matched"] else None
+        assert tool != "gmail_search_messages", phrase
+
+
+def test_genuine_inbox_check_phrases_still_match_gmail():
+    for phrase in ("check my email", "search my mail for invoices", "any new email from Bob?"):
+        routed = intent_router.route(phrase)
+        assert routed["suggestions"][0]["tool"] == "gmail_search_messages", phrase
+
+
 def test_unrelated_message_with_today_and_on_is_not_calendar():
     """The exact false positive the investigation found: no calendar noun,
     no create verb -- just "today" + the extremely common word "on"."""

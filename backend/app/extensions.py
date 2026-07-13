@@ -6,6 +6,8 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
+from app.integrations.vector.qdrant_client import vector_store
+
 
 class _MongoEngine:
     """Thin Flask extension that connects MongoEngine on app init."""

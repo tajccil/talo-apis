@@ -22,6 +22,9 @@ google-api-python-client==2.149.0
 # Optional MCP server interface
 mcp==1.2.0
 
+# Vector search (long-term memory / cross-conversation retrieval)
+qdrant-client==1.18.0
+
 # Serving
 gunicorn==23.0.0
 

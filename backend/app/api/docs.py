@@ -60,6 +60,7 @@ _TAG_DESCRIPTIONS = {
     "docs": "This documentation and its OpenAPI spec.",
     "google_oauth": "Google OAuth redirect endpoints.",
     "maps": "Directions, places search, and static maps.",
+    "memory": "Long-term user memory: stable facts the assistant remembers across conversations.",
     "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
     "system": "Health and diagnostics.",
 }
@@ -236,7 +237,7 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         ),
     },
     ("/api/automation/approve", "post"): {
-        "requestBody": _body({"tool": {"type": "string"}, "params": _OBJ}, ["tool"]),
+        "requestBody": _body({"tool": {"type": "string"}, "params": _OBJ, "state": _OBJ}, ["tool"]),
     },
     ("/api/automation/orchestrate", "post"): {
         "requestBody": _body(
@@ -342,6 +343,16 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     ("/api/chat/conversations", "post"): {
         "requestBody": _body({"title": {"type": "string", "maxLength": 200}}),
         "responses": {"201": {"description": "Conversation created."}},
+    },
+    ("/api/chat/memory", "post"): {
+        "requestBody": _body(
+            {"category": {"type": "string", "maxLength": 50}, "content": {"type": "string"}},
+            ["category", "content"],
+        ),
+        "responses": {"201": {"description": "Memory created."}},
+    },
+    ("/api/chat/memory/{memory_id}", "patch"): {
+        "requestBody": _body({"category": {"type": "string", "maxLength": 50}, "content": {"type": "string"}}),
     },
     ("/api/chat/conversations", "get"): {
         "parameters": [

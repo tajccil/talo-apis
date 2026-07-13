@@ -26,6 +26,8 @@ from app.models.chat_attachment import (
 )
 from app.models.chat_message import ROLE_ASSISTANT, ROLE_USER, ChatMessage
 from app.models.conversation import Conversation
+from app.models.conversation_embedding import ConversationEmbedding
+from app.models.conversation_summary import ConversationSummary
 from app.models.ios_synced_event import IosSyncedEvent
 from app.models.token_lock import TokenLock
 from app.models.orchestration_run import (
@@ -48,6 +50,13 @@ from app.models.connected_account import (
     ConnectedAccount,
 )
 from app.models.user import User
+from app.models.user_memory import (
+    SOURCE_EXTRACTED,
+    SOURCE_MANUAL,
+    STATUS_ACTIVE,
+    STATUS_SUPERSEDED,
+    UserMemory,
+)
 
 __all__ = [
     "User",
@@ -60,6 +69,13 @@ __all__ = [
     "Conversation",
     "ChatMessage",
     "IosSyncedEvent",
+    "ConversationSummary",
+    "ConversationEmbedding",
+    "UserMemory",
+    "SOURCE_EXTRACTED",
+    "SOURCE_MANUAL",
+    "STATUS_ACTIVE",
+    "STATUS_SUPERSEDED",
     "ROLE_USER",
     "ROLE_ASSISTANT",
     "AutomationWorkflow",

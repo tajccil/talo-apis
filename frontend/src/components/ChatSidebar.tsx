@@ -28,6 +28,7 @@ export default function ChatSidebar({
   onClose,
   onSelect,
   onNewChat,
+  onOpenMemory,
 }: {
   activeId: string | null;
   refreshKey: number; // bump to force a re-fetch (e.g. after a new conversation is created)
@@ -35,6 +36,7 @@ export default function ChatSidebar({
   onClose: () => void;
   onSelect: (id: string) => void;
   onNewChat: () => void;
+  onOpenMemory: () => void;
 }) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
 
@@ -88,6 +90,11 @@ export default function ChatSidebar({
               </span>
             </button>
           ))}
+        </div>
+        <div className="sidebar-footer">
+          <button type="button" className="sidebar-memory-btn" onClick={onOpenMemory}>
+            🧠 What I remember
+          </button>
         </div>
       </aside>
     </>

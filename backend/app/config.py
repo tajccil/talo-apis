@@ -87,6 +87,28 @@ class Config:
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")
 
+    # --- Long-term memory + cross-conversation semantic retrieval ---
+    # Self-hosted Qdrant (this app's MongoDB is plain self-hosted, not Atlas, so
+    # there is no native vector search to lean on instead). Graceful-degrade by
+    # design: everything reading these values must treat Qdrant being
+    # unreachable as "no retrieval," never a 500 — see vector_search_service.
+    QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
+    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+    QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "conversation_embeddings")
+    QDRANT_TIMEOUT_SECONDS = int(os.getenv("QDRANT_TIMEOUT_SECONDS", "5"))
+    MEMORY_RETRIEVAL_ENABLED = _bool("MEMORY_RETRIEVAL_ENABLED", True)
+    # gemini-embedding-001 -> reuses the same GEMINI_API_KEY already configured
+    # above rather than adding a second LLM provider. Its native output is
+    # 3072-dim; requested truncated to 768 via `outputDimensionality` (Gemini's
+    # Matryoshka support) to keep the Qdrant collection small. (text-embedding-004,
+    # the older fixed-768-dim model, returns 404 on current API keys/versions.)
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
+    EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "768"))
+    SUMMARY_REGEN_EVERY_N_MESSAGES = int(os.getenv("SUMMARY_REGEN_EVERY_N_MESSAGES", "8"))
+    CONVERSATION_IDLE_MINUTES = int(os.getenv("CONVERSATION_IDLE_MINUTES", "30"))
+    MEMORY_MIN_CONFIDENCE = float(os.getenv("MEMORY_MIN_CONFIDENCE", "0.5"))
+    MEMORY_RETRIEVAL_TOP_K = int(os.getenv("MEMORY_RETRIEVAL_TOP_K", "5"))
+
     # --- Feature flags ---
     GOOGLE_AUTOMATION_ENABLED = _bool("GOOGLE_AUTOMATION_ENABLED", True)
     GOOGLE_MCP_ENABLED = _bool("GOOGLE_MCP_ENABLED", False)
@@ -154,6 +176,9 @@ class TestConfig(Config):
     }
     RATELIMIT_STORAGE_URI = "memory://"
     RATELIMIT_ENABLED = False
+    # Real in-process client (not a hand-rolled fake) — exercises the actual
+    # qdrant-client wire/query code, just with no Docker/network needed.
+    QDRANT_URL = ":memory:"
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
     GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "test-client-id")
     GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "test-secret")
