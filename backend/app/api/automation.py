@@ -119,6 +119,11 @@ def collect():
     message = data.get("message", "")
     state = data.get("state")
     conversation_id = data.get("conversation_id")
+    # Ids of files the composer attached to this message, so a content question
+    # ("what is it saying") is answered about the file, not routed to a tool.
+    attachment_ids = data.get("attachment_ids")
+    if not isinstance(attachment_ids, list):
+        attachment_ids = None
     # Ephemeral: the browser sends the device position (with the user's
     # permission) only to resolve a "here"-style query. It is never stored.
     user_location = data.get("user_location")
@@ -127,6 +132,7 @@ def collect():
     return jsonify(collect_service.collect(
         g.current_user, current_app.config, message, state,
         conversation_id=conversation_id, user_location=user_location,
+        attachment_ids=attachment_ids,
     ))
 
 

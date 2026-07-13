@@ -402,8 +402,63 @@ def _resolve_here(schema, collected: dict, message: str, user_location: dict | N
     return "needs_location" if needs_location else None
 
 
+# Verbs/phrasings that mean "tell me what this file contains" — used only when a
+# file is attached to the turn, to keep a content question about the file from
+# falling through to an unrelated automation (e.g. mail search).
+_READ_VERB = re.compile(
+    r"\b(read|describe|explain|summar(?:ise|ize)|translate|transcribe|caption|"
+    r"analys[ez]e?|interpret|decode)\b",
+    re.I,
+)
+_FILE_NOUN = re.compile(
+    r"\b(it|this|that|image|images|photo|photos|picture|pic|file|files|pdf|"
+    r"doc|document|screenshot|attachment|scan)\b",
+    re.I,
+)
+_WHAT_CONTENT = re.compile(
+    r"\bwhat(?:'?s| is| are| does)?\b.*\b(say|saying|says|about|in|inside|"
+    r"contain|contains|mean|means|written|write|show|showing)\b",
+    re.I,
+)
+_WHAT_IS_THIS = re.compile(
+    r"\bwhat(?:'?s| is| are)?\s+(?:this|that|it|the\s+(?:image|photo|picture|"
+    r"pic|file|pdf|doc|document|screenshot))\b",
+    re.I,
+)
+
+
+def _is_attachment_content_question(message: str) -> bool:
+    """True when the message asks about a file's *contents* (not an automation).
+
+    Deliberately narrow so it only fires for questions like "what is it saying",
+    "what's in the image", "read this", "describe the photo" — never for a real
+    command that merely happens to carry a file ("add a calendar event").
+    """
+    low = (message or "").strip()
+    if not low:
+        return False
+    if _READ_VERB.search(low) and _FILE_NOUN.search(low):
+        return True
+    if _WHAT_CONTENT.search(low):
+        return True
+    if _WHAT_IS_THIS.search(low):
+        return True
+    return False
+
+
+def _attachment_unreadable_message(att: dict) -> str:
+    name = (att or {}).get("filename") or "your file"
+    return (
+        f"I've saved your file ({name}) 📎 — but I can't read a file's contents yet, "
+        "so I can't tell you what's inside it or what it says. I can still add calendar "
+        "events, set up meetings, send emails, check your schedule, and manage tasks "
+        "and contacts."
+    )
+
+
 def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
-            conversation_id: str | None = None, user_location: dict | None = None) -> dict:
+            conversation_id: str | None = None, user_location: dict | None = None,
+            attachment_ids: list | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config)
     state = state or {}
@@ -417,6 +472,19 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     # A reference like "the PDF I uploaded earlier" resolves regardless of
     # whether the turn maps to a tool, so it's surfaced on every reply.
     referenced = conversation_context.resolve_referenced_attachment(message, user, conversation_id)
+
+    # Files the composer attached to THIS message take priority: resolved by id,
+    # not by hint words. If the user attached a file and is asking about its
+    # contents ("what is it saying", "read this"), answer about the file instead
+    # of letting the vague question fall through to an unrelated tool like mail
+    # search. (Reading the contents itself is a later, separate capability.)
+    attached = conversation_context.attachments_by_ids(user, attachment_ids)
+    if attached:
+        referenced = attached[0]
+    if attached and _is_attachment_content_question(message):
+        return {"matched": False, "reply": "attachment_unreadable",
+                "message": _attachment_unreadable_message(referenced),
+                "referenced_attachment": referenced}
 
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})

@@ -255,12 +255,16 @@ automation flow. Files: `frontend/src/pages/AutomationChat.tsx`,
    → {..., "referenced_attachment": {"attachment_id","filename","content_type"}}
    ```
 
-**Honest limitation surfaced in the UI.** When a message references an uploaded file
-but nothing can act on its *contents* (e.g. "what's in the image"), the collect flow
-still classifies it `offtopic` because **no vision/OCR capability exists yet**
-(that's `US-E8-API-1`). The frontend detects `referenced_attachment` on an `offtopic`
-reply and shows *"I've saved your file 📎 — but I can't read a file's contents yet…"*
-instead of the generic apology, so the upload never feels broken.
+**Content questions answer about the file, not an automation.** The composer sends
+the ids of files attached to a message as `attachment_ids` on `/api/automation/collect`.
+When a file is attached **and** the message asks about its contents ("what is it
+saying", "what's in the image", "read this", "describe the photo"), the collect flow
+short-circuits with `reply: "attachment_unreadable"` and an honest message — instead
+of letting the vague question fall through to an unrelated tool. (Before this, an
+attached image + "what it saying" was routed to **mail search** and returned emails.)
+A real command that merely carries a file ("add an event tomorrow at 4pm") is
+unaffected and still routes normally. Reading the file's contents itself is a later,
+separate capability — **no vision/OCR exists yet** (`US-E8-API-1`).
 
 > **Note:** this is the *reference* frontend; the production frontend (separate repo)
 > should wire the paperclip the same way using the three calls above. The

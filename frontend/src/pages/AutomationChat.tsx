@@ -450,11 +450,13 @@ export default function AutomationChat() {
     setInput("");
     setBusy(true);
 
+    const attachmentIds = attachments.map((a) => a.attachment_id);
     const runCollect = (loc: UserLocation | null) =>
       api.post<CollectResponse>("/api/automation/collect", {
         message: text,
         state: carryState,
         conversation_id: conversationId ?? undefined,
+        attachment_ids: attachmentIds.length ? attachmentIds : undefined,
         user_location: loc ? { lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy } : undefined,
       });
 

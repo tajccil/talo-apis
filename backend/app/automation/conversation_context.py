@@ -10,6 +10,8 @@ from another conversation (or another user) can leak in.
 """
 from __future__ import annotations
 
+from mongoengine.errors import ValidationError
+
 from app.automation import llm_extractor
 from app.models.chat_attachment import ChatAttachment
 from app.models.chat_message import ROLE_USER, ChatMessage
@@ -66,6 +68,28 @@ def recent_attachments(user, conversation_id):
         ChatAttachment.objects(conversation_id=conversation_id, user_id=str(user.id))
         .order_by("-created_at")
     )
+
+
+def attachments_by_ids(user, attachment_ids):
+    """Owner-scoped attachments for the given ids (files attached to this turn).
+
+    The composer sends the ids of files it attached to the message, so the flow
+    can act on the actual upload instead of guessing from hint words. Unknown or
+    malformed ids are skipped; a bad id must never 500 a chat turn.
+    """
+    if not attachment_ids:
+        return []
+    out = []
+    for aid in attachment_ids:
+        if not isinstance(aid, str):
+            continue
+        try:
+            att = ChatAttachment.objects(id=aid, user_id=str(user.id)).first()
+        except ValidationError:  # not a valid ObjectId
+            att = None
+        if att is not None:
+            out.append(att.to_public_dict())
+    return out
 
 
 def resolve_referenced_attachment(message, user, conversation_id):
