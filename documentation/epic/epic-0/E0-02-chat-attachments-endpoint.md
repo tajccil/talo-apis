@@ -17,7 +17,8 @@ New blueprint `chat_bp` at prefix **`/api/chat`**. The primary endpoint:
 |---------------|------|--------------|
 | `POST /api/chat/attachments` | ✅ | Upload a PDF/JPEG/PNG (`multipart/form-data`) → store + queue → return `attachment_id`. |
 | `GET /api/chat/attachments/<id>` | ✅ | Fetch one attachment's metadata (owner only). |
-| `GET /api/chat/attachments/<id>/file` | ✅ | Stream the stored file back (owner only). |
+| `GET /api/chat/attachments/<id>/file` | ✅ | Stream the stored file back inline (owner only) — used as the `<img>` src for thumbnails. |
+| `DELETE /api/chat/attachments/<id>` | ✅ | Delete an attachment's DB row **and** its stored file (owner only). |
 
 **Bonus — conversation history** (same blueprint, added alongside E0 so the chat UI can persist ChatGPT-style threads). Each row is scoped to the current user, and reads nest each message's attachments under the message:
 
@@ -26,6 +27,7 @@ New blueprint `chat_bp` at prefix **`/api/chat`**. The primary endpoint:
 | `POST /api/chat/conversations` | Start a new conversation (optional `title`). |
 | `GET /api/chat/conversations` | List the user's conversations (paginated, newest first). |
 | `GET /api/chat/conversations/<id>` | Full conversation: messages in order + nested attachments. |
+| `GET /api/chat/conversations/<id>/attachments` | A conversation's uploads (incl. ones not linked to a message), newest-first — used to restore file chips after a reload/restart. |
 | `GET /api/chat/conversations/<id>/messages` | Paginated messages for a conversation. |
 | `POST /api/chat/conversations/<id>/messages` | Append a message; link uploaded attachments via `attachment_ids`. |
 | `DELETE /api/chat/conversations/<id>` | Delete a conversation with its messages + attachment files. |
@@ -263,3 +265,34 @@ instead of the generic apology, so the upload never feels broken.
 > **Note:** this is the *reference* frontend; the production frontend (separate repo)
 > should wire the paperclip the same way using the three calls above. The
 > backend/API half is unchanged from §1–§5.
+
+---
+
+## 8. Persistence & visibility — uploads survive a container restart (2026-07-13)
+
+**Where files live.** Uploads are written to a dedicated folder,
+`CHAT_UPLOAD_DIR = /app/uploads/chat_attachments` (config default). In dev that is
+**bind-mounted to the host** at `./backend/uploads/chat_attachments` (see
+`docker-compose.yml`), and the `ChatAttachment` metadata row lives in Mongo, which
+persists via the named `mongodata` volume. So **both the file and its DB row survive
+`docker compose restart` / `up` (without `-v`)** — verified live: upload → restart
+`backend` → the file still lists and streams `200 image/png`.
+
+**Making them visible again.** The Automation page is otherwise stateless, so two
+additions let a user see previously uploaded files after a reload or restart:
+
+1. The composer stores its conversation id in `localStorage` (`automation_conversation_id`).
+2. On load it calls **`GET /api/chat/conversations/<id>/attachments`** and re-renders
+   each upload as a chip. Image chips show a real **thumbnail** via
+   `GET /api/chat/attachments/<id>/file` (same-origin, so the session cookie
+   authenticates the `<img>`); PDFs show a 📄 icon.
+
+**Removing.** The chip's × calls **`DELETE /api/chat/attachments/<id>`**, which
+deletes the row *and* unlinks the file from disk — so a removed upload does not
+reappear on the next restore. "New chat" only forgets the conversation id (starts a
+fresh one); the previous files stay stored on the server.
+
+**New endpoints tested** (`backend/tests/test_chat_api.py`): list returns unlinked
+uploads newest-first, is owner-scoped (`404` for others) and auth-gated (`401`);
+delete removes row + file, is owner-only (`404`, untouched), and `404`s on a missing id.
+Full backend suite: **472 passed** (1 known env-specific crypto-tamper failure).

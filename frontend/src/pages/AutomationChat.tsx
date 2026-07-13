@@ -24,6 +24,10 @@ const GREETING =
   "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then run it " +
   "and show you what happened. Keep typing to refine the same request.";
 
+// Remember the automation conversation across reloads/restarts so uploaded files
+// (stored on the server) can be fetched back and shown again.
+const CONV_KEY = "automation_conversation_id";
+
 interface Question {
   field: string;
   fields?: string[];
@@ -309,6 +313,34 @@ export default function AutomationChat() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, busy]);
 
+  // Restore the previous conversation's uploaded files on load: the files persist
+  // on the server (folder + DB), so after a reload or container restart we fetch
+  // them back and show the chips/thumbnails again.
+  useEffect(() => {
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem(CONV_KEY);
+    } catch {
+      stored = null;
+    }
+    if (!stored) return;
+    setConversationId(stored);
+    api
+      .get<{ attachments: Attachment[] }>(`/api/chat/conversations/${stored}/attachments`)
+      .then((data) => setAttachments(data.attachments || []))
+      .catch((err: any) => {
+        // The conversation no longer exists (e.g. it was deleted) — drop the stale id.
+        if (err?.status === 404) {
+          try {
+            localStorage.removeItem(CONV_KEY);
+          } catch {
+            /* ignore */
+          }
+          setConversationId(null);
+        }
+      });
+  }, []);
+
   function newChat() {
     stopSpeaking();
     dictation.stop();
@@ -321,15 +353,28 @@ export default function AutomationChat() {
     setConversationId(null);
     setAttachments([]);
     setUploading(false);
+    // Start a fresh conversation next time; previously uploaded files stay stored
+    // on the server under the old conversation, they're just no longer shown here.
+    try {
+      localStorage.removeItem(CONV_KEY);
+    } catch {
+      /* ignore */
+    }
   }
 
-  // Lazily create the backing conversation so uploads have something to hang off.
+  // Lazily create the backing conversation so uploads have something to hang off,
+  // and remember it so a reload/restart can fetch the same files back.
   async function ensureConversation(): Promise<string> {
     if (conversationId) return conversationId;
     const convo = await api.post<{ conversation_id: string }>("/api/chat/conversations", {
       title: "Automation",
     });
     setConversationId(convo.conversation_id);
+    try {
+      localStorage.setItem(CONV_KEY, convo.conversation_id);
+    } catch {
+      // localStorage unavailable (private mode) — fine, just no cross-reload restore.
+    }
     return convo.conversation_id;
   }
 
@@ -371,8 +416,13 @@ export default function AutomationChat() {
     }
   }
 
+  // Remove the chip AND delete the stored file/row, so it doesn't reappear when
+  // the conversation's attachments are restored on the next load.
   function removeAttachment(id: string) {
     setAttachments((prev) => prev.filter((a) => a.attachment_id !== id));
+    api.del(`/api/chat/attachments/${id}`).catch(() => {
+      /* best-effort: the chip is already gone from the UI */
+    });
   }
 
   // Append the result, or — when refining an already-run automation — replace the
@@ -599,9 +649,18 @@ export default function AutomationChat() {
           <div className="attach-row">
             {attachments.map((a) => (
               <span key={a.attachment_id} className="attach-chip" title={a.filename}>
-                <span className="attach-icon" aria-hidden>
-                  {(a.content_type || "").startsWith("image/") ? "🖼️" : "📄"}
-                </span>
+                {(a.content_type || "").startsWith("image/") ? (
+                  // Same-origin request → the session cookie authenticates it, so the
+                  // stored image renders inline as a thumbnail.
+                  <img
+                    className="attach-thumb"
+                    src={`/api/chat/attachments/${a.attachment_id}/file`}
+                    alt={a.filename || "image"}
+                    loading="lazy"
+                  />
+                ) : (
+                  <span className="attach-icon" aria-hidden>📄</span>
+                )}
                 <span className="attach-name">{a.filename || "file"}</span>
                 <button
                   type="button"

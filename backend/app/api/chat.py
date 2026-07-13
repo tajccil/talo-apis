@@ -168,6 +168,29 @@ def download_attachment(attachment_id):
     )
 
 
+@chat_bp.delete("/attachments/<attachment_id>")
+@login_required
+def delete_attachment(attachment_id):
+    """Delete an attachment's DB row and its stored file (owner only).
+
+    So the composer's "remove" (×) truly deletes the upload rather than just
+    hiding it — otherwise a removed file would reappear when the conversation's
+    attachments are restored on reload.
+    """
+    att = _owned_attachment(attachment_id)
+    if att is None:
+        return _err("not_found", "Attachment not found.", 404)
+    path = att.file_path
+    att.delete()
+    # Best-effort file cleanup; an already-missing file is not an error.
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return jsonify({"deleted": True, "attachment_id": attachment_id}), 200
+
+
 # --- conversations -------------------------------------------------------
 @chat_bp.post("/conversations")
 @login_required
@@ -209,6 +232,25 @@ def get_conversation(conversation_id):
         "conversation": convo.to_public_dict(message_count=len(msg_dicts)),
         "messages": msg_dicts,
     }), 200
+
+
+@chat_bp.get("/conversations/<conversation_id>/attachments")
+@login_required
+def list_conversation_attachments(conversation_id):
+    """A conversation's uploaded attachments, newest-first (owner only).
+
+    Unlike the message-nested list in ``get_conversation``, this includes
+    attachments not yet linked to a message (``message_id`` is null) — which is
+    how the automation composer uploads them. The client fetches this on load to
+    restore the file chips (and their thumbnails) after a reload or a container
+    restart, since the files persist in storage.
+    """
+    if _owned_conversation(conversation_id) is None:
+        return _err("not_found", "Conversation not found.", 404)
+    atts = ChatAttachment.objects(
+        conversation_id=conversation_id, user_id=_uid()
+    ).order_by("-created_at")
+    return jsonify({"attachments": [a.to_public_dict() for a in atts]}), 200
 
 
 @chat_bp.get("/conversations/<conversation_id>/messages")

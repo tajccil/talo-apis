@@ -206,6 +206,7 @@ body {
   background: #f3f6fc; border: 1px solid #e1e9f7; border-radius: 999px; padding: 5px 6px 5px 12px; font-size: 13px;
 }
 .attach-icon { flex: 0 0 auto; }
+.attach-thumb { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 6px; object-fit: cover; display: block; }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-x {
   flex: 0 0 auto; border: none; background: transparent; cursor: pointer; color: var(--muted);
