@@ -6,6 +6,8 @@ services:
   db:
     image: mongo:7
     restart: unless-stopped
+    labels:
+      access-group: "rizwan-team"
     ports:
       - "27019:27017"
     volumes:
@@ -19,6 +21,8 @@ services:
   backend:
     build: ./backend
     restart: unless-stopped
+    labels:
+      access-group: "rizwan-team"
     env_file:
       - ./backend/.env
     environment:
@@ -41,6 +45,8 @@ services:
   frontend:
     build: ./frontend
     restart: unless-stopped
+    labels:
+      access-group: "rizwan-team"
     ports:
       - "8081:80"
     depends_on:
