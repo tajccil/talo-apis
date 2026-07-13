@@ -56,8 +56,8 @@ def test_attached_content_question_uses_vision_answer(app, make_user, monkeypatc
     # Pretend the multimodal model is available and reads the image.
     monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
     monkeypatch.setattr(
-        collect_service.vision, "read_attachment",
-        lambda cfg, path, ctype, q: "A photo of a golden retriever on a beach.",
+        collect_service.vision, "read_conversation",
+        lambda cfg, images, q, history=None: "A photo of a golden retriever on a beach.",
     )
     result = collect_service.collect(
         user, app.config, "tell me about this", state={}, attachment_ids=[aid],
@@ -72,11 +72,53 @@ def test_vision_failure_falls_back_to_honest_reply(app, make_user, monkeypatch):
     user = make_user()
     aid = _attach(user)
     monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
-    monkeypatch.setattr(collect_service.vision, "read_attachment", lambda *a, **k: None)
+    monkeypatch.setattr(collect_service.vision, "read_conversation", lambda *a, **k: None)
     result = collect_service.collect(
         user, app.config, "what is in this image", state={}, attachment_ids=[aid],
     )
     assert result["reply"] == "attachment_unreadable"
+
+
+# --- automatic multi-image conversational memory (no keyword gate) -------
+
+def test_followup_with_no_attachment_and_no_keyword_still_gets_vision_answer(app, make_user, monkeypatch):
+    """A follow-up like 'who issued it?' has no file attached THIS turn and no
+    file-hint keyword, so the old regex gate would never have fired — but a
+    recent image already exists in the conversation, so the automatic memory
+    path (no keyword gate) must still answer via vision."""
+    user = make_user()
+    _attach(user)  # an earlier image already sits in this conversation
+    monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
+    monkeypatch.setattr(
+        collect_service.vision, "read_conversation",
+        lambda cfg, images, q, history=None: "It was issued by Acme Corp.",
+    )
+    result = collect_service.collect(
+        user, app.config, "who issued it?", state={}, conversation_id="conv-1",
+    )
+    assert result["matched"] is False
+    assert result["reply"] == "attachment_answer"
+    assert "Acme Corp" in result["message"]
+
+
+def test_automation_command_still_routes_to_tool_with_images_in_window(app, make_user, monkeypatch):
+    """Deterministic tool-routing must stay authoritative: a clear automation
+    command must never be hijacked into a vision answer just because recent
+    images exist in the conversation."""
+    user = make_user()
+    _attach(user)  # recent image in the same conversation
+    # If vision were ever consulted for this message, fail the test loudly.
+    monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
+    monkeypatch.setattr(
+        collect_service.vision, "read_conversation",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("vision must not run for a tool command")),
+    )
+    result = collect_service.collect(
+        user, app.config, "add an event called Sync tomorrow at 4pm for 1 hour",
+        state={}, conversation_id="conv-1",
+    )
+    assert result["matched"] is True
+    assert result["tool"] == "calendar_create_event"
 
 
 def test_content_question_without_attachment_is_not_the_attachment_reply(app, make_user):

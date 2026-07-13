@@ -177,3 +177,269 @@ def test_hostile_inputs_raise_friendly_errors(app, make_user, connect_outlook_ca
     connect_outlook_cal(user)
     with pytest.raises(IntegrationError):
         tool_registry.execute_write(user, tool, params, confirmed=True)
+
+
+# --- recurrence ------------------------------------------------------------
+
+def _recurring_event(**recurrence):
+    return {**_EVENT, "recurrence": {"freq": "daily", "interval": 1, "end": {"type": "never"}, **recurrence}}
+
+
+def test_create_daily_recurrence_posts_pattern(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", _recurring_event(), confirmed=True)
+
+    body = _last(ms_graph).json
+    assert body["recurrence"]["pattern"] == {"type": "daily", "interval": 1}
+    assert body["recurrence"]["range"]["type"] == "noEnd"
+
+
+def test_create_weekly_recurrence_with_days_of_week(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(freq="weekly", days_of_week=["monday", "wednesday"])
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    pattern = _last(ms_graph).json["recurrence"]["pattern"]
+    assert pattern["type"] == "weekly"
+    assert pattern["daysOfWeek"] == ["monday", "wednesday"]
+
+
+def test_create_monthly_recurrence_uses_day_of_month(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(freq="monthly", day_of_month=12)
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    pattern = _last(ms_graph).json["recurrence"]["pattern"]
+    assert pattern["type"] == "absoluteMonthly"
+    assert pattern["dayOfMonth"] == 12
+
+
+def test_create_yearly_recurrence_includes_month(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(freq="yearly", day_of_month=12)
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    pattern = _last(ms_graph).json["recurrence"]["pattern"]
+    assert pattern["type"] == "absoluteYearly"
+    assert pattern["month"] == 7  # from _EVENT's start "2026-07-12T..."
+
+
+def test_create_custom_interval_every_two_weeks(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(freq="weekly", interval=2, days_of_week=["monday"])
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    assert _last(ms_graph).json["recurrence"]["pattern"]["interval"] == 2
+
+
+def test_create_recurrence_end_after_n_occurrences(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(end={"type": "after", "count": 10})
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    rng = _last(ms_graph).json["recurrence"]["range"]
+    assert rng == {"type": "numbered", "startDate": "2026-07-12", "numberOfOccurrences": 10}
+
+
+def test_create_recurrence_end_on_date(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = _recurring_event(end={"type": "on_date", "date": "2026-12-31"})
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    rng = _last(ms_graph).json["recurrence"]["range"]
+    assert rng == {"type": "endDate", "startDate": "2026-07-12", "endDate": "2026-12-31"}
+
+
+def test_create_recurrence_no_end_defaults_to_no_end(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", _recurring_event(), confirmed=True)
+
+    rng = _last(ms_graph).json["recurrence"]["range"]
+    assert rng == {"type": "noEnd", "startDate": "2026-07-12"}
+
+
+def test_invalid_recurrence_freq_raises_integration_error(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    event = _recurring_event(freq="fortnightly")
+    with pytest.raises(IntegrationError):
+        tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+
+def test_update_event_series_uses_same_recurrence_body_shape(app, make_user, connect_outlook_cal, ms_graph):
+    """Update/delete act on the whole series via the master event id -- no
+    special occurrence-targeting code is needed; the same body-builder applies."""
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt9"}
+    event = {"event_id": "evt9", **_recurring_event(freq="weekly", days_of_week=["friday"])}
+
+    tool_registry.execute_write(user, "outlook_calendar_update_event", event, confirmed=True)
+
+    call = _last(ms_graph)
+    assert call.method == "PATCH" and call.url.endswith("/me/events/evt9")
+    assert call.json["recurrence"]["pattern"]["daysOfWeek"] == ["friday"]
+
+
+# --- reminders ---------------------------------------------------------
+
+def test_create_event_sets_reminder_minutes(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = {**_EVENT, "reminder_minutes": 30}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    body = _last(ms_graph).json
+    assert body["isReminderOn"] is True
+    assert body["reminderMinutesBeforeStart"] == 30
+
+
+def test_create_event_no_reminder_key_omits_reminder_fields(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", _EVENT, confirmed=True)
+
+    body = _last(ms_graph).json
+    assert "isReminderOn" not in body
+    assert "reminderMinutesBeforeStart" not in body
+
+
+def test_update_event_removes_reminder_with_zero(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt9"}
+    event = {"event_id": "evt9", "title": "Sync", "reminder_minutes": 0}
+
+    tool_registry.execute_write(user, "outlook_calendar_update_event", event, confirmed=True)
+
+    body = _last(ms_graph).json
+    assert body["isReminderOn"] is False
+    assert "reminderMinutesBeforeStart" not in body
+
+
+# --- timezone (per-event / DST) ------------------------------------------
+
+def test_create_event_uses_per_event_timezone(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = {**_EVENT, "timezone": "America/New_York"}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    body = _last(ms_graph).json
+    assert body["start"]["timeZone"] == "America/New_York"
+    assert body["end"]["timeZone"] == "America/New_York"
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2026-03-08T02:30:00", "2026-03-08T03:30:00"),  # US spring-forward: nonexistent local time
+    ("2026-11-01T01:30:00", "2026-11-01T02:30:00"),  # US fall-back: ambiguous local time
+])
+def test_create_event_dst_transition_times_pass_through_verbatim(
+    app, make_user, connect_outlook_cal, ms_graph, start, end,
+):
+    """Graph resolves DST for the given IANA zone; this backend must never
+    attempt its own DST arithmetic on the naive ISO strings it stores."""
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = lambda m, u: {"id": "evt1"}
+    event = {"title": "Sync", "start": start, "end": end, "timezone": "America/New_York"}
+
+    tool_registry.execute_write(user, "outlook_calendar_create_event", event, confirmed=True)
+
+    body = _last(ms_graph).json
+    assert body["start"] == {"dateTime": start, "timeZone": "America/New_York"}
+    assert body["end"] == {"dateTime": end, "timeZone": "America/New_York"}
+
+
+# --- conflict detection ----------------------------------------------------
+
+def _schedule_handler(items):
+    def handler(method, url):
+        if url.endswith("/me/calendar/getSchedule"):
+            return {"value": [{"scheduleId": "me@x.com", "scheduleItems": items}]}
+        if url.endswith("/me") or "/me?" in url:
+            return {"mail": "me@x.com"}
+        return {"id": "evt1"}
+    return handler
+
+
+def test_preview_create_event_flags_overlapping_busy_block(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = _schedule_handler([
+        {"status": "busy",
+         "start": {"dateTime": "2026-07-12T16:30:00"}, "end": {"dateTime": "2026-07-12T17:00:00"}},
+    ])
+
+    result = tool_registry.prepare_write(user, "outlook_calendar_create_event", _EVENT)
+
+    assert len(result["preview"]["conflicts"]) == 1
+
+
+def test_preview_create_event_no_conflicts_is_clean(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = _schedule_handler([])
+
+    result = tool_registry.prepare_write(user, "outlook_calendar_create_event", _EVENT)
+
+    assert result["preview"]["conflicts"] == []
+
+
+def test_preview_update_event_skips_conflict_check_when_time_unchanged(
+    app, make_user, connect_outlook_cal, ms_graph,
+):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = _schedule_handler([
+        {"status": "busy",
+         "start": {"dateTime": "2026-07-12T16:30:00"}, "end": {"dateTime": "2026-07-12T17:00:00"}},
+    ])
+
+    result = tool_registry.prepare_write(
+        user, "outlook_calendar_update_event", {"event_id": "evt9", "title": "Renamed"},
+    )
+
+    assert result["preview"]["conflicts"] == []
+    assert not any(c.url.endswith("/me/calendar/getSchedule") for c in ms_graph.calls)
+
+
+def test_conflict_check_failure_does_not_block_preview(app, make_user, connect_outlook_cal, ms_graph):
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.status = 500
+    ms_graph.handler = lambda m, u: {}
+
+    result = tool_registry.prepare_write(user, "outlook_calendar_create_event", _EVENT)
+
+    assert result["preview"]["conflicts"] == []

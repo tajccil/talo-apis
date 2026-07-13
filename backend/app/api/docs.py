@@ -209,6 +209,17 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             ["message"],
         ),
     },
+    ("/api/automation/chat/stream", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string"},
+                "state": {**_OBJ, "description": "Slot-filling state echoed from the prior turn."},
+                "conversation_id": _OBJECT_ID,
+                "attachment_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            ["message"],
+        ),
+    },
     ("/api/automation/execute", "post"): {
         "requestBody": _body(
             {
@@ -226,6 +237,25 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     },
     ("/api/automation/approve", "post"): {
         "requestBody": _body({"tool": {"type": "string"}, "params": _OBJ}, ["tool"]),
+    },
+    ("/api/automation/orchestrate", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string", "example": "Schedule a meeting tomorrow at 4pm with "
+                                                           "John, create a Teams meeting, and email him the agenda."},
+                "conversation_id": _OBJECT_ID,
+            },
+            ["message"],
+        ),
+    },
+    ("/api/automation/orchestrate/{run_id}/confirm", "post"): {
+        "requestBody": _body(
+            {
+                "task_id": {"type": "string"},
+                "approve": {"type": "boolean", "default": False},
+            },
+            ["task_id"],
+        ),
     },
     ("/api/automation/workflows", "post"): {
         "requestBody": _body(

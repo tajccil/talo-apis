@@ -14,13 +14,30 @@ MEET_KEYWORDS = (
 )
 
 CALENDAR_NOUNS = ("meeting", "event", "appointment", "calendar", "call")
+# Informal words / common misspellings that still mean "a calendar entry", so a
+# create verb + one of these reads as a create even when the exact noun is off
+# ("add the calender", "someone to meet", "set up a sync").
+CALENDAR_NOUN_CUES = (
+    "calender", "calandar", "meet", "sync", "catch up", "catch-up",
+    "1:1", "one on one", "get together", "get-together",
+)
 CANCEL_WORDS = ("cancel", "delete", "remove", "drop")
 UPDATE_WORDS = ("reschedule", "move", "rename", "change", "update", "shift", "postpone")
 FREE_WORDS = ("free", "availability", "available", "busy")
+CREATE_WORDS = ("create", "add", "book", "schedule", "set", "new", "arrange")
 LIST_WORDS = ("agenda", "upcoming", "schedule", "what do i have", "what's on", "whats on", "show me", "list")
 
 _THAT_ONE = re.compile(
     r"\b(that one|that meeting|that event|the one|this one|it)\b", re.I
+)
+
+# A concrete clock time / time-of-day is itself strong evidence of scheduling, so
+# a create verb + a time ("add ... from 12 pm") is a create even with no noun.
+_TIME_OF_DAY = re.compile(
+    r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b"   # 9am, 12 pm, 3:30 pm
+    r"|\bat\s+\d{1,2}\b"                    # at 12
+    r"|\bnoon\b|\bmidday\b|\bmidnight\b",
+    re.I,
 )
 
 
@@ -63,8 +80,14 @@ def classify_calendar_intent(message: str) -> str | None:
     ):
         return "meet_create_meeting"
 
-    if any(w in low for w in ("create", "add", "book", "schedule", "set", "new")) and any(
-        n in low for n in CALENDAR_NOUNS
+    # A create verb decides the intent: "add"/"book"/"schedule" is a write, so as
+    # long as there is any scheduling cue (a calendar noun, a meet/sync synonym, a
+    # misspelled "calender", or a clock time) build the event -- never read it back.
+    create_verb = any(w in low for w in CREATE_WORDS)
+    if create_verb and (
+        any(n in low for n in CALENDAR_NOUNS)
+        or any(n in low for n in CALENDAR_NOUN_CUES)
+        or _TIME_OF_DAY.search(low)
     ):
         return "calendar_create_event"
 
@@ -77,11 +100,6 @@ def classify_calendar_intent(message: str) -> str | None:
             "show events", "upcoming events",
         )
     ) or (any(w in low for w in LIST_WORDS) and "calendar" in low):
-        return "calendar_list_events"
-
-    if any(w in low for w in ("tomorrow", "today", "this week", "next week")) and any(
-        w in low for w in ("have", "on", "calendar", "agenda")
-    ):
         return "calendar_list_events"
 
     return None
@@ -155,6 +173,24 @@ def _search_window(collected: dict, now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _format_event_when(event: dict) -> str:
+    """"Monday 2:00 PM" (or "Monday, Jun 5 (all day)") for a disambiguation list."""
+    start = event.get("start")
+    all_day = isinstance(start, dict) and bool(start.get("date")) and not start.get("dateTime")
+    raw = (start.get("dateTime") or start.get("date")) if isinstance(start, dict) else start
+    if not raw:
+        return "time unknown"
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return str(raw)
+    if all_day:
+        return f"{dt.strftime('%A, %b')} {dt.day} (all day)"
+    hour12 = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{dt.strftime('%A')} {hour12}:{dt.minute:02d} {ampm}"
+
+
 def _pick_event(events: list[dict], title: str) -> dict | None:
     if not events:
         return None
@@ -195,6 +231,16 @@ def _list_events_for_resolution(user, provider: str, collected: dict, now: datet
     return resp.get("events") or []
 
 
+def search_events_for_resolution(user, provider: str, collected: dict, now: datetime) -> list[dict]:
+    """Public: candidate events for the Event Resolution Engine's search step.
+
+    A thin, provider-aware wrapper over the connector list so the engine in
+    :mod:`app.automation.event_resolution` never talks to a connector directly.
+    """
+    title = (collected.get("title") or "").strip()
+    return _list_events_for_resolution(user, provider, collected, now, title)
+
+
 def resolve_event_by_title(
     user,
     collected: dict,
@@ -233,12 +279,18 @@ def resolve_event_by_title(
 
     if match is None:
         if not events:
-            return None, f'I could not find an event matching "{title}" on your calendar.'
-        names = ", ".join(f'"{e.get("summary") or "Untitled"}"' for e in events[:4])
-        suffix = "…" if len(events) > 4 else ""
+            return None, (
+                f'I couldn\'t find any matching meetings for "{title}". '
+                "Would you like to create one instead?"
+            )
+        shown = events[:8]
+        options = "\n".join(
+            f'{i}. {e.get("summary") or "Untitled"} — {_format_event_when(e)}'
+            for i, e in enumerate(shown, start=1)
+        )
         return None, (
-            f'I found several events matching "{title}" ({names}{suffix}). '
-            f"Please be more specific about which one to {verb}."
+            f'I found {len(shown)} events matching "{title}":\n{options}\n\n'
+            f"Which one would you like to {verb}?"
         )
 
     return {
@@ -293,13 +345,43 @@ def state_with_calendar_context(
     }
 
 
+# Which conversation-memory slot a just-executed write updates, so a follow-up
+# ("move it", "add John") resolves to the event we just acted on.
+_CREATE_TOOLS = (
+    "calendar_create_event", "outlook_calendar_create_event",
+    "meet_create_meeting", "outlook_calendar_create_meeting",
+)
+_UPDATE_EXEC_TOOLS = ("calendar_update_event", "outlook_calendar_update_event")
+_CANCEL_EXEC_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
+
+
+def _event_from_execute_result(params: dict, result: dict) -> dict:
+    """Reconstruct a memory-shaped event from a write connector's result."""
+    return {
+        "id": result.get("event_id") or params.get("event_id"),
+        "summary": result.get("title") or params.get("title"),
+        "start": result.get("start") or params.get("start"),
+        "end": result.get("end") or params.get("end"),
+        "location": params.get("location"),
+        "hangout_link": result.get("hangout_link") or result.get("html_link"),
+        "calendar_id": params.get("calendar_id") or "primary",
+    }
+
+
 def enrich_execute_response(
     tool: str,
     params: dict,
     result: dict | None,
     prior_state: dict | None,
 ) -> dict | None:
-    """Return collect state to preserve after a calendar read execute."""
+    """Return collect state to preserve after a calendar execute.
+
+    For a **list read** this seeds the disambiguation cache (unchanged). For a
+    **write** (create/update/cancel) it records the affected event into
+    conversation memory so the very next turn can act on it by reference alone —
+    the "Create meeting → Move it to 6 PM" path — carrying forward any memory the
+    prior state already held.
+    """
     if not result:
         return None
     if tool == "calendar_list_events":
@@ -308,18 +390,34 @@ def enrich_execute_response(
             "startDate": _date_from_time_min(params.get("time_min")),
             "range": "week" if _is_week_window(params) else "day",
         }
-    elif tool == "outlook_calendar_list_events":
+        ctx = build_calendar_context(intent, collected, result)
+        return state_with_calendar_context(intent, collected, [], ctx) if ctx else None
+    if tool == "outlook_calendar_list_events":
         intent = "list_events_outlook"
         collected = {
             "startDate": _date_from_time_min(params.get("start") or params.get("time_min")),
             "range": "day",
         }
-    else:
-        return None
-    ctx = build_calendar_context(intent, collected, result)
-    if not ctx:
-        return None
-    return state_with_calendar_context(intent, collected, [], ctx)
+        ctx = build_calendar_context(intent, collected, result)
+        return state_with_calendar_context(intent, collected, [], ctx) if ctx else None
+
+    if tool in _CREATE_TOOLS or tool in _UPDATE_EXEC_TOOLS or tool in _CANCEL_EXEC_TOOLS:
+        from app.automation import event_resolution
+        ctx = calendar_context_from_state(prior_state)
+        event = _event_from_execute_result(params, result)
+        if not event.get("id"):
+            return None
+        if tool in _CREATE_TOOLS:
+            event_resolution.remember_event(ctx, "last_created_event", event)
+        elif tool in _UPDATE_EXEC_TOOLS:
+            event_resolution.remember_event(ctx, "last_updated_event", event)
+        else:  # cancel/delete: record it, but stop it resolving future mutations
+            event_resolution.remember_event(ctx, "last_deleted_event", event)
+            event_resolution.forget_event(ctx, event.get("id"))
+        # No pending intent — the next message starts fresh, only memory persists.
+        return {"calendar_context": ctx}
+
+    return None
 
 
 def _date_from_time_min(time_min: str | None) -> str | None:

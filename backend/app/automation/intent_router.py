@@ -13,6 +13,11 @@ import re
 _RULES = [
     (("unread",), "gmail_list_unread"),
     (("draft",), "gmail_create_draft"),
+    # Email send/search must beat the single-word "agenda" calendar-read rule
+    # below -- "email the meeting agenda to Bob" is about sending mail, not
+    # reading the calendar, even though it contains the word "agenda".
+    (("send", "email"), "gmail_send_message"),
+    (("send", "mail"), "gmail_send_message"),
     # Reading the calendar ("what do I have today", "my agenda") must be matched
     # BEFORE the create/schedule rules below, so "my schedule today" lists events
     # instead of trying to create one. Kept specific to avoid false positives
@@ -54,8 +59,6 @@ _RULES = [
     (("book", "event"), "calendar_create_event"),
     (("set", "event"), "calendar_create_event"),
     (("schedule",), "calendar_create_event"),
-    (("send", "email"), "gmail_send_message"),
-    (("send", "mail"), "gmail_send_message"),
     (("email",), "gmail_search_messages"),
     (("mail",), "gmail_search_messages"),
     (("create", "contact"), "contacts_create_contact"),

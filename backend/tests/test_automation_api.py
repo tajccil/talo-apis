@@ -125,6 +125,25 @@ def test_execute_write_returns_preview_then_approve(client, app, make_user, auth
     connect_account(user, scope_registry.scopes_for("calendar"))
     params = {"title": "Sync", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:30:00Z"}
 
+    # The preview runs a (best-effort) conflict check, which needs a real API
+    # client -- mock it before the first (preview) request too, not just
+    # before approve, so this never attempts a live token refresh with
+    # fixture-dummy creds.
+    class Svc:
+        def events(self):
+            class E:
+                def insert(_self, **k):
+                    return _Exec({"id": "evt9", "htmlLink": "http://x", "hangoutLink": None})
+            return E()
+
+        def freebusy(self):
+            class F:
+                def query(_self, **k):
+                    return _Exec({"calendars": {"primary": {"busy": []}}})
+            return F()
+
+    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+
     # execute -> preview, NOT executed
     r = client.post("/api/automation/execute",
                     json={"tool": "calendar_create_event", "params": params},
@@ -136,14 +155,6 @@ def test_execute_write_returns_preview_then_approve(client, app, make_user, auth
     assert "preview" in body
 
     # approve -> executes
-    class Svc:
-        def events(self):
-            class E:
-                def insert(_self, **k):
-                    return _Exec({"id": "evt9", "htmlLink": "http://x", "hangoutLink": None})
-            return E()
-
-    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
     r2 = client.post("/api/automation/approve",
                      json={"tool": "calendar_create_event", "params": params},
                      headers=auth_headers(user))

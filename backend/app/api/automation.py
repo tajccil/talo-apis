@@ -6,19 +6,24 @@ tools; /approve performs the write only with explicit confirmation.
 """
 from __future__ import annotations
 
-from flask import Blueprint, abort, current_app, g, jsonify, request
+import json
+
+from flask import Blueprint, Response, abort, current_app, g, jsonify, request, stream_with_context
 
 from app.auth.session import login_required
 from app.automation import (
     clarifier,
     calendar_flow,
     collect_service,
+    conversation_context,
     execution_policy,
     intent_router,
     llm_extractor,
     tool_registry,
     workflow_service,
 )
+from app.automation.orchestrator import dependency_rules, intent_analyzer, task_planner
+from app.automation.orchestrator import engine as orch_engine
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
 from app.models import RUN_AWAITING_APPROVAL, RUN_FAILED, RUN_SUCCEEDED
@@ -134,6 +139,119 @@ def collect():
         conversation_id=conversation_id, user_location=user_location,
         attachment_ids=attachment_ids,
     ))
+
+
+@automation_bp.post("/chat/stream")
+@login_required
+@limiter.limit(_automation_limit)
+def chat_stream():
+    """Streaming counterpart to ``/collect``: same request body, but the
+    assistant's free-form prose reply (a vision answer or smalltalk) streams
+    incrementally as Server-Sent Events, and both the user's and the
+    assistant's message are persisted server-side once the turn resolves.
+
+    Structured/tool-routing results (slot-filling questions, a completed
+    payload awaiting approval) are unchanged from ``/collect`` — delivered as
+    one ``done`` event with the identical JSON shape, not streamed token by
+    token, since the frontend's chip/approve UI needs it atomically.
+    """
+    data = request.get_json(silent=True) or {}
+    message = data.get("message", "")
+    state = data.get("state")
+    conversation_id = data.get("conversation_id")
+    attachment_ids = data.get("attachment_ids")
+    if not isinstance(attachment_ids, list):
+        attachment_ids = None
+    user_location = data.get("user_location")
+    if not str(message).strip():
+        return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
+
+    user = g.current_user
+    config = current_app.config
+
+    def gen():
+        for event_name, payload in collect_service.stream_reply(
+            user, config, message, state, conversation_id=conversation_id,
+            user_location=user_location, attachment_ids=attachment_ids,
+        ):
+            yield f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    return Response(
+        stream_with_context(gen()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@automation_bp.post("/orchestrate")
+@login_required
+@limiter.limit(_automation_limit)
+def orchestrate():
+    """Multi-task entry point: splits one message into N ordered tasks (see
+    ``app.automation.orchestrator``) and runs the first ready batch immediately.
+
+    Body: ``{"message": str, "conversation_id": str|null}``. If the message
+    only names one action, returns ``{"single_task": true}`` so the client
+    falls back to the existing ``/collect`` flow unchanged. Otherwise returns
+    the created run — poll ``/orchestrate/<run_id>/continue`` until its
+    ``status`` is ``"done"``.
+    """
+    data = request.get_json(silent=True) or {}
+    message = data.get("message", "")
+    conversation_id = data.get("conversation_id")
+    if not str(message).strip():
+        return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
+
+    user = g.current_user
+    config = current_app.config
+    history_messages = conversation_context.load_recent_messages(user, conversation_id)
+    history_text = conversation_context.build_history_text(history_messages)
+
+    items = intent_analyzer.analyze(config, message, history=history_text)
+    if len(items) <= 1:
+        return jsonify({"single_task": True})
+
+    tasks = task_planner.build_tasks(user, config, items, history=history_text)
+    dependency_rules.infer_dependencies(tasks)
+    run = orch_engine.create_run(user, message, conversation_id, tasks)
+    run = orch_engine.advance(user, config, run)
+    return jsonify(run.to_public_dict()), 201
+
+
+@automation_bp.post("/orchestrate/<run_id>/continue")
+@login_required
+@limiter.limit(_automation_limit)
+def orchestrate_continue(run_id):
+    """Advance a run by one ready batch of tasks. The client polls this
+    every few hundred ms until ``status`` is ``"done"`` (see the orchestrator
+    package docstring for why this is polling, not a streamed connection).
+    """
+    run = orch_engine.get_owned_run(g.current_user, run_id)
+    if run is None:
+        return jsonify({"error": "not_found", "message": "Run not found."}), 404
+    run = orch_engine.advance(g.current_user, current_app.config, run)
+    return jsonify(run.to_public_dict())
+
+
+@automation_bp.post("/orchestrate/<run_id>/confirm")
+@login_required
+@limiter.limit(_automation_limit)
+def orchestrate_confirm(run_id):
+    """Approve or decline one sensitive task (delete/cancel/etc.) that's
+    paused a run. Body: ``{"task_id": str, "approve": bool}``.
+    """
+    run = orch_engine.get_owned_run(g.current_user, run_id)
+    if run is None:
+        return jsonify({"error": "not_found", "message": "Run not found."}), 404
+    data = request.get_json(silent=True) or {}
+    task_id = data.get("task_id")
+    if not task_id:
+        return jsonify({"error": "bad_request", "message": "'task_id' is required."}), 400
+    try:
+        run = orch_engine.confirm(g.current_user, current_app.config, run, task_id, bool(data.get("approve")))
+    except pp.IntegrationError as exc:
+        return jsonify({"error": "bad_request", "message": exc.message}), 400
+    return jsonify(run.to_public_dict())
 
 
 @automation_bp.post("/execute")

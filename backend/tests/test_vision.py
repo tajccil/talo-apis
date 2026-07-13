@@ -75,3 +75,74 @@ def test_is_enabled_needs_key_and_flag():
     assert vision.is_enabled({"LLM_ASSIST_ENABLED": True, "GEMINI_API_KEY": "k"}) is True
     assert vision.is_enabled({"LLM_ASSIST_ENABLED": True, "GEMINI_API_KEY": ""}) is False
     assert vision.is_enabled({"LLM_ASSIST_ENABLED": False, "GEMINI_API_KEY": "k"}) is False
+
+
+# --- multi-image conversational memory (read_conversation/stream_conversation) --
+
+def test_read_conversation_sends_multiple_inline_images(tmp_path, monkeypatch):
+    p1 = tmp_path / "a.png"
+    p1.write_bytes(b"one")
+    p2 = tmp_path / "b.jpg"
+    p2.write_bytes(b"two")
+    captured = {}
+
+    def fake_post(url, params=None, json=None, timeout=None):
+        captured["json"] = json
+        return _Resp(200, _ok("It was issued by Acme Corp."))
+
+    monkeypatch.setattr(vision.requests, "post", fake_post)
+    answer = vision.read_conversation(
+        _CFG, [(str(p1), "image/png"), (str(p2), "image/jpeg")], "who issued it?",
+        history="User: here's an invoice\nAssistant: got it",
+    )
+    assert answer == "It was issued by Acme Corp."
+    parts = captured["json"]["contents"][0]["parts"]
+    inline_parts = [p["inline_data"] for p in parts if "inline_data" in p]
+    assert len(inline_parts) == 2
+    assert {p["mime_type"] for p in inline_parts} == {"image/png", "image/jpeg"}
+    # The history and question must both be present as text parts.
+    text_blobs = " ".join(p["text"] for p in parts if "text" in p)
+    assert "who issued it?" in text_blobs
+    assert "invoice" in text_blobs
+
+
+def test_read_conversation_skips_unreadable_images_without_failing(tmp_path, monkeypatch):
+    p1 = tmp_path / "a.png"
+    p1.write_bytes(b"one")
+    monkeypatch.setattr(vision.requests, "post",
+                        lambda *a, **k: _Resp(200, _ok("Answer using the one good image.")))
+    answer = vision.read_conversation(
+        _CFG, [("/no/such/file.png", "image/png"), (str(p1), "image/png")], "what is it?",
+    )
+    assert answer == "Answer using the one good image."
+
+
+def test_read_conversation_returns_none_when_no_images_decodable():
+    assert vision.read_conversation(_CFG, [("/no/such/file.png", "image/png")], "q") is None
+
+
+def test_stream_conversation_yields_incremental_deltas(tmp_path, monkeypatch):
+    p = tmp_path / "a.png"
+    p.write_bytes(b"bytes")
+
+    class _StreamResp:
+        status_code = 200
+
+        def iter_lines(self, decode_unicode=True):
+            yield 'data: {"candidates": [{"content": {"parts": [{"text": "It was "}]}}]}'
+            yield ""
+            yield 'data: {"candidates": [{"content": {"parts": [{"text": "issued by Acme."}]}}]}'
+            yield "data: [DONE]"
+
+    captured = {}
+
+    def fake_post(url, params=None, json=None, timeout=None, stream=None):
+        captured["url"] = url
+        captured["stream"] = stream
+        return _StreamResp()
+
+    monkeypatch.setattr(vision.requests, "post", fake_post)
+    deltas = list(vision.stream_conversation(_CFG, [(str(p), "image/png")], "who issued it?"))
+    assert deltas == ["It was ", "issued by Acme."]
+    assert captured["stream"] is True
+    assert "streamGenerateContent" in captured["url"]

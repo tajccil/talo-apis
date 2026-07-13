@@ -147,8 +147,9 @@ def test_outlook_capabilities_include_reads_and_writes(client, app, make_user, a
     assert response.status_code == 200
     caps = {c["name"]: c for c in response.get_json()["capabilities"]}
     assert set(caps) == {"list_events", "create_event", "create_meeting",
-                         "update_event", "cancel_event"}
+                         "update_event", "cancel_event", "get_schedule"}
     assert caps["list_events"]["mode"] == "read"
+    assert caps["get_schedule"]["mode"] == "read"
     for name in ("create_event", "create_meeting", "update_event", "cancel_event"):
         assert caps[name]["mode"] == "write"
 

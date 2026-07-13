@@ -1,0 +1,382 @@
+"""The generic Event Resolution Engine.
+
+Every calendar action that operates on an *existing* event — update, reschedule,
+delete, cancel, add/remove attendees, change title/time/location/reminder, add or
+remove a Meet link, extend/shorten, duplicate, convert to recurring, and the
+recurring variants — resolves the target event through this one module. There is
+deliberately no per-action resolution logic anywhere else; a new "operate on an
+existing event" action wires itself in by calling :func:`resolve_event` and
+handling its three outcomes.
+
+The pipeline is:
+
+1. **Conversation context (STEP 1).** If the current conversation already refers
+   to exactly one event (the user just created/updated/selected/viewed it, or a
+   prior search left a single result), use it automatically and never ask again.
+   This is what powers "move it", "delete it", "add John" with no meeting named.
+2. **Search (STEP 2).** Otherwise, take the identifiers the user gave (a title,
+   optionally a date) and search the calendar.
+
+The search resolves to exactly one of three outcomes:
+
+* :data:`RESOLVED` — a single event; the caller previews then executes.
+* :data:`SELECTION` — several candidates; the caller returns the structured
+  ``event_selection`` payload so the frontend can render selectable cards. The
+  user taps one, the frontend sends back only its ``event_id``, and resolution
+  resumes (the ``event_id`` short-circuits straight to ``RESOLVED``).
+* :data:`NONE` — nothing matched; the caller tells the user and may offer to
+  search again or create a new event.
+
+Conversation memory (``last_created_event`` … ``last_search_results``) lives in
+the ``calendar_context`` dict that the collect flow already threads through the
+chat ``state``, so it survives across turns without any new storage.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Literal
+
+# Outcome kinds returned by :func:`resolve_event`.
+RESOLVED = "resolved"
+SELECTION = "selection"
+NONE = "none"
+
+# calendar_context keys that hold a *single* remembered event, in the order we
+# trust them when the user refers to an event without naming one ("move it").
+# Most-recent interaction wins: an explicit tap, then the last thing we changed,
+# then the last thing we made, then the last thing the user looked at.
+_MEMORY_SLOTS = (
+    "last_selected_event",
+    "last_updated_event",
+    "last_created_event",
+    "last_viewed_event",
+)
+_SEARCH_RESULTS_KEY = "last_search_results"
+
+# A purely contextual reference — "it", "that meeting", "this one" — carries no
+# identifier of its own, so it must be resolved from conversation memory.
+_CONTEXTUAL_REF = re.compile(
+    r"\b(that one|that meeting|that event|this meeting|this event|"
+    r"the one|the meeting|the event|this one|it)\b",
+    re.I,
+)
+
+# Human labels for the action, used in the selection prompt ("… you want to
+# delete."). Anything not listed falls back to a generic "update".
+_ACTION_VERB = {
+    "cancel": "cancel",
+    "delete": "delete",
+    "remove": "remove",
+    "update": "update",
+    "reschedule": "reschedule",
+    "add_attendees": "update",
+    "remove_attendees": "update",
+    "duplicate": "duplicate",
+}
+
+
+# --- conversation memory ---------------------------------------------------
+
+def _slim_event(event: dict | None) -> dict | None:
+    """A compact, storable snapshot of an event for conversation memory.
+
+    Keeps only what resolution and the preview need, so the chat ``state`` that
+    round-trips to the client stays small and free of provider cruft.
+    """
+    if not event:
+        return None
+    eid = event.get("event_id") or event.get("id")
+    if not eid:
+        return None
+    return {
+        "id": eid,
+        "summary": event.get("summary") or event.get("title"),
+        "start": event.get("start") or event.get("start_time"),
+        "end": event.get("end") or event.get("end_time"),
+        "location": event.get("location"),
+        "hangout_link": event.get("hangout_link") or event.get("html_link"),
+        "calendar_id": event.get("calendar_id") or "primary",
+    }
+
+
+def remember_event(calendar_context: dict, slot: str, event: dict | None) -> dict:
+    """Record ``event`` in a single-event memory slot (e.g. ``last_created_event``).
+
+    Returns the (mutated) context so callers can chain. A ``None``/id-less event
+    is ignored rather than clobbering a good memory with an empty one.
+    """
+    slim = _slim_event(event)
+    if slim is not None:
+        calendar_context[slot] = slim
+    return calendar_context
+
+
+def remember_search_results(calendar_context: dict, events: list[dict] | None) -> dict:
+    """Record the candidates from the last search so a later reference resolves.
+
+    A single result is itself an unambiguous reference for the next turn.
+    """
+    slims = [s for s in (_slim_event(e) for e in (events or [])) if s]
+    calendar_context[_SEARCH_RESULTS_KEY] = slims
+    return calendar_context
+
+
+def forget_event(calendar_context: dict, event_id: str | None) -> dict:
+    """Drop a now-gone event from every *resolvable* memory slot.
+
+    Called after a delete/cancel so a later "move it" can't resolve to an event
+    that no longer exists. The ``last_deleted_event`` record is left in place (it
+    is not a resolution slot) so the turn can still refer to what was removed.
+    """
+    if not event_id:
+        return calendar_context
+    for slot in _MEMORY_SLOTS:
+        ev = calendar_context.get(slot)
+        if isinstance(ev, dict) and (ev.get("id") or ev.get("event_id")) == event_id:
+            calendar_context.pop(slot, None)
+    results = calendar_context.get(_SEARCH_RESULTS_KEY)
+    if isinstance(results, list):
+        calendar_context[_SEARCH_RESULTS_KEY] = [
+            e for e in results if (e.get("id") or e.get("event_id")) != event_id
+        ]
+    return calendar_context
+
+
+def single_referenced_event(calendar_context: dict) -> dict | None:
+    """The one event the conversation currently refers to, or ``None``.
+
+    Checks the single-event slots in trust order, then falls back to a search
+    that left exactly one result. Returns ``None`` when nothing — or more than
+    one thing — is referenced, so the caller knows it must search/disambiguate.
+    """
+    context = calendar_context or {}
+    for slot in _MEMORY_SLOTS:
+        event = context.get(slot)
+        if isinstance(event, dict) and (event.get("id") or event.get("event_id")):
+            return event
+    results = context.get(_SEARCH_RESULTS_KEY)
+    if isinstance(results, list) and len(results) == 1:
+        return results[0]
+    # Backwards-compatible fallback: the older list-read cache.
+    legacy = context.get("lastEvents")
+    if isinstance(legacy, list) and len(legacy) == 1:
+        return legacy[0]
+    return None
+
+
+def references_context(message: str, title: str | None) -> bool:
+    """True when the user is pointing at an event by context, not by name.
+
+    An empty identifier ("move it to 6") or an explicit pronoun ("delete that
+    meeting") both mean "the event we're already talking about".
+    """
+    if not (title or "").strip():
+        return True
+    return bool(_CONTEXTUAL_REF.fullmatch((title or "").strip()) or _CONTEXTUAL_REF.search(message or ""))
+
+
+# --- rich cards + structured selection -------------------------------------
+
+def _fmt_person(person) -> str | None:
+    if isinstance(person, dict):
+        return person.get("displayName") or person.get("name") or person.get("email")
+    if isinstance(person, str):
+        return person
+    return None
+
+
+def _attendee_names(event: dict) -> list[str]:
+    names = []
+    for a in event.get("attendees") or []:
+        name = _fmt_person(a)
+        if name:
+            names.append(name)
+    return names
+
+
+def _when_parts(event: dict) -> tuple[str, str]:
+    """(date_label, time_label) for a card, e.g. ("Mon, Jul 6", "2:00 PM - 3:00 PM")."""
+    start = event.get("start") or event.get("start_time")
+    end = event.get("end") or event.get("end_time")
+    start_dt, all_day = _parse_when(start)
+    end_dt, _ = _parse_when(end)
+    if start_dt is None:
+        return "Date unknown", "Time unknown"
+    date_label = start_dt.strftime("%a, %b ") + str(start_dt.day)
+    if all_day:
+        return date_label, "All day"
+    time_label = _clock(start_dt)
+    if end_dt is not None:
+        time_label = f"{time_label} - {_clock(end_dt)}"
+    return date_label, time_label
+
+
+def _parse_when(value) -> tuple[datetime | None, bool]:
+    all_day = isinstance(value, dict) and bool(value.get("date")) and not value.get("dateTime")
+    raw = (value.get("dateTime") or value.get("date")) if isinstance(value, dict) else value
+    if not raw:
+        return None, all_day
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")), all_day
+    except (ValueError, TypeError):
+        return None, all_day
+
+
+def _clock(dt: datetime) -> str:
+    hour12 = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{hour12}:{dt.minute:02d} {ampm}"
+
+
+def event_card(event: dict) -> dict:
+    """A selectable card for one candidate event (see FRONTEND REQUIREMENTS)."""
+    date_label, time_label = _when_parts(event)
+    return {
+        "event_id": event.get("event_id") or event.get("id"),
+        "title": event.get("summary") or event.get("title") or "Untitled",
+        "date": date_label,
+        "time": time_label,
+        "organizer": _fmt_person(event.get("organizer")),
+        "attendees": _attendee_names(event),
+        "location": event.get("location"),
+        "meeting_link": event.get("hangout_link") or event.get("html_link"),
+    }
+
+
+def build_event_selection(action: str, events: list[dict]) -> dict:
+    """The structured ``event_selection`` payload the frontend renders as cards."""
+    verb = _ACTION_VERB.get(action, "update")
+    return {
+        "type": "event_selection",
+        "action": action,
+        "message": f"I found a few matches — which meeting do you want to {verb}?",
+        "events": [event_card(e) for e in events],
+    }
+
+
+# --- the engine ------------------------------------------------------------
+
+def _resolved(event: dict, calendar_id: str | None = None) -> dict:
+    return {
+        "status": RESOLVED,
+        "event": {
+            "event_id": event.get("event_id") or event.get("id"),
+            "calendar_id": calendar_id or event.get("calendar_id") or "primary",
+            "title": event.get("summary") or event.get("title"),
+        },
+    }
+
+
+def resolve_event(
+    user,
+    *,
+    action: str,
+    collected: dict,
+    now: datetime,
+    calendar_context: dict | None = None,
+    provider: Literal["google", "microsoft"] = "google",
+    message: str = "",
+    search_events=None,
+) -> dict:
+    """Resolve which existing event an action targets. The single entry point.
+
+    ``action`` is a coarse verb ("cancel", "delete", "update", "reschedule",
+    "add_attendees", …) used only to phrase the selection prompt. ``search_events``
+    is an injectable ``(user, collected, now) -> list[event]`` used when a search
+    is needed (defaults to the shared calendar search); tests pass a fake.
+
+    Returns a dict whose ``status`` is one of :data:`RESOLVED`, :data:`SELECTION`,
+    or :data:`NONE`. Never raises for "not found" — that is the ``NONE`` outcome.
+    """
+    collected = collected or {}
+    # NB: preserve the caller's dict identity (do not `or {}`) — an *empty* context
+    # is the common first-turn case, and the engine writes conversation memory
+    # into this dict in place for the caller to persist in the chat state.
+    if calendar_context is None:
+        calendar_context = {}
+
+    # 0. Already resolved: the frontend tapped a card and sent back its event_id,
+    #    or an id was carried in. Short-circuit — never search or re-ask.
+    if collected.get("event_id"):
+        remember_event(calendar_context, "last_selected_event", {
+            "id": collected["event_id"],
+            "summary": collected.get("title"),
+            "calendar_id": collected.get("calendar_id"),
+        })
+        return _resolved(collected, collected.get("calendar_id"))
+
+    title = (collected.get("title") or "").strip()
+
+    # 1. STEP 1 — conversation context. A purely contextual reference ("it",
+    #    "that meeting", or no name at all) resolves from memory when exactly one
+    #    event is referenced. Never ask again.
+    if references_context(message, title):
+        remembered = single_referenced_event(calendar_context)
+        if remembered is not None:
+            remember_event(calendar_context, "last_selected_event", remembered)
+            return _resolved(remembered)
+
+    # A named event might already be the one we just touched — resolve from memory
+    # without a round-trip when the remembered event's title matches.
+    if title:
+        remembered = single_referenced_event(calendar_context)
+        if remembered is not None:
+            summary = (remembered.get("summary") or "").strip().lower()
+            if summary and title.lower() in (summary, *summary.split(" — ")):
+                remember_event(calendar_context, "last_selected_event", remembered)
+                return _resolved(remembered)
+
+    # 2. STEP 2 — search the calendar for the identifiers the user gave.
+    if search_events is None:
+        from app.automation import calendar_flow
+        search_events = lambda u, c, n: calendar_flow.search_events_for_resolution(
+            u, provider, c, n,
+        )
+    events = search_events(user, collected, now) or []
+    remember_search_results(calendar_context, events)
+
+    matches = _rank_matches(events, title)
+    # The connector already narrows server-side by the query, and the local
+    # extractor often leaves the verb in the title ("Move testing talo"), so a
+    # lone survivor is the intended event even when the string doesn't match.
+    if not matches and len(events) == 1:
+        matches = list(events)
+
+    if len(matches) == 1:
+        remember_event(calendar_context, "last_selected_event", matches[0])
+        return _resolved(matches[0])
+
+    if len(matches) > 1:
+        return {"status": SELECTION, "selection": build_event_selection(action, matches)}
+
+    if not events:
+        return {"status": NONE, "message": _no_match_message(title)}
+    # Nothing matched the title, but the calendar has events — let the user pick.
+    return {"status": SELECTION, "selection": build_event_selection(action, events[:8])}
+
+
+def _rank_matches(events: list[dict], title: str) -> list[dict]:
+    """Events matching ``title``: exact first, then substring; all when untitled."""
+    if not events:
+        return []
+    if not title:
+        return list(events[:8])
+    low = title.lower()
+    exact = [e for e in events if (e.get("summary") or e.get("title") or "").lower() == low]
+    if exact:
+        return exact
+    partial = [e for e in events if low in (e.get("summary") or e.get("title") or "").lower()]
+    return partial
+
+
+def _no_match_message(title: str) -> str:
+    if title:
+        return (
+            f'I couldn\'t find any event matching "{title}". '
+            "Want me to search again, or create a new event instead?"
+        )
+    return (
+        "I couldn't find any event matching your request. "
+        "Want me to search again, or create a new event instead?"
+    )

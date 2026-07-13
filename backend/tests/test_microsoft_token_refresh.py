@@ -111,12 +111,15 @@ def test_access_token_is_cached_between_calls(app, ms_account, monkeypatch):
 
 
 def test_a_nearly_expired_cached_token_is_refreshed(app, ms_account, monkeypatch):
+    """A token stored in Mongo that's within the safety buffer of expiring
+    must trigger a real refresh, not be handed back as still-good."""
     from app.integrations.microsoft import auth as ms_auth
     monkeypatch.setattr(ms_auth, "refresh_access_token",
                         lambda rt: {"access_token": "fresh", "expires_in": 3600})
 
-    with token_manager._cache_lock:
-        token_manager._access_cache[str(ms_account.id)] = ("stale", utcnow() + timedelta(seconds=5))
+    ms_account.encrypted_access_token = crypto.encrypt("stale")
+    ms_account.token_expiry = utcnow() + timedelta(seconds=5)
+    ms_account.save()
 
     assert token_manager.get_access_token(ms_account) == "fresh"
 

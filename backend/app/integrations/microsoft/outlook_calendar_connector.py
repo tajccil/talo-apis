@@ -12,6 +12,8 @@ Teams online meeting -- the Graph equivalent of a Google Meet link.
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from app.integrations.core import permission_policy as pp
 from app.integrations.core.base_connector import READ, WRITE, BaseConnector
 from app.integrations.core.permission_policy import IntegrationError
@@ -61,10 +63,70 @@ def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
         body["attendees"] = [
             {"emailAddress": {"address": e}, "type": "required"} for e in params["attendees"]
         ]
+    if params.get("recurrence"):
+        body["recurrence"] = _build_recurrence(params["recurrence"], params.get("start"))
+    if params.get("reminder_minutes") is not None:
+        minutes = int(params["reminder_minutes"])
+        body["isReminderOn"] = minutes > 0
+        if minutes > 0:
+            body["reminderMinutesBeforeStart"] = minutes
     if online_meeting:
         body["isOnlineMeeting"] = True
         body["onlineMeetingProvider"] = "teamsForBusiness"
     return body
+
+
+_RECURRENCE_PATTERN_TYPES = {
+    "daily": "daily",
+    "weekly": "weekly",
+    "monthly": "absoluteMonthly",
+    "yearly": "absoluteYearly",
+}
+
+
+def _weekday_name(start_iso: str) -> str | None:
+    try:
+        return datetime.fromisoformat(start_iso).strftime("%A").lower()
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_recurrence(rec: dict, start_iso: str | None) -> dict:
+    """Map the provider-agnostic compiled recurrence shape to Graph's
+    ``recurrence.pattern``/``recurrence.range`` event property."""
+    freq = rec.get("freq")
+    pattern_type = _RECURRENCE_PATTERN_TYPES.get(freq)
+    if not pattern_type:
+        raise IntegrationError(f"Unsupported recurrence frequency '{freq}'.")
+
+    pattern: dict = {"type": pattern_type, "interval": int(rec.get("interval") or 1)}
+    if pattern_type == "weekly":
+        days = rec.get("days_of_week") or ([_weekday_name(start_iso)] if start_iso else [])
+        days = [d for d in days if d]
+        if not days:
+            raise IntegrationError("A weekly recurrence needs at least one day of the week.")
+        pattern["daysOfWeek"] = days
+    if pattern_type in ("absoluteMonthly", "absoluteYearly"):
+        day_of_month = rec.get("day_of_month")
+        if not day_of_month and start_iso:
+            day_of_month = int(start_iso[8:10])
+        if not day_of_month:
+            raise IntegrationError("A monthly/yearly recurrence needs a day of the month.")
+        pattern["dayOfMonth"] = int(day_of_month)
+        if pattern_type == "absoluteYearly":
+            pattern["month"] = int(start_iso[5:7]) if start_iso else 1
+
+    if not start_iso:
+        raise IntegrationError("A recurring event needs a start date.")
+    range_start = start_iso[:10]
+    end = rec.get("end") or {"type": "never"}
+    if end.get("type") == "after":
+        range_ = {"type": "numbered", "startDate": range_start, "numberOfOccurrences": int(end["count"])}
+    elif end.get("type") == "on_date":
+        range_ = {"type": "endDate", "startDate": range_start, "endDate": end["date"]}
+    else:
+        range_ = {"type": "noEnd", "startDate": range_start}
+    return {"pattern": pattern, "range": range_}
 
 
 class OutlookCalendarConnector(MicrosoftConnector):
@@ -85,21 +147,26 @@ class OutlookCalendarConnector(MicrosoftConnector):
         {"name": "create_event", "mode": WRITE,
          "description": "Create an Outlook calendar event. Requires approval.",
          "params": {"title": "string", "start": "ISO8601", "end": "ISO8601",
-                    "timezone": "IANA", "location": "string", "description": "string",
-                    "attendees": "[email]"}},
+                    "timezone": "IANA, per-event", "location": "string", "description": "string",
+                    "attendees": "[email]", "recurrence": "dict (freq/interval/days_of_week/day_of_month/end)",
+                    "reminder_minutes": "int (0 = off)"}},
         {"name": "create_meeting", "mode": WRITE,
          "description": "Create an Outlook event with a Microsoft Teams online meeting. Requires approval.",
          "params": {"title": "string", "start": "ISO8601", "end": "ISO8601",
-                    "timezone": "IANA", "location": "string", "description": "string",
-                    "attendees": "[email]"}},
+                    "timezone": "IANA, per-event", "location": "string", "description": "string",
+                    "attendees": "[email]", "recurrence": "dict (freq/interval/days_of_week/day_of_month/end)",
+                    "reminder_minutes": "int (0 = off)"}},
         {"name": "update_event", "mode": WRITE,
-         "description": "Update an existing Outlook event. Requires approval.",
+         "description": "Update an existing Outlook event (whole series, if recurring). Requires approval.",
          "params": {"event_id": "string", "title": "string", "start": "ISO8601",
-                    "end": "ISO8601", "timezone": "IANA", "location": "string",
-                    "description": "string"}},
+                    "end": "ISO8601", "timezone": "IANA, per-event", "location": "string",
+                    "description": "string", "recurrence": "dict", "reminder_minutes": "int (0 = off)"}},
         {"name": "cancel_event", "mode": WRITE,
-         "description": "Cancel/delete an Outlook event. Requires approval.",
+         "description": "Cancel/delete an Outlook event (whole series, if recurring). Requires approval.",
          "params": {"event_id": "string"}},
+        {"name": "get_schedule", "mode": READ,
+         "description": "Free/busy lookup for the signed-in organizer (or given schedules).",
+         "params": {"start": "ISO8601", "end": "ISO8601", "timezone": "IANA", "schedules": "[email] (optional)"}},
     ]
 
     # --- reads ---
@@ -112,20 +179,69 @@ class OutlookCalendarConnector(MicrosoftConnector):
         events = graph.list_events(account, start, end)
         return {"events": events, "count": len(events)}
 
+    def read_get_schedule(self, params: dict) -> dict:
+        start = params.get("start") or params.get("time_min")
+        end = params.get("end") or params.get("time_max")
+        if not (start and end):
+            raise IntegrationError("'start' and 'end' are required.")
+        schedules = params.get("schedules") or [self._organizer_email()]
+        tz = params.get("timezone") or "UTC"
+        body = {
+            "schedules": schedules,
+            "startTime": {"dateTime": start, "timeZone": tz},
+            "endTime": {"dateTime": end, "timeZone": tz},
+            "availabilityViewInterval": 30,
+        }
+        resp = self._graph().post("/me/calendar/getSchedule", json=body)
+        busy: dict = {}
+        for sched in resp.get("value", []):
+            items = sched.get("scheduleItems") or []
+            busy[sched.get("scheduleId")] = [
+                {"start": it.get("start", {}).get("dateTime"), "end": it.get("end", {}).get("dateTime"),
+                 "status": it.get("status")}
+                for it in items if it.get("status") in ("busy", "tentative", "oof")
+            ]
+        return {"time_min": start, "time_max": end, "busy": busy}
+
+    def _organizer_email(self) -> str:
+        profile = self._graph().get("/me", params={"$select": "mail,userPrincipalName"})
+        email = profile.get("mail") or profile.get("userPrincipalName")
+        if not email:
+            raise IntegrationError("Could not resolve your Microsoft account email for a free/busy check.")
+        return email
+
+    def _conflict_warnings(self, params: dict) -> list[dict]:
+        """Non-blocking: a failed free/busy lookup must never stop scheduling."""
+        start, end = params.get("start"), params.get("end")
+        if not (start and end):
+            return []
+        try:
+            schedule = self.read_get_schedule({"start": start, "end": end, "timezone": params.get("timezone")})
+        except Exception:  # noqa: BLE001 - best-effort; a broken conflict check must never block scheduling
+            return []
+        conflicts = []
+        for busy_list in schedule.get("busy", {}).values():
+            for busy in busy_list:
+                b_start, b_end = busy.get("start"), busy.get("end")
+                if b_start and b_end and b_start < end and start < b_end:
+                    conflicts.append(busy)
+        return conflicts
+
     # --- write previews ---
     def preview_create_event(self, params: dict) -> dict:
-        return {"summary": "Create an Outlook calendar event", **_summary_fields(params)}
+        return {"summary": "Create an Outlook calendar event",
+                "conflicts": self._conflict_warnings(params), **_summary_fields(params)}
 
     def preview_create_meeting(self, params: dict) -> dict:
         return {"summary": "Create an Outlook event with a Teams meeting",
                 "online_meeting": "A Microsoft Teams join link will be added.",
-                **_summary_fields(params)}
+                "conflicts": self._conflict_warnings(params), **_summary_fields(params)}
 
     def preview_update_event(self, params: dict) -> dict:
         if not params.get("event_id"):
             raise IntegrationError("'event_id' is required.")
         return {"summary": "Update an Outlook calendar event", "event_id": params["event_id"],
-                **_summary_fields(params)}
+                "conflicts": self._conflict_warnings(params), **_summary_fields(params)}
 
     def preview_cancel_event(self, params: dict) -> dict:
         if not params.get("event_id"):
@@ -196,4 +312,6 @@ def _summary_fields(params: dict) -> dict:
         "end": params.get("end"),
         "location": params.get("location"),
         "attendees": params.get("attendees"),
+        "recurrence": params.get("recurrence"),
+        "reminder_minutes": params.get("reminder_minutes"),
     }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
+import logging
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
@@ -24,6 +25,8 @@ from app.integrations.core import permission_policy as pp
 
 READ = "read"
 WRITE = "write"
+
+log = logging.getLogger(__name__)
 
 
 class BaseConnector(ABC):
@@ -94,6 +97,19 @@ class BaseConnector(ABC):
         account = pp.require_connected_service(self.user, self.service_key)
         return token_manager.get_access_token(account)
 
+    def _retry_with_fresh_token(self) -> bool:
+        """Invalidate this account's cached access token so a retry mints a new one.
+
+        A 401 means the provider rejected the request before doing anything, so
+        retrying once after forcing a fresh token is safe for reads and writes
+        alike. Returns False (no retry) if there's no account to invalidate.
+        """
+        account = self.account()
+        if account is None:
+            return False
+        token_manager.invalidate_access_token(account)
+        return True
+
     # --- action dispatch ---
     def _capabilities_index(self) -> dict:
         return {cap["name"]: cap for cap in self.CAPABILITIES}
@@ -116,6 +132,15 @@ class BaseConnector(ABC):
         except pp.IntegrationError:
             raise
         except requests.exceptions.HTTPError as exc:
+            if getattr(exc.response, "status_code", None) == 401 and self._retry_with_fresh_token():
+                log.info("connector: retrying %s.%s after a 401", self.key, action)
+                try:
+                    result = self._handler(prefix, action)(params)
+                    log.info("connector: retry succeeded for %s.%s", self.key, action)
+                    return result
+                except requests.exceptions.HTTPError as retry_exc:
+                    log.warning("connector: retry failed for %s.%s", self.key, action)
+                    raise self._requests_http_error(retry_exc) from retry_exc
             # A response WAS received (4xx/5xx) — surface the provider's real
             # message instead of the generic "could not reach" (no response).
             raise self._requests_http_error(exc) from exc
@@ -256,10 +281,21 @@ class GoogleConnector(BaseConnector):
 
     def _run_handler(self, prefix: str, action: str, params: dict) -> dict:
         # googleapiclient raises HttpError, which the generic handler cannot know
-        # about. Everything else (requests, IntegrationError) is handled upstream.
+        # about. Everything else (requests, IntegrationError) is handled upstream,
+        # including the base class's own 401-retry for requests-based providers.
         try:
             return super()._run_handler(prefix, action, params)
         except HttpError as exc:
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            if status == 401 and self._retry_with_fresh_token():
+                log.info("connector: retrying %s.%s after a 401", self.key, action)
+                try:
+                    result = super()._run_handler(prefix, action, params)
+                    log.info("connector: retry succeeded for %s.%s", self.key, action)
+                    return result
+                except HttpError as retry_exc:
+                    log.warning("connector: retry failed for %s.%s", self.key, action)
+                    raise self._upstream_error(retry_exc) from retry_exc
             raise self._upstream_error(exc) from exc
 
     def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:

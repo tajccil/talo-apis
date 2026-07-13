@@ -8,6 +8,36 @@ import uuid
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
 
+_RRULE_FREQ = {"daily": "DAILY", "weekly": "WEEKLY", "monthly": "MONTHLY", "yearly": "YEARLY"}
+_RRULE_DAY = {
+    "monday": "MO", "tuesday": "TU", "wednesday": "WE", "thursday": "TH",
+    "friday": "FR", "saturday": "SA", "sunday": "SU",
+}
+
+
+def _rrule_from_recurrence(recurrence: dict) -> str | None:
+    """A provider-agnostic recurrence dict (see intent_schemas._compile_recurrence)
+    -> an RFC 5545 RRULE string for Google Calendar's ``event["recurrence"]``."""
+    freq = _RRULE_FREQ.get((recurrence or {}).get("freq"))
+    if not freq:
+        return None
+    parts = [f"FREQ={freq}"]
+    interval = recurrence.get("interval") or 1
+    if interval and int(interval) > 1:
+        parts.append(f"INTERVAL={int(interval)}")
+    if freq == "WEEKLY" and recurrence.get("days_of_week"):
+        days = [_RRULE_DAY[d] for d in recurrence["days_of_week"] if d in _RRULE_DAY]
+        if days:
+            parts.append("BYDAY=" + ",".join(days))
+    if freq == "MONTHLY" and recurrence.get("day_of_month"):
+        parts.append(f"BYMONTHDAY={int(recurrence['day_of_month'])}")
+    end = recurrence.get("end") or {}
+    if end.get("type") == "after" and end.get("count"):
+        parts.append(f"COUNT={int(end['count'])}")
+    elif end.get("type") == "on_date" and end.get("date"):
+        parts.append(f"UNTIL={str(end['date']).replace('-', '')}T235959Z")
+    return "RRULE:" + ";".join(parts)
+
 
 class CalendarConnector(GoogleConnector):
     key = "calendar"
@@ -29,11 +59,13 @@ class CalendarConnector(GoogleConnector):
          "description": "Create a calendar event (optionally with a Meet link). Requires approval.",
          "params": {"title": "string", "start": "ISO8601", "end": "ISO8601", "all_day_date": "YYYY-MM-DD",
                     "timezone": "IANA", "location": "string", "description": "string",
-                    "attendees": "[email]", "add_meet": "bool", "calendar_id": "string=primary"}},
+                    "attendees": "[email]", "add_meet": "bool", "calendar_id": "string=primary",
+                    "recurrence": "object", "reminder_minutes": "int"}},
         {"name": "update_event", "mode": WRITE,
          "description": "Update an existing event. Requires approval.",
          "params": {"event_id": "string", "calendar_id": "string=primary", "title": "string",
-                    "start": "ISO8601", "end": "ISO8601", "location": "string", "description": "string"}},
+                    "start": "ISO8601", "end": "ISO8601", "location": "string", "description": "string",
+                    "recurrence": "object", "reminder_minutes": "int"}},
         {"name": "cancel_event", "mode": WRITE,
          "description": "Cancel/delete an event. Requires approval.",
          "params": {"event_id": "string", "calendar_id": "string=primary"}},
@@ -58,6 +90,15 @@ class CalendarConnector(GoogleConnector):
                 body["end"] = {"dateTime": params["end"], **({"timeZone": tz} if tz else {})}
         if params.get("attendees"):
             body["attendees"] = [{"email": e} for e in params["attendees"]]
+        if params.get("recurrence"):
+            rrule = _rrule_from_recurrence(params["recurrence"])
+            if rrule:
+                body["recurrence"] = [rrule]
+        if params.get("reminder_minutes") is not None:
+            body["reminders"] = {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": int(params["reminder_minutes"])}],
+            }
         return body
 
     # --- reads ---
@@ -85,6 +126,8 @@ class CalendarConnector(GoogleConnector):
             "end": e.get("end"),
             "location": e.get("location"),
             "hangout_link": e.get("hangoutLink"),
+            "organizer": e.get("organizer"),
+            "attendees": e.get("attendees"),
         } for e in resp.get("items", [])]
         return {"events": events, "count": len(events)}
 
@@ -100,10 +143,31 @@ class CalendarConnector(GoogleConnector):
         busy = {cid: cal.get("busy", []) for cid, cal in resp.get("calendars", {}).items()}
         return {"time_min": time_min, "time_max": time_max, "busy": busy}
 
+    def _conflict_warnings(self, params: dict) -> list[dict]:
+        """Non-blocking: a failed free/busy lookup must never stop scheduling."""
+        start, end = params.get("start"), params.get("end")
+        if not (start and end):
+            return []
+        try:
+            schedule = self.read_find_free_time({
+                "time_min": start, "time_max": end,
+                "calendar_ids": [params.get("calendar_id", "primary")],
+            })
+        except Exception:  # noqa: BLE001 - best-effort; a broken conflict check must never block scheduling
+            return []
+        conflicts = []
+        for busy_list in schedule.get("busy", {}).values():
+            for busy in busy_list:
+                b_start, b_end = busy.get("start"), busy.get("end")
+                if b_start and b_end and b_start < end and start < b_end:
+                    conflicts.append(busy)
+        return conflicts
+
     # --- write previews ---
     def preview_create_event(self, params: dict) -> dict:
         preview = {"summary": "Create calendar event", **self._build_event_body(params),
-                   "calendar_id": params.get("calendar_id", "primary")}
+                   "calendar_id": params.get("calendar_id", "primary"),
+                   "conflicts": self._conflict_warnings(params)}
         if params.get("add_meet"):
             preview["google_meet"] = "A Google Meet link will be added."
         return preview
@@ -112,6 +176,7 @@ class CalendarConnector(GoogleConnector):
         if not params.get("event_id"):
             raise IntegrationError("'event_id' is required.")
         return {"summary": "Update calendar event", "event_id": params["event_id"],
+                "conflicts": self._conflict_warnings(params),
                 "changes": self._build_event_body(params)}
 
     def preview_cancel_event(self, params: dict) -> dict:
