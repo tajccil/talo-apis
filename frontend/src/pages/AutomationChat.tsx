@@ -54,6 +54,17 @@ interface CollectResponse {
   ask?: string | null; // Gemini-phrased follow-up question (falls back to `questions`)
   payload?: Record<string, unknown>;
   state?: unknown;
+  // Set when the message referred to a file the user uploaded in this conversation.
+  referenced_attachment?: { attachment_id: string; filename?: string; content_type?: string } | null;
+}
+
+// An uploaded file, as returned by POST /api/chat/attachments.
+interface Attachment {
+  attachment_id: string;
+  filename?: string;
+  content_type?: string;
+  size_bytes?: number;
+  status?: string;
 }
 
 // A single bubble in the visible transcript. `flow` carries the backend turn for
@@ -222,8 +233,14 @@ export default function AutomationChat() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
+  // Attachments live on a chat conversation (created lazily on first upload) so
+  // the automation flow can resolve "the file/photo I uploaded" by conversation.
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState(false);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const spokenRef = useRef(-1); // index of the last assistant bubble read aloud
   // The single result bubble for the current automation. When the user re-prompts
@@ -301,6 +318,61 @@ export default function AutomationChat() {
     setFlow(null);
     setInput("");
     setBusy(false);
+    setConversationId(null);
+    setAttachments([]);
+    setUploading(false);
+  }
+
+  // Lazily create the backing conversation so uploads have something to hang off.
+  async function ensureConversation(): Promise<string> {
+    if (conversationId) return conversationId;
+    const convo = await api.post<{ conversation_id: string }>("/api/chat/conversations", {
+      title: "Automation",
+    });
+    setConversationId(convo.conversation_id);
+    return convo.conversation_id;
+  }
+
+  // Upload the chosen files (PDF/PNG/JPEG) and show each as a chip. Files are
+  // linked to this conversation so the assistant can reference "the file/photo
+  // I uploaded" in a later message.
+  async function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = ""; // let the user re-pick the same file later
+    if (!files.length || uploading) return;
+    setUploading(true);
+    try {
+      const cid = await ensureConversation();
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        form.append("conversation_id", cid);
+        try {
+          const att = await api.upload<Attachment>("/api/chat/attachments", form);
+          setAttachments((prev) => [...prev, att]);
+        } catch (err: any) {
+          push({
+            role: "assistant",
+            kind: "text",
+            tone: "warn",
+            text: err?.payload?.message || `Couldn't upload ${file.name}.`,
+          });
+        }
+      }
+    } catch (err: any) {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "err",
+        text: err?.payload?.message || "Couldn't start an upload. Please try again.",
+      });
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function removeAttachment(id: string) {
+    setAttachments((prev) => prev.filter((a) => a.attachment_id !== id));
   }
 
   // Append the result, or — when refining an already-run automation — replace the
@@ -332,6 +404,7 @@ export default function AutomationChat() {
       api.post<CollectResponse>("/api/automation/collect", {
         message: text,
         state: carryState,
+        conversation_id: conversationId ?? undefined,
         user_location: loc ? { lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy } : undefined,
       });
 
@@ -363,7 +436,15 @@ export default function AutomationChat() {
         // friendly reply — so render it as a normal bubble, not a warning.
         setFlow(null);
         activeResultRef.current = null;
-        push({ role: "assistant", kind: "text", text: data.message || "I couldn't match that to an automation." });
+        // If the message pointed at an uploaded file but nothing could act on it,
+        // be honest that files are stored but their contents can't be read yet
+        // (image/PDF understanding isn't built) — clearer than the generic line.
+        const ref = data.referenced_attachment;
+        const text =
+          ref && data.reply === "offtopic"
+            ? `I've saved your file (${ref.filename || "attachment"}) 📎 — but I can't read a file's contents yet, so I can't answer questions about what's inside it. I can still add calendar events, set up meetings, send emails, check your schedule, and manage tasks and contacts.`
+            : data.message || "I couldn't match that to an automation.";
+        push({ role: "assistant", kind: "text", text });
         return;
       }
 
@@ -514,7 +595,54 @@ export default function AutomationChat() {
       </div>
 
       <div className="composer">
+        {attachments.length > 0 && (
+          <div className="attach-row">
+            {attachments.map((a) => (
+              <span key={a.attachment_id} className="attach-chip" title={a.filename}>
+                <span className="attach-icon" aria-hidden>
+                  {(a.content_type || "").startsWith("image/") ? "🖼️" : "📄"}
+                </span>
+                <span className="attach-name">{a.filename || "file"}</span>
+                <button
+                  type="button"
+                  className="attach-x"
+                  aria-label={`Remove ${a.filename || "file"}`}
+                  onClick={() => removeAttachment(a.attachment_id)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="composer-col">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/pdf,image/png,image/jpeg"
+            multiple
+            hidden
+            onChange={onPickFiles}
+          />
+          <button
+            type="button"
+            className="attach"
+            aria-label="Attach a PDF or image"
+            title="Attach a PDF or image"
+            disabled={busy || uploading}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {uploading ? (
+              <span className="attach-spin" aria-hidden />
+            ) : (
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden>
+                <path
+                  fill="currentColor"
+                  d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5S13.5 3.62 13.5 5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v11.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z"
+                />
+              </svg>
+            )}
+          </button>
           <textarea
             ref={inputRef}
             className="auto-grow"

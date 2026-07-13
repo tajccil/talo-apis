@@ -219,3 +219,47 @@ On a rejected upload (`400`/`413`) **no file is written and no DB row is created
 - ✅ No auth → `401` (`test_attachment_upload_requires_auth`).
 
 Full suite: **90 passed** (`cd backend && venv/bin/python -m pytest -p no:warnings`).
+
+---
+
+## 7. Frontend wiring — attachment icon in the Automation composer (2026-07-13)
+
+The reference frontend previously had **no** attachment control on the Automation
+page (`/automation`); the composer was only a textarea + mic + send. The paperclip
+button is now wired so a file can be uploaded from that chat and referenced by the
+automation flow. Files: `frontend/src/pages/AutomationChat.tsx`,
+`frontend/src/api/client.ts` (new `api.upload` FormData helper), `frontend/src/styles.css`.
+
+**How it connects (3 calls, all cookie-authed via the same-origin `/api` proxy):**
+
+1. **Lazily create a conversation** the first time a file is attached — attachments
+   are conversation-scoped, so they need one to hang off:
+   ```
+   POST /api/chat/conversations   {"title":"Automation"}
+   → 201 {"conversation_id": "...", ...}
+   ```
+2. **Upload the file** (`multipart/form-data`, no JSON) with that `conversation_id`:
+   ```
+   POST /api/chat/attachments
+   form fields: file=<blob>, conversation_id=<id>
+   → 200 {"attachment_id","filename","content_type","status":"queued", ...}
+   ```
+   The UI shows each upload as a removable chip; unsupported types surface the
+   backend's `400 unsupported_file_type` message, oversize surfaces `413`.
+3. **Every automation message now passes `conversation_id`** so the collect flow can
+   resolve "the file / photo I uploaded":
+   ```
+   POST /api/automation/collect   {"message": "...", "conversation_id": "<id>", "state": ...}
+   → {..., "referenced_attachment": {"attachment_id","filename","content_type"}}
+   ```
+
+**Honest limitation surfaced in the UI.** When a message references an uploaded file
+but nothing can act on its *contents* (e.g. "what's in the image"), the collect flow
+still classifies it `offtopic` because **no vision/OCR capability exists yet**
+(that's `US-E8-API-1`). The frontend detects `referenced_attachment` on an `offtopic`
+reply and shows *"I've saved your file 📎 — but I can't read a file's contents yet…"*
+instead of the generic apology, so the upload never feels broken.
+
+> **Note:** this is the *reference* frontend; the production frontend (separate repo)
+> should wire the paperclip the same way using the three calls above. The
+> backend/API half is unchanged from §1–§5.

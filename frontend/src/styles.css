@@ -186,6 +186,33 @@ body {
 .mic.on { background: var(--danger); border-color: var(--danger); color: #fff; animation: micpulse 1.4s infinite; }
 @keyframes micpulse { 0% { box-shadow: 0 0 0 0 rgba(197,34,31,.45); } 70% { box-shadow: 0 0 0 10px rgba(197,34,31,0); } 100% { box-shadow: 0 0 0 0 rgba(197,34,31,0); } }
 
+/* Attach (file upload) button in the composer — matches the mic button. */
+.attach {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
+  border: 1px solid var(--line); background: #fff; color: var(--ink); display: grid; place-items: center;
+}
+.attach:hover:not(:disabled) { background: #f3f4f8; }
+.attach:disabled { opacity: .45; cursor: not-allowed; }
+.attach-spin {
+  width: 18px; height: 18px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--brand); animation: attachspin .7s linear infinite;
+}
+@keyframes attachspin { to { transform: rotate(360deg); } }
+
+/* Row of attached-file chips shown above the input. */
+.attach-row { max-width: 760px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  background: #f3f6fc; border: 1px solid #e1e9f7; border-radius: 999px; padding: 5px 6px 5px 12px; font-size: 13px;
+}
+.attach-icon { flex: 0 0 auto; }
+.attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-x {
+  flex: 0 0 auto; border: none; background: transparent; cursor: pointer; color: var(--muted);
+  width: 20px; height: 20px; border-radius: 50%; font-size: 16px; line-height: 1; display: grid; place-items: center;
+}
+.attach-x:hover { background: #e1e9f7; color: var(--ink); }
+
 /* Small icon-only button (e.g. read-aloud toggle in the chat topbar). */
 .icon-btn {
   flex: 0 0 auto; height: 38px; min-width: 38px; padding: 0 8px; border-radius: 10px; cursor: pointer;
