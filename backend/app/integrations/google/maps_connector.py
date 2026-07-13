@@ -67,7 +67,7 @@ class MapsConnector(GoogleConnector):
             raise MapsNotConfiguredError("GOOGLE_MAPS_API_KEY is not configured on the server.")
         return key
 
-    def validate_permissions(self) -> None:
+    def validate_permissions(self, action: str | None = None) -> None:
         self._api_key()
 
     def connection_status(self) -> dict:

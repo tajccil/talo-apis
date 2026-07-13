@@ -292,11 +292,16 @@ def approve():
     """Execute a previously-previewed write action after explicit user approval.
 
     Responds with a ``summary``: one plain-English sentence describing what was
-    done, so no client has to render the payload back at the user.
+    done, so no client has to render the payload back at the user. Also mirrors
+    ``/execute``'s ``chat_state`` enrichment: a write is exactly the case that
+    needs its pending intent cleared afterward (see
+    ``calendar_flow.enrich_execute_response`` — "no pending intent, the next
+    message starts fresh"), so this must compute it too, not just reads.
     """
     data = request.get_json(silent=True) or {}
     tool = data.get("tool")
     params = data.get("params") or {}
+    prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
     outcome = execution_policy.run(g.current_user, tool, params, confirmed=True)
@@ -305,6 +310,11 @@ def approve():
     )
     if summary:
         outcome["summary"] = summary
+    chat_state = calendar_flow.enrich_execute_response(
+        tool, params, outcome.get("result"), prior_state,
+    )
+    if chat_state:
+        outcome["chat_state"] = chat_state
     return jsonify(outcome)
 
 

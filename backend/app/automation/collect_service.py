@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover
 from app.automation import (
     attachment_qa,
     calendar_flow,
+    chat_reply,
     conversation_context,
     event_resolution,
     gmail_query,
@@ -30,9 +31,9 @@ from app.automation import (
 )
 from app.integrations.core import permission_policy as pp
 from app.integrations.core import scope_registry
-from app.models.chat_message import CONTENT_IMAGE, CONTENT_TEXT, ROLE_ASSISTANT, ROLE_USER, MessageContent
+from app.models.chat_message import CONTENT_TEXT, ROLE_ASSISTANT, MessageContent
 from app.models.conversation import Conversation
-from app.services import chat_message_service
+from app.services import chat_message_service, post_turn_service
 
 log = logging.getLogger(__name__)
 
@@ -714,7 +715,25 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
                 if answer:
                     return {"matched": False, "reply": "attachment_answer",
                             "message": answer, "referenced_attachment": referenced}
+
             chat = smalltalk.reply(message)
+            if chat["kind"] == "offtopic" and chat_reply.is_enabled(config):
+                # Give the model a real, memory-aware shot at this before the
+                # static refusal — the ONE call site where long-term memory /
+                # cross-conversation retrieval actually reaches Gemini (e.g.
+                # "we discussed OAuth yesterday" should pull that conversation
+                # in rather than getting a blanket "I can't help with that").
+                # Deterministic tool-routing above is untouched either way.
+                if on_chunk is not None:
+                    context_answer, retrieval_debug = chat_reply.stream_reply(
+                        config, user, conversation_id, message, on_chunk,
+                    )
+                else:
+                    context_answer, retrieval_debug = chat_reply.reply(config, user, conversation_id, message)
+                if context_answer:
+                    return {"matched": False, "reply": "context_reply", "message": context_answer,
+                            "referenced_attachment": referenced, **retrieval_debug}
+
             if on_chunk is not None:
                 # Smalltalk replies are static, pre-written strings — there is no
                 # Gemini call to stream, so "streaming" is simulated by chunking
@@ -889,26 +908,6 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
 
 # --- streaming chat endpoint (POST /api/automation/chat/stream) ----------
 
-def _persist_user_turn(user, convo: Conversation, message: str, attachment_ids: list | None) -> None:
-    """Best-effort: a persistence failure must never break the chat turn."""
-    try:
-        atts = conversation_context.attachment_objects_by_ids(user, attachment_ids)
-        contents = []
-        for att in atts:
-            if (att.content_type or "").startswith("image/"):
-                contents.append(MessageContent(
-                    type=CONTENT_IMAGE, attachment_id=str(att.id), mime_type=att.content_type,
-                ))
-        if message:
-            contents.append(MessageContent(type=CONTENT_TEXT, text=message))
-        chat_message_service.append_message(
-            user, convo, ROLE_USER, text=message, contents=contents,
-            attachment_ids=[str(a.id) for a in atts] or None,
-        )
-    except Exception:  # noqa: BLE001 — persistence is best-effort, never breaks the reply
-        log.exception("stream_reply: failed to persist the user's message")
-
-
 def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | None:
     """Best-effort persistence of the assistant's turn; returns the new message id.
 
@@ -917,17 +916,22 @@ def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | No
     ``/execute`` or ``/approve``, not an executed result — mirroring exactly what
     the frontend already renders for that reply shape. Everything else
     (``matched: False``: vision answers, smalltalk, clarifications) is stored as
-    plain ``kind="text"``.
+    plain ``kind="text"``. A ``context_reply`` (memory/retrieval-informed answer)
+    additionally has its ``retrieved_context``/``memory_used`` debug info stored
+    in ``result``, read back verbatim by the retrieval-transparency endpoint —
+    a recomputation later could disagree with what was actually used.
     """
     try:
         matched = bool(result.get("matched"))
         text = result.get("message") or result.get("ask") or ""
         kind = "collecting" if matched else "text"
         contents = [MessageContent(type=CONTENT_TEXT, text=text)] if text else []
+        retrieval_debug = {k: result[k] for k in ("retrieved_context", "memory_used") if k in result}
+        stored_result = result if matched else (retrieval_debug or None)
         message, _linked = chat_message_service.append_message(
             user, convo, ROLE_ASSISTANT, text=text, kind=kind,
             tool=(result.get("tool") if matched else None),
-            result=(result if matched else None),
+            result=stored_result,
             contents=contents,
         )
         return str(message.id)
@@ -952,18 +956,20 @@ def stream_reply(user, config, message: str, state: dict | None,
     side-channel to relay text as Gemini itself streams it back (a background
     thread runs the blocking ``collect()`` call and reports each delta through a
     queue, so this generator can ``yield`` them to the HTTP response as they
-    arrive rather than waiting for the whole reply to finish). Persists both
-    the user's and the assistant's message server-side once the turn resolves —
-    a deliberate, scoped departure from ``/collect``'s "the client persists"
-    contract, since streaming makes client-side reconstruction fragile and this
-    endpoint already has the resolved attachment/content data.
+    arrive rather than waiting for the whole reply to finish). Persists the
+    assistant's message server-side once the turn resolves — a deliberate,
+    scoped departure from ``/collect``'s "the client persists" contract, since
+    streaming makes client-side reconstruction of the final text fragile and
+    this endpoint already has the resolved content data. The USER's message is
+    left to the caller to persist (as it already does today via
+    ``POST /conversations/<id>/messages``, for every turn including ones that
+    end up routed through the separate task-orchestrator flow this endpoint
+    knows nothing about) — persisting it again here would create a duplicate
+    row for the same turn.
     """
     convo = None
     if conversation_id:
         convo = Conversation.objects(id=conversation_id, user_id=str(user.id)).first()
-
-    if convo is not None:
-        _persist_user_turn(user, convo, message, attachment_ids)
 
     q: queue.Queue = queue.Queue()
     holder: dict = {}
@@ -1012,3 +1018,12 @@ def stream_reply(user, config, message: str, state: dict | None,
     if convo is not None:
         assistant_message_id = _persist_assistant_turn(user, convo, result)
         yield "saved", {"assistant_message_id": assistant_message_id}
+
+        # Deferred, never blocking the reply: (re)summarize + re-embed this
+        # conversation and propose long-term-memory updates from this turn.
+        assistant_text = result.get("message") or result.get("ask") or ""
+        threading.Thread(
+            target=post_turn_service.run_post_turn_tasks,
+            args=(config, user, conversation_id, message, assistant_text),
+            daemon=True,
+        ).start()

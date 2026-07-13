@@ -108,6 +108,38 @@ def require_connected_service(user, service_key: str) -> ConnectedAccount | None
     return account
 
 
+def require_scopes(user, service_key: str, scopes: list[str]) -> ConnectedAccount | None:
+    """Like :func:`require_connected_service`, but checks a SPECIFIC scope
+    list rather than ``required_scopes_for``'s single "is this service
+    connected at all" scope.
+
+    ``required_scopes_for`` deliberately only requires the first scope in a
+    service's list (e.g. ``gmail.readonly``) so read-only usage isn't blocked
+    by write scopes the user never needed. That means a capability needing a
+    stronger scope (``gmail.send`` to actually send mail, not just read/draft)
+    must check for it explicitly before attempting the call — otherwise the
+    user sails through an entire slot-filling conversation only to have the
+    provider itself reject the request with a raw, unhelpful scope error.
+    """
+    svc = scope_registry.get_service(service_key)
+    if svc is None:
+        raise IntegrationError(f"Unknown service '{service_key}'.")
+    if not svc.requires_oauth or not scopes:
+        return None
+    account = get_connected_account(user, provider=svc.provider)
+    if not account or account.connection_status != CONNECTION_ACTIVE:
+        raise NotConnectedError(f"{svc.label} is not connected.", service=service_key)
+    if not account.has_scopes(scopes):
+        missing = [s for s in scopes if s not in set(account.granted_scopes or [])]
+        raise MissingScopeError(
+            f"{svc.label} is connected, but you haven't granted permission for this specific "
+            "action yet. Reconnect and approve the additional permission to continue.",
+            service=service_key,
+            missing=missing,
+        )
+    return account
+
+
 def ensure_owner(user, resource_user_id) -> None:
     """Raise if the resource does not belong to the current user."""
     if str(getattr(resource_user_id, "id", resource_user_id)) != str(user.id):

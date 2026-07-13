@@ -263,6 +263,12 @@ body {
 .chip:disabled { opacity: .55; cursor: not-allowed; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
 
+/* "Referenced: <past conversation>" chip under a memory/retrieval-informed
+   reply (see the retrievedContext field on a text bubble in AutomationChat.tsx). */
+.retrieved-context-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.retrieved-chip { padding: 4px 10px; font-size: 12px; background: #f3f4f8; }
+.retrieved-chip:hover { background: #e8f0fe; border-color: #d4e3fb; }
+
 /* Tap-to-pick which real event to cancel/update. Stacked vertically since a
    title + date/time reads longer than a one-word suggestion chip. */
 .event-picker { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
@@ -356,6 +362,38 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
 }
 .sidebar-item-del:hover { background: #e1e9f7; }
 .sidebar-overlay { display: none; }
+
+.sidebar-footer { flex: 0 0 auto; border-top: 1px solid var(--line); padding-top: 8px; }
+.sidebar-memory-btn {
+  width: 100%; text-align: left; padding: 8px 10px; border-radius: 10px; cursor: pointer;
+  border: none; background: transparent; font: inherit; font-size: 13px; color: var(--muted);
+}
+.sidebar-memory-btn:hover { background: #f3f4f8; color: var(--ink); }
+
+/* "What I remember" panel — same overlay idiom as the sidebar, opens over it. */
+.memory-panel {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 320px; max-width: 90vw; z-index: 40;
+  background: #fff; border-left: 1px solid var(--line); display: flex; flex-direction: column;
+  box-shadow: var(--shadow);
+}
+.memory-panel-header {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 16px; border-bottom: 1px solid var(--line); font-weight: 600;
+}
+.memory-panel-body { flex: 1 1 auto; overflow-y: auto; padding: 10px 16px; }
+.memory-row {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+  padding: 10px 0; border-bottom: 1px solid var(--line);
+}
+.memory-category {
+  display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted);
+}
+.memory-content { display: block; font-size: 14px; margin-top: 2px; }
+.memory-del {
+  flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%; border: none; background: transparent;
+  cursor: pointer; font-size: 13px;
+}
+.memory-del:hover { background: #f3f4f8; }
 
 /* --- Mobile-first: phones and small viewports --- */
 @media (max-width: 640px) {

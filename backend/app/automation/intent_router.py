@@ -61,8 +61,18 @@ _RULES = [
     (("book", "event"), "calendar_create_event"),
     (("set", "event"), "calendar_create_event"),
     (("schedule",), "calendar_create_event"),
-    (("email",), "gmail_search_messages"),
-    (("mail",), "gmail_search_messages"),
+    # Bare "email"/"mail" used to fire a Gmail search on ANY message merely
+    # containing the word (e.g. "email me the details", "check your mail
+    # later") -- require an actual inbox-check verb alongside it, so a tool
+    # only fires when the user explicitly wants to search/read email.
+    (("check", "email"), "gmail_search_messages"),
+    (("check", "mail"), "gmail_search_messages"),
+    (("search", "email"), "gmail_search_messages"),
+    (("search", "mail"), "gmail_search_messages"),
+    (("find", "email"), "gmail_search_messages"),
+    (("read", "email"), "gmail_search_messages"),
+    (("any", "email"), "gmail_search_messages"),
+    (("new", "email"), "gmail_search_messages"),
     (("create", "contact"), "contacts_create_contact"),
     (("contact",), "contacts_search_contacts"),
     (("free", "slot"), "calendar_find_free_time"),

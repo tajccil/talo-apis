@@ -161,6 +161,31 @@ def test_execute_write_returns_preview_then_approve(client, app, make_user, auth
     body2 = r2.get_json()
     assert body2["executed"] is True
     assert body2["result"]["event_id"] == "evt9"
+    # /approve must enrich its response with `chat_state` exactly like /execute
+    # does — a write is precisely the case whose pending intent must clear so
+    # the next unrelated message doesn't silently re-run this same action
+    # (see calendar_flow.enrich_execute_response: "no pending intent" after a
+    # create — only calendar_context/memory carries forward).
+    assert "chat_state" in body2
+    assert "intent" not in body2["chat_state"]
+    assert "collected" not in body2["chat_state"]
+    assert body2["chat_state"]["calendar_context"]["last_created_event"]["id"] == "evt9"
+
+    # The bug this guards against: carrying the ORIGINAL /collect `data.state`
+    # (still describing the now-executed create) into the next turn let a
+    # vague, unrelated follow-up that happens to re-match the same tool
+    # silently reuse the finished action's fields and re-create a duplicate
+    # event with no question asked. Carrying the corrected `chat_state`
+    # instead (what the frontend now does) must NOT reuse "Sync"/these times —
+    # a bare follow-up naming only a new time must come back incomplete,
+    # asking for a title, not silently re-completing.
+    r3 = client.post("/api/automation/collect",
+                     json={"message": "schedule it at 6", "state": body2["chat_state"]},
+                     headers=auth_headers(user))
+    body3 = r3.get_json()
+    assert body3["intent"] == "create_calendar_event"
+    assert body3.get("collected", {}).get("title") != "Sync"
+    assert body3["complete"] is False
 
 
 def test_approve_google_api_error_returns_json_not_500(client, app, make_user, auth_headers, connect_account, monkeypatch):

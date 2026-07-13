@@ -62,6 +62,18 @@ def load_recent_messages(user, conversation_id, limit=_HISTORY_LIMIT):
     return list(reversed(list(msgs)))
 
 
+def load_all_messages(user, conversation_id):
+    """Every message in the conversation, oldest-first, owner-scoped — used
+    for summarization, which needs the whole transcript rather than the
+    bounded recent-history window ``load_recent_messages`` provides for
+    per-turn prompt-building."""
+    if not conversation_id:
+        return []
+    return list(
+        ChatMessage.objects(conversation_id=conversation_id, user_id=str(user.id)).order_by("created_at")
+    )
+
+
 def build_history_text(messages) -> str:
     """A compact transcript string for an LLM prompt."""
     lines = []

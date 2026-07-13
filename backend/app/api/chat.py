@@ -252,6 +252,51 @@ def list_conversation_attachments(conversation_id):
     return jsonify({"attachments": [a.to_public_dict() for a in atts]}), 200
 
 
+@chat_bp.get("/conversations/<conversation_id>/summary")
+@login_required
+def get_conversation_summary(conversation_id):
+    """The conversation's rolling summary (key decisions/facts/topics/entities),
+    generated in the background after each turn — useful for a "conversation
+    details" panel. 404 if none has been generated yet (e.g. a brand-new or
+    very short conversation)."""
+    if _owned_conversation(conversation_id) is None:
+        return _err("not_found", "Conversation not found.", 404)
+    from app.models.conversation_summary import ConversationSummary
+
+    summary = ConversationSummary.objects(conversation_id=conversation_id).first()
+    if summary is None:
+        return _err("not_found", "No summary generated for this conversation yet.", 404)
+    return jsonify(summary.to_public_dict()), 200
+
+
+@chat_bp.get("/conversations/<conversation_id>/retrieval-debug")
+@login_required
+def get_retrieval_debug(conversation_id):
+    """Which past conversations (and memories) were actually used for the
+    most recent memory/retrieval-informed reply in this conversation — a
+    transparency surface so "the AI just remembers" isn't a black box. Reads
+    what was stored on the assistant message at generation time (see
+    ``collect_service._persist_assistant_turn``); never recomputed, since a
+    recomputation could disagree with what was actually used for that reply.
+    """
+    if _owned_conversation(conversation_id) is None:
+        return _err("not_found", "Conversation not found.", 404)
+    last = (
+        ChatMessage.objects(
+            conversation_id=conversation_id, role=ROLE_ASSISTANT, result__retrieved_context__exists=True,
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if last is None:
+        return jsonify({"retrieved_context": [], "memory_used": []}), 200
+    return jsonify({
+        "retrieved_context": (last.result or {}).get("retrieved_context", []),
+        "memory_used": (last.result or {}).get("memory_used", []),
+        "message_id": str(last.id),
+    }), 200
+
+
 @chat_bp.get("/conversations/<conversation_id>/messages")
 @login_required
 def list_messages(conversation_id):
