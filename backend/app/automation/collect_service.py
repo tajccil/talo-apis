@@ -19,6 +19,7 @@ from app.automation import (
     slot_filler,
     smalltalk,
     tool_registry,
+    vision,
 )
 from app.integrations.core import permission_policy as pp
 from app.integrations.core import scope_registry
@@ -405,13 +406,21 @@ def _resolve_here(schema, collected: dict, message: str, user_location: dict | N
 # Verbs/phrasings that mean "tell me what this file contains" — used only when a
 # file is attached to the turn, to keep a content question about the file from
 # falling through to an unrelated automation (e.g. mail search).
-_READ_VERB = re.compile(
+# A verb that means "tell me what this file is/contains".
+_CONTENT_VERB = re.compile(
     r"\b(read|describe|explain|summar(?:ise|ize)|translate|transcribe|caption|"
-    r"analys[ez]e?|interpret|decode)\b",
+    r"analys[ez]e?|interpret|decode|tell|identify|check)\b",
     re.I,
 )
+# Words that point at the attached file. "it/this/that" are weak (ambiguous), the
+# rest are strong (clearly the upload).
 _FILE_NOUN = re.compile(
     r"\b(it|this|that|image|images|photo|photos|picture|pic|file|files|pdf|"
+    r"doc|document|screenshot|attachment|scan)\b",
+    re.I,
+)
+_STRONG_FILE_NOUN = re.compile(
+    r"\b(this|that|image|images|photo|photos|picture|pic|file|files|pdf|"
     r"doc|document|screenshot|attachment|scan)\b",
     re.I,
 )
@@ -425,23 +434,32 @@ _WHAT_IS_THIS = re.compile(
     r"pic|file|pdf|doc|document|screenshot))\b",
     re.I,
 )
+# A question opener — "who is in this photo", "is this a receipt", "how much …".
+_QUESTION_LEAD = re.compile(
+    r"^\s*(what'?s?|who'?s?|where'?s?|when'?s?|why|how|which|is|are|does|do|can|could|tell)\b",
+    re.I,
+)
 
 
 def _is_attachment_content_question(message: str) -> bool:
     """True when the message asks about a file's *contents* (not an automation).
 
-    Deliberately narrow so it only fires for questions like "what is it saying",
-    "what's in the image", "read this", "describe the photo" — never for a real
-    command that merely happens to carry a file ("add a calendar event").
+    Meant to fire for "what is it saying", "what's in the image", "read this",
+    "describe the photo", "tell me about this", "who is in this picture" — but not
+    for a real command that merely happens to carry a file ("add a calendar
+    event", "send an email …"). Only consulted when a file is attached to the turn.
     """
     low = (message or "").strip()
     if not low:
         return False
-    if _READ_VERB.search(low) and _FILE_NOUN.search(low):
+    if _CONTENT_VERB.search(low) and _FILE_NOUN.search(low):
         return True
     if _WHAT_CONTENT.search(low):
         return True
     if _WHAT_IS_THIS.search(low):
+        return True
+    # A plain question that points at the upload ("is this a receipt?").
+    if _QUESTION_LEAD.search(low) and _STRONG_FILE_NOUN.search(low):
         return True
     return False
 
@@ -477,11 +495,20 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     # not by hint words. If the user attached a file and is asking about its
     # contents ("what is it saying", "read this"), answer about the file instead
     # of letting the vague question fall through to an unrelated tool like mail
-    # search. (Reading the contents itself is a later, separate capability.)
-    attached = conversation_context.attachments_by_ids(user, attachment_ids)
-    if attached:
-        referenced = attached[0]
-    if attached and _is_attachment_content_question(message):
+    # search.
+    attached_objs = conversation_context.attachment_objects_by_ids(user, attachment_ids)
+    if attached_objs:
+        referenced = attached_objs[0].to_public_dict()
+    if attached_objs and _is_attachment_content_question(message):
+        # Read the file with the multimodal model; fall back to an honest note if
+        # that isn't available or fails, so the turn never dead-ends.
+        row = attached_objs[0]
+        answer = None
+        if vision.is_enabled(config):
+            answer = vision.read_attachment(config, row.file_path, row.content_type, message)
+        if answer:
+            return {"matched": False, "reply": "attachment_answer",
+                    "message": answer, "referenced_attachment": referenced}
         return {"matched": False, "reply": "attachment_unreadable",
                 "message": _attachment_unreadable_message(referenced),
                 "referenced_attachment": referenced}

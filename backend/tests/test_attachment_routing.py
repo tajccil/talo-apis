@@ -50,6 +50,35 @@ def test_attached_file_does_not_hijack_an_explicit_command(app, make_user):
     assert result.get("reply") != "attachment_unreadable"
 
 
+def test_attached_content_question_uses_vision_answer(app, make_user, monkeypatch):
+    user = make_user()
+    aid = _attach(user)
+    # Pretend the multimodal model is available and reads the image.
+    monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
+    monkeypatch.setattr(
+        collect_service.vision, "read_attachment",
+        lambda cfg, path, ctype, q: "A photo of a golden retriever on a beach.",
+    )
+    result = collect_service.collect(
+        user, app.config, "tell me about this", state={}, attachment_ids=[aid],
+    )
+    assert result["matched"] is False
+    assert result["reply"] == "attachment_answer"
+    assert "golden retriever" in result["message"]
+    assert result["referenced_attachment"]["filename"] == "WhatsApp_Image.jpeg"
+
+
+def test_vision_failure_falls_back_to_honest_reply(app, make_user, monkeypatch):
+    user = make_user()
+    aid = _attach(user)
+    monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
+    monkeypatch.setattr(collect_service.vision, "read_attachment", lambda *a, **k: None)
+    result = collect_service.collect(
+        user, app.config, "what is in this image", state={}, attachment_ids=[aid],
+    )
+    assert result["reply"] == "attachment_unreadable"
+
+
 def test_content_question_without_attachment_is_not_the_attachment_reply(app, make_user):
     user = make_user()
     # No file attached to the turn → the short-circuit must not fire.
@@ -83,6 +112,11 @@ def test_unknown_attachment_id_is_ignored_not_500(app, make_user):
     "translate this",
     "what is this",
     "whats this",
+    "tell me about this",
+    "tell me about this image",
+    "who is in this photo",
+    "is this a receipt",
+    "identify this",
 ])
 def test_detects_attachment_content_questions(msg):
     assert _is_attachment_content_question(msg) is True

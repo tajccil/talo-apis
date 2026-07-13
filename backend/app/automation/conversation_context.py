@@ -70,8 +70,8 @@ def recent_attachments(user, conversation_id):
     )
 
 
-def attachments_by_ids(user, attachment_ids):
-    """Owner-scoped attachments for the given ids (files attached to this turn).
+def attachment_objects_by_ids(user, attachment_ids):
+    """Owner-scoped ``ChatAttachment`` rows for the given ids (this turn's files).
 
     The composer sends the ids of files it attached to the message, so the flow
     can act on the actual upload instead of guessing from hint words. Unknown or
@@ -88,8 +88,13 @@ def attachments_by_ids(user, attachment_ids):
         except ValidationError:  # not a valid ObjectId
             att = None
         if att is not None:
-            out.append(att.to_public_dict())
+            out.append(att)
     return out
+
+
+def attachments_by_ids(user, attachment_ids):
+    """Public dicts for :func:`attachment_objects_by_ids` (safe for API replies)."""
+    return [att.to_public_dict() for att in attachment_objects_by_ids(user, attachment_ids)]
 
 
 def resolve_referenced_attachment(message, user, conversation_id):

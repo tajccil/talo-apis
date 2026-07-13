@@ -255,16 +255,22 @@ automation flow. Files: `frontend/src/pages/AutomationChat.tsx`,
    → {..., "referenced_attachment": {"attachment_id","filename","content_type"}}
    ```
 
-**Content questions answer about the file, not an automation.** The composer sends
-the ids of files attached to a message as `attachment_ids` on `/api/automation/collect`.
-When a file is attached **and** the message asks about its contents ("what is it
-saying", "what's in the image", "read this", "describe the photo"), the collect flow
-short-circuits with `reply: "attachment_unreadable"` and an honest message — instead
-of letting the vague question fall through to an unrelated tool. (Before this, an
-attached image + "what it saying" was routed to **mail search** and returned emails.)
-A real command that merely carries a file ("add an event tomorrow at 4pm") is
-unaffected and still routes normally. Reading the file's contents itself is a later,
-separate capability — **no vision/OCR exists yet** (`US-E8-API-1`).
+**Content questions are answered by reading the file (Gemini vision).** The composer
+sends the ids of files attached to a message as `attachment_ids` on
+`/api/automation/collect`. When a file is attached **and** the message asks about its
+contents ("tell me about this", "what is it saying", "what's in the image", "read
+this", "who is in this photo"), the flow reads the actual file with Gemini's
+multimodal model (`app/automation/vision.py`) and returns the answer as
+`reply: "attachment_answer"`. Images and PDFs are both supported (sent inline,
+base64). If the model is unavailable or errors, it falls back to an honest
+`reply: "attachment_unreadable"` note — the turn never dead-ends. A real command that
+merely carries a file ("add an event tomorrow at 4pm") is unaffected and still routes
+normally. (Before this, an attached image + "what it saying" was routed to **mail
+search** and returned emails.)
+
+Verified live: an uploaded invoice image + "tell me about this" returned its invoice
+number, amount and due date. Needs the same `GEMINI_API_KEY` / `LLM_ASSIST_ENABLED`
+as the rest of the assist; timeout `LLM_VISION_TIMEOUT_SECONDS` (default 45s).
 
 > **Note:** this is the *reference* frontend; the production frontend (separate repo)
 > should wire the paperclip the same way using the three calls above. The
