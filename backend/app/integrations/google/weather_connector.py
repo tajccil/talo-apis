@@ -110,7 +110,7 @@ class WeatherConnector(GoogleConnector):
             )
         return key
 
-    def validate_permissions(self) -> None:
+    def validate_permissions(self, action: str | None = None) -> None:
         self._api_key()
 
     def connection_status(self) -> dict:

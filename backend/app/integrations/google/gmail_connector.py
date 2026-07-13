@@ -29,10 +29,16 @@ class GmailConnector(GoogleConnector):
          "params": {"message_id": "string"}},
         {"name": "create_draft", "mode": WRITE,
          "description": "Create a Gmail draft (does NOT send). Requires approval.",
-         "params": {"to": "string", "subject": "string", "body": "string"}},
+         "params": {"to": "string", "subject": "string", "body": "string"},
+         # Beyond the readonly scope that makes Gmail count as "connected" —
+         # a connection made before compose/send were requested, or with
+         # those boxes unchecked at consent, would otherwise only be caught
+         # by a raw provider 403 at execute time.
+         "scopes": ["https://www.googleapis.com/auth/gmail.compose"]},
         {"name": "send_message", "mode": WRITE,
          "description": "Send an email. Requires explicit approval.",
-         "params": {"to": "string", "subject": "string", "body": "string"}},
+         "params": {"to": "string", "subject": "string", "body": "string"},
+         "scopes": ["https://www.googleapis.com/auth/gmail.send"]},
     ]
 
     # --- helpers ---

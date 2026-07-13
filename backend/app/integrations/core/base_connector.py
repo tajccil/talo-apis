@@ -53,8 +53,21 @@ class BaseConnector(ABC):
     def account(self):
         return pp.get_connected_account(self.user, self.provider)
 
-    def validate_permissions(self) -> None:
+    def validate_permissions(self, action: str | None = None) -> None:
+        """Checks the service is connected. When ``action`` names a capability
+        that declares its own ``"scopes"`` (a stronger permission than the
+        service's baseline, e.g. Gmail's ``send_message`` needing
+        ``gmail.send`` on top of the readonly scope that makes the service
+        count as "connected" at all), that specific scope list is checked
+        too — so a missing elevated permission is caught here, before the
+        provider's own API call, rather than surfacing as a raw upstream 403.
+        """
         pp.require_connected_service(self.user, self.service_key)
+        if action is not None:
+            cap = self._capabilities_index().get(action)
+            scopes = cap.get("scopes") if cap else None
+            if scopes:
+                pp.require_scopes(self.user, self.service_key, scopes)
 
     def connect(self) -> dict:
         svc = scope_registry.get_service(self.service_key)
@@ -208,7 +221,7 @@ class BaseConnector(ABC):
         params = params or {}
         if self._capability(action)["mode"] != READ:
             raise pp.IntegrationError(f"Action '{action}' is not a read action.")
-        self.validate_permissions()
+        self.validate_permissions(action)
         result = self._run_handler("read", action, params)
         audit_service.record(
             user_id=self.user.id,
@@ -225,7 +238,7 @@ class BaseConnector(ABC):
         params = params or {}
         if self._capability(action)["mode"] != WRITE:
             raise pp.IntegrationError(f"Action '{action}' is not a write action.")
-        self.validate_permissions()
+        self.validate_permissions(action)
         preview = self._run_handler("preview", action, params)
         preview_meta = {"preview_fields": sorted(preview.keys())} if isinstance(preview, dict) else {"preview": "generated"}
         audit_service.record(
@@ -253,7 +266,7 @@ class BaseConnector(ABC):
             raise pp.ConfirmationRequiredError(
                 f"Action '{action}' requires explicit user confirmation before execution."
             )
-        self.validate_permissions()
+        self.validate_permissions(action)
         result = self._run_handler("execute", action, params)
         audit_service.record(
             user_id=self.user.id,
@@ -298,7 +311,7 @@ class GoogleConnector(BaseConnector):
                     raise self._upstream_error(retry_exc) from retry_exc
             raise self._upstream_error(exc) from exc
 
-    def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:
+    def _upstream_error(self, exc: HttpError) -> pp.IntegrationError:
         status = getattr(getattr(exc, "resp", None), "status", None)
         detail = None
         try:
@@ -310,6 +323,18 @@ class GoogleConnector(BaseConnector):
                     detail = error.get("message")
         except Exception:
             detail = None
+
+        # A safety net for any scope gap the per-action pre-flight check in
+        # `validate_permissions` didn't anticipate: Google's 403 for a missing
+        # OAuth scope always uses this exact wording, regardless of which API
+        # it's for. Translate it into an actionable "reconnect" message
+        # instead of leaking Google's raw error text to the user.
+        if status == 403 and detail and "insufficient authentication scopes" in detail.lower():
+            return pp.MissingScopeError(
+                f"{self.label} is connected, but you haven't granted the permission this action "
+                "needs yet. Please reconnect and approve the additional permission to continue.",
+                service=self.service_key,
+            )
 
         message = f"{self.label} returned an error"
         if status:
