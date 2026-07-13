@@ -70,6 +70,9 @@ def login_required(fn):
         g.current_user = user
         return fn(*args, **kwargs)
 
+    # Read by the OpenAPI generator to mark the operation as secured. `wraps`
+    # copies __dict__, so this survives any outer decorator that also wraps.
+    wrapper.__login_required__ = True
     return wrapper
 
 

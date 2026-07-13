@@ -2,7 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth/useAuth";
+import ChatSidebar from "../components/ChatSidebar";
 import { speak, stopSpeaking, ttsSupported, useDictation } from "../voice";
+import {
+  cachedLocation,
+  locationErrorMessage,
+  requestLocation,
+  type LocationError,
+  type UserLocation,
+} from "../geolocation";
 
 const EXAMPLES = [
   "What do I have on my calendar today?",
@@ -17,17 +25,13 @@ const GREETING =
   "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then run it " +
   "and show you what happened. Keep typing to refine the same request.";
 
+// Remember the automation conversation across reloads/restarts so uploaded files
+// (stored on the server) can be fetched back and shown again.
+const CONV_KEY = "automation_conversation_id";
+
 // Attachments: what the backend /api/chat/attachments endpoint accepts.
 const ATTACH_ACCEPT = "application/pdf,image/jpeg,image/png";
 const ATTACH_MAX_BYTES = 10 * 1024 * 1024; // mirror CHAT_ATTACHMENT_MAX_BYTES
-
-interface Attachment {
-  attachment_id: string;
-  filename: string | null;
-  content_type: string;
-  size_bytes: number;
-  status: string;
-}
 
 const humanSize = (bytes: number) =>
   bytes < 1024 ? `${bytes} B`
@@ -43,23 +47,25 @@ interface Question {
   suggestions?: string[];
 }
 
-// A conversation summary for the left sidebar (GET /api/chat/conversations).
-interface ConvSummary {
-  conversation_id: string;
-  title: string | null;
-  updated_at?: string | null;
-  message_count?: number;
+// One selectable event card in an `event_selection` disambiguation payload —
+// the shape the Event Resolution Engine (backend) emits when a cancel/update
+// matches several real calendar events and the user must pick one.
+interface EventCard {
+  event_id: string;
+  title: string;
+  date?: string;
+  time?: string;
+  organizer?: string | null;
+  attendees?: string[];
+  location?: string | null;
+  meeting_link?: string | null;
 }
 
-// A stored message when reopening a conversation (GET /api/chat/conversations/:id).
-interface StoredMessage {
-  message_id: string;
-  role: "user" | "assistant";
-  kind?: string | null;
-  text?: string | null;
-  tool?: string | null;
-  result?: unknown;
-  attachments?: Attachment[];
+interface EventSelection {
+  type: "event_selection";
+  action: string;
+  message: string;
+  events: EventCard[];
 }
 
 // One backend turn of the requirement-collection flow.
@@ -75,22 +81,79 @@ interface CollectResponse {
   mode?: "read" | "write";
   collected?: Record<string, unknown>;
   connected?: boolean;
+  connector?: string;
+  service_label?: string;
   complete?: boolean;
   missing_fields?: string[];
   questions?: Question[];
   ask?: string | null; // Gemini-phrased follow-up question (falls back to `questions`)
   payload?: Record<string, unknown>;
   state?: unknown;
+  // Present when a cancel/update matched several events: the tappable cards the
+  // user chooses from (rendered by CollectingCard, resolved via pickEvent).
+  event_selection?: EventSelection;
+  // Set when the message referred to a file the user uploaded in this conversation.
+  referenced_attachment?: { attachment_id: string; filename?: string; content_type?: string } | null;
+}
+
+// An uploaded file, as returned by POST /api/chat/attachments.
+interface Attachment {
+  attachment_id: string;
+  filename?: string;
+  content_type?: string;
+  size_bytes?: number;
+  status?: string;
+}
+
+// One task inside a multi-task orchestration run (POST /api/automation/orchestrate).
+interface OrchTask {
+  id: string;
+  summary: string;
+  tool: string | null;
+  depends_on: string[];
+  status: "pending" | "running" | "done" | "failed" | "skipped" | "awaiting_confirmation";
+  result?: unknown;
+  error?: string | null;
+  sensitive: boolean;
+}
+
+interface OrchRun {
+  run_id: string;
+  conversation_id: string | null;
+  message: string;
+  status: "planning" | "running" | "awaiting_confirmation" | "done";
+  tasks: OrchTask[];
 }
 
 // A single bubble in the visible transcript. `flow` carries the backend turn for
 // the collecting bubble; only the last bubble is actionable.
 type ChatMessage =
-  | { role: "user"; kind: "text"; text: string }
-  | { role: "user"; kind: "attachment"; attachment: Attachment }
+  | { role: "user"; kind: "text"; text: string; attachments?: Attachment[] }
   | { role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err" }
   | { role: "assistant"; kind: "collecting"; flow: CollectResponse }
-  | { role: "assistant"; kind: "result"; text: string; result?: unknown };
+  | { role: "assistant"; kind: "result"; text: string; result?: unknown }
+  | { role: "assistant"; kind: "progress"; runId: string; run: OrchRun };
+
+// A message dict as returned by GET /api/chat/conversations/:id/messages.
+interface StoredMessage {
+  role: "user" | "assistant";
+  kind?: string | null;
+  text?: string | null;
+  tool?: string | null;
+  result?: unknown;
+  attachments?: Attachment[];
+}
+
+// Map a persisted row back onto the render union, for history replay.
+function fromStored(m: StoredMessage): ChatMessage {
+  if (m.role === "user") {
+    return { role: "user", kind: "text", text: m.text || "", attachments: m.attachments?.length ? m.attachments : undefined };
+  }
+  if (m.kind === "result") {
+    return { role: "assistant", kind: "result", text: m.text || "", result: m.result ?? undefined };
+  }
+  return { role: "assistant", kind: "text", text: m.text || "" };
+}
 
 const prettyIntent = (intent?: string) =>
   (intent || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -247,6 +310,10 @@ function speakableText(m: ChatMessage): string {
       }
       return m.text;
     }
+    case "progress": {
+      const done = m.run.tasks.filter((t) => t.status === "done").length;
+      return `${done} of ${m.run.tasks.length} steps done.`;
+    }
   }
 }
 
@@ -258,120 +325,25 @@ export default function AutomationChat() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
-
-  // Conversation history (ChatGPT-style): the left sidebar lists past chats and
-  // the active one is persisted + reloaded via /api/chat/conversations.
-  const [conversations, setConversations] = useState<ConvSummary[]>([]);
+  // Attachments live on a chat conversation (created lazily on first upload) so
+  // the automation flow can resolve "the file/photo I uploaded" by conversation.
   const [conversationId, setConversationId] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Bumped whenever a conversation is created/renamed so the sidebar re-fetches.
+  const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const spokenRef = useRef(-1); // index of the last assistant bubble read aloud
   // The single result bubble for the current automation. When the user re-prompts
   // to refine, we drop this one and append the updated result so it "changes in
   // place" at the tail instead of stacking a new card each turn.
   const activeResultRef = useRef<ChatMessage | null>(null);
-  // Mirror of conversationId for use inside async handlers (avoids stale closures
-  // when a fresh conversation is created mid-send).
-  const conversationIdRef = useRef<string | null>(null);
 
   const push = (m: ChatMessage) => setMessages((prev) => [...prev, m]);
-
-  function setConvId(id: string | null) {
-    conversationIdRef.current = id;
-    setConversationId(id);
-  }
-
-  // --- conversation history helpers ---
-  async function loadConversations() {
-    try {
-      const data = await api.get<{ conversations: ConvSummary[] }>("/api/chat/conversations");
-      setConversations(data.conversations || []);
-    } catch {
-      /* sidebar is best-effort; ignore load failures */
-    }
-  }
-
-  // Return the active conversation id, creating one on first use.
-  async function ensureConversation(firstText?: string): Promise<string> {
-    if (conversationIdRef.current) return conversationIdRef.current;
-    const convo = await api.post<ConvSummary>(
-      "/api/chat/conversations",
-      firstText ? { title: firstText.slice(0, 80) } : {},
-    );
-    setConvId(convo.conversation_id);
-    return convo.conversation_id;
-  }
-
-  // Persist one rendered bubble so the conversation can be reopened later.
-  async function persistMessage(
-    convId: string,
-    body: {
-      role: "user" | "assistant";
-      kind?: string;
-      text?: string;
-      tool?: string;
-      result?: unknown;
-      attachment_ids?: string[];
-    },
-  ) {
-    try {
-      await api.post(`/api/chat/conversations/${convId}/messages`, body);
-    } catch {
-      /* persistence is best-effort; never block the chat on it */
-    }
-  }
-
-  // Rebuild the visible transcript from stored messages when reopening a chat.
-  function toUiMessages(stored: StoredMessage[]): ChatMessage[] {
-    const out: ChatMessage[] = [];
-    for (const m of stored) {
-      if (m.role === "user") {
-        for (const att of m.attachments || []) {
-          out.push({ role: "user", kind: "attachment", attachment: att });
-        }
-        if (m.text) out.push({ role: "user", kind: "text", text: m.text });
-      } else if (m.kind === "result") {
-        out.push({ role: "assistant", kind: "result", text: m.text || "Here's what I found.", result: m.result });
-      } else if (m.text) {
-        out.push({ role: "assistant", kind: "text", text: m.text });
-      }
-    }
-    return out;
-  }
-
-  async function openConversation(id: string) {
-    stopSpeaking();
-    dictation.stop();
-    try {
-      const data = await api.get<{ conversation: ConvSummary; messages: StoredMessage[] }>(
-        `/api/chat/conversations/${id}`,
-      );
-      const ui = toUiMessages(data.messages || []);
-      setConvId(id);
-      setFlow(null);
-      activeResultRef.current = null;
-      spokenRef.current = ui.length - 1; // don't read reloaded history aloud
-      setMessages(ui);
-      if (window.matchMedia("(max-width: 720px)").matches) setSidebarOpen(false);
-    } catch (e: any) {
-      push({ role: "assistant", kind: "text", tone: "err",
-             text: e?.payload?.message || "Couldn't open that conversation." });
-    }
-  }
-
-  async function deleteConversation(id: string, e: React.MouseEvent) {
-    e.stopPropagation(); // don't also open it
-    try {
-      await api.del(`/api/chat/conversations/${id}`);
-    } catch {
-      /* ignore */
-    }
-    if (conversationIdRef.current === id) newChat();
-    void loadConversations();
-  }
 
   // Speech-to-text: interim words stream into the composer so the user sees what
   // was heard, then the final transcript auto-sends — no need to tap send.
@@ -432,23 +404,171 @@ export default function AutomationChat() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, busy]);
 
+  // Restore the previous conversation's uploaded files on load: the files persist
+  // on the server (folder + DB), so after a reload or container restart we fetch
+  // them back and show the chips/thumbnails again.
+  useEffect(() => {
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem(CONV_KEY);
+    } catch {
+      stored = null;
+    }
+    if (!stored) return;
+    setConversationId(stored);
+    api
+      .get<{ attachments: Attachment[] }>(`/api/chat/conversations/${stored}/attachments`)
+      .then((data) => setAttachments(data.attachments || []))
+      .catch((err: any) => {
+        // The conversation no longer exists (e.g. it was deleted) — drop the stale id.
+        if (err?.status === 404) {
+          try {
+            localStorage.removeItem(CONV_KEY);
+          } catch {
+            /* ignore */
+          }
+          setConversationId(null);
+        }
+      });
+  }, []);
+
   function newChat() {
     stopSpeaking();
     dictation.stop();
     spokenRef.current = -1;
     activeResultRef.current = null;
-    setConvId(null); // next message starts a fresh conversation
     setMessages([]);
     setFlow(null);
     setInput("");
     setBusy(false);
+    setConversationId(null);
+    setAttachments([]);
+    setUploading(false);
+    setSidebarOpen(false);
+    // Start a fresh conversation next time; previously uploaded files stay stored
+    // on the server under the old conversation, they're just no longer shown here.
+    try {
+      localStorage.removeItem(CONV_KEY);
+    } catch {
+      /* ignore */
+    }
   }
 
-  // Load the conversation list once on mount so the sidebar is populated.
-  useEffect(() => {
-    void loadConversations();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // Load a past conversation's full history from the sidebar — replays every
+  // turn (including attachments and result cards) exactly as it was persisted.
+  async function loadConversation(id: string) {
+    if (id === conversationId) {
+      setSidebarOpen(false);
+      return;
+    }
+    stopSpeaking();
+    dictation.stop();
+    spokenRef.current = -1;
+    activeResultRef.current = null;
+    setFlow(null);
+    setInput("");
+    setAttachments([]);
+    setSidebarOpen(false);
+    try {
+      const data = await api.get<{ messages: StoredMessage[] }>(`/api/chat/conversations/${id}/messages`);
+      setMessages((data.messages || []).map(fromStored));
+      setConversationId(id);
+      try {
+        localStorage.setItem(CONV_KEY, id);
+      } catch {
+        /* ignore */
+      }
+    } catch (err: any) {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "err",
+        text: err?.payload?.message || "Couldn't load that conversation.",
+      });
+    }
+  }
+
+  // Lazily create the backing conversation so uploads have something to hang off,
+  // and remember it so a reload/restart can fetch the same files back. No title is
+  // sent — the backend derives one from the first user message, so the sidebar
+  // shows something meaningful instead of a generic label.
+  async function ensureConversation(): Promise<string> {
+    if (conversationId) return conversationId;
+    const convo = await api.post<{ conversation_id: string }>("/api/chat/conversations", {});
+    setConversationId(convo.conversation_id);
+    try {
+      localStorage.setItem(CONV_KEY, convo.conversation_id);
+    } catch {
+      // localStorage unavailable (private mode) — fine, just no cross-reload restore.
+    }
+    return convo.conversation_id;
+  }
+
+  // Upload the chosen files (PDF/PNG/JPEG) and show each as a chip. Files are
+  // linked to this conversation so the assistant can reference "the file/photo
+  // I uploaded" in a later message.
+  async function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = ""; // let the user re-pick the same file later
+    if (!files.length || uploading) return;
+
+    // Validate client-side against what the backend actually accepts, so a
+    // rejected file never even starts an upload request.
+    const accepted: File[] = [];
+    for (const file of files) {
+      if (!ATTACH_ACCEPT.split(",").includes(file.type)) {
+        push({ role: "assistant", kind: "text", tone: "warn",
+          text: `"${file.name}" isn't a supported file — only PDF, JPEG, and PNG can be attached.` });
+        continue;
+      }
+      if (file.size > ATTACH_MAX_BYTES) {
+        push({ role: "assistant", kind: "text", tone: "warn",
+          text: `"${file.name}" (${humanSize(file.size)}) is too large — the limit is ${humanSize(ATTACH_MAX_BYTES)}.` });
+        continue;
+      }
+      accepted.push(file);
+    }
+    if (!accepted.length) return;
+
+    setUploading(true);
+    try {
+      const cid = await ensureConversation();
+      for (const file of accepted) {
+        const form = new FormData();
+        form.append("file", file);
+        form.append("conversation_id", cid);
+        try {
+          const att = await api.upload<Attachment>("/api/chat/attachments", form);
+          setAttachments((prev) => [...prev, att]);
+        } catch (err: any) {
+          push({
+            role: "assistant",
+            kind: "text",
+            tone: "warn",
+            text: err?.payload?.message || `Couldn't upload ${file.name}.`,
+          });
+        }
+      }
+    } catch (err: any) {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "err",
+        text: err?.payload?.message || "Couldn't start an upload. Please try again.",
+      });
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  // Remove the chip AND delete the stored file/row, so it doesn't reappear when
+  // the conversation's attachments are restored on the next load.
+  function removeAttachment(id: string) {
+    setAttachments((prev) => prev.filter((a) => a.attachment_id !== id));
+    api.del(`/api/chat/attachments/${id}`).catch(() => {
+      /* best-effort: the chip is already gone from the UI */
+    });
+  }
 
   // Append the result, or — when refining an already-run automation — replace the
   // previous result bubble so a single, evolving result stays at the tail.
@@ -462,47 +582,184 @@ export default function AutomationChat() {
     });
   }
 
-  // Upload a file to /api/chat/attachments (multipart). Shows the file as a user
-  // bubble and the backend's stored-attachment metadata as an assistant reply.
-  async function onAttach(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = ""; // allow re-selecting the same file
-    if (!file || busy) return;
+  // Persist one turn to the conversation's durable history (best-effort: a
+  // failure here must never break the live chat, it only means this turn won't
+  // show up on reload/sidebar-replay and won't feed later context).
+  function persistMessage(
+    cid: string,
+    role: "user" | "assistant",
+    fields: { kind?: string; text?: string; tool?: string; result?: unknown; attachment_ids?: string[] },
+  ) {
+    api.post(`/api/chat/conversations/${cid}/messages`, { role, ...fields }).catch(() => {
+      /* best-effort */
+    });
+  }
 
-    if (!ATTACH_ACCEPT.split(",").includes(file.type)) {
-      push({ role: "assistant", kind: "text", tone: "warn",
-        text: "Only PDF, JPEG, and PNG files can be attached." });
-      return;
-    }
-    if (file.size > ATTACH_MAX_BYTES) {
-      push({ role: "assistant", kind: "text", tone: "warn",
-        text: `That file is too large — the limit is ${ATTACH_MAX_BYTES / (1024 * 1024)}MB.` });
-      return;
-    }
+  // Mutate the one "progress" bubble for this run in place — same replace-by-id
+  // idiom as commitResult, but keyed by runId since several runs could exist
+  // across a long conversation.
+  function updateRunBubble(run: OrchRun) {
+    setMessages((prev) => prev.map((m) => (m.role === "assistant" && m.kind === "progress" && m.runId === run.run_id ? { ...m, run } : m)));
+  }
 
+  // Advance a run by repeatedly polling /continue — no long-lived streamed
+  // connection (the backend runs a couple of sync workers; a single multi-step
+  // run tying one up for its whole duration would risk starving the app), just
+  // fast, cheap re-requests until the run settles or pauses for confirmation.
+  async function pollOrchestration(run: OrchRun) {
+    let current = run;
+    while (current.status !== "done" && current.status !== "awaiting_confirmation") {
+      await new Promise((r) => setTimeout(r, 500));
+      try {
+        current = await api.post<OrchRun>(`/api/automation/orchestrate/${current.run_id}/continue`, {});
+      } catch {
+        break; // best-effort: whatever completed stays visible, we just stop polling
+      }
+      updateRunBubble(current);
+    }
+  }
+
+  // Approve/decline one sensitive (delete/cancel/etc.) task that's paused a run.
+  async function confirmOrchTask(runId: string, taskId: string, approve: boolean) {
     setBusy(true);
     try {
-      const form = new FormData();
-      form.append("file", file);
-      const att = await api.postForm<Attachment>("/api/chat/attachments", form);
-      push({ role: "user", kind: "attachment", attachment: att });
-      const reply = `Got "${att.filename ?? file.name}" (${humanSize(att.size_bytes)}). Ask me anything about it — e.g. "what's in this?", "summarise it", or "what dates are in here?".`;
-      push({ role: "assistant", kind: "text", text: reply });
-      // Save the upload into the conversation so it reappears on reopen.
-      try {
-        const convId = await ensureConversation(att.filename ?? file.name);
-        await persistMessage(convId, { role: "user", attachment_ids: [att.attachment_id] });
-        void persistMessage(convId, { role: "assistant", kind: "text", text: reply });
-        void loadConversations();
-      } catch {
-        /* best-effort */
+      const next = await api.post<OrchRun>(`/api/automation/orchestrate/${runId}/confirm`, { task_id: taskId, approve });
+      updateRunBubble(next);
+      if (next.status !== "done") {
+        await pollOrchestration(next);
       }
-    } catch (err) {
-      const msg = (err as { payload?: { message?: string } })?.payload?.message
-        || "Upload failed. Please try again.";
-      push({ role: "assistant", kind: "text", tone: "err", text: msg });
+    } catch (err: any) {
+      push({
+        role: "assistant", kind: "text", tone: "err",
+        text: err?.payload?.message || "Couldn't update that task.",
+      });
     } finally {
       setBusy(false);
+    }
+  }
+
+  // Render one /collect response into the transcript. Shared by send() and
+  // pickEvent() so a typed turn and a tapped selection-card resume are handled
+  // identically: smalltalk/offtopic → plain bubble; still collecting (including
+  // an event_selection to disambiguate) → collecting card; complete → run it.
+  async function applyCollectResult(
+    data: CollectResponse,
+    cid: string | null,
+    prevFlow: CollectResponse | null,
+  ) {
+    if (!data.matched) {
+      // Not an automation: the backend classifies it as small talk (greeting,
+      // thanks, "what can you do") or an off-topic ask, and always returns a
+      // friendly reply — so render it as a normal bubble, not a warning.
+      setFlow(null);
+      activeResultRef.current = null;
+      // The backend already owns the wording here — including reading an
+      // attached file with Gemini vision when the message asks about one
+      // (reply: "attachment_answer"/"attachment_unreadable"/"attachment"), so
+      // the client just shows whatever message it sent back.
+      const text = data.message || "I couldn't match that to an automation.";
+      push({ role: "assistant", kind: "text", text });
+      if (cid) persistMessage(cid, "assistant", { kind: "text", text });
+      return;
+    }
+
+    if (!data.complete) {
+      setFlow(data);
+      push({ role: "assistant", kind: "collecting", flow: data });
+      if (cid) {
+        const ask = data.ask || data.message || (data.questions || []).map((q) => q.question).join(" ");
+        persistMessage(cid, "assistant", { kind: "text", text: ask });
+      }
+      return;
+    }
+
+    // Complete, but the service this maps to isn't connected yet.
+    if (data.connected === false) {
+      setFlow(data);
+      const service = data.service_label || "account";
+      const warnText = `This needs ${service} connected — open the Dashboard to connect it, then try again.`;
+      push({ role: "assistant", kind: "text", tone: "warn", text: warnText });
+      if (cid) persistMessage(cid, "assistant", { kind: "text", text: warnText });
+      return;
+    }
+
+    // Auto-run immediately: read via /execute, write via /approve.
+    setFlow(data);
+    // Replace the previous result in place only when this turn refines the SAME
+    // request; a new/different intent gets its own result bubble.
+    const refining = !!(
+      prevFlow && prevFlow.matched && prevFlow.complete && data.intent === prevFlow.intent
+    );
+    const isWrite = data.mode === "write";
+    const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
+    const outcome = await api.post<{ result?: unknown; summary?: string }>(path, {
+      tool: data.tool,
+      // Several intents share one tool (a reminder is a calendar event), so the
+      // backend needs the intent to describe what it did.
+      intent: data.intent,
+      params: data.payload,
+    });
+    // For reads, prefer a backend-provided plain-English summary (e.g. weather)
+    // as the spoken/headline line so the user never sees a raw JSON dump. For
+    // writes, prefer the backend's own summary (shared with every other client,
+    // e.g. the MCP server) and fall back to the local wording only if it's absent.
+    const readText = summaryFrom(outcome.result) || "Here's what I found.";
+    const resultText = isWrite ? outcome.summary || describeAction(data.intent, data.payload) : readText;
+    // Writes show only the plain-language line; reads show their data.
+    const resultData = isWrite ? undefined : outcome.result;
+    commitResult(
+      { role: "assistant", kind: "result", text: resultText, result: resultData },
+      refining,
+    );
+    if (cid) persistMessage(cid, "assistant", { kind: "result", text: resultText, tool: data.tool, result: resultData });
+  }
+
+  // The user tapped one of the event_selection cards. Resume the paused
+  // cancel/update by re-calling /collect with the chosen event_id injected into
+  // the carried state — the backend's resolution engine short-circuits straight
+  // to that exact event (no re-search, no re-asking which one).
+  async function pickEvent(option: EventCard) {
+    if (busy) return;
+    const prevFlow = flow;
+    const carryState = (prevFlow && prevFlow.matched ? prevFlow.state : null) as
+      | { collected?: Record<string, unknown> }
+      | null;
+    const nextState = {
+      ...(carryState || {}),
+      collected: { ...(carryState?.collected || {}), event_id: option.event_id },
+    };
+
+    const label = option.title + (option.time ? ` (${option.time})` : "");
+    push({ role: "user", kind: "text", text: `Selected: ${label}` });
+    setBusy(true);
+
+    let cid: string | null = null;
+    try {
+      cid = await ensureConversation();
+      persistMessage(cid, "user", { kind: "text", text: `Selected: ${label}` });
+    } catch {
+      /* best-effort: chat still works without persistence */
+    }
+
+    try {
+      // A non-empty message is required by /collect; the title is a natural,
+      // safe selection utterance (event_id in the state decides the target).
+      const data = await api.post<CollectResponse>("/api/automation/collect", {
+        message: option.title,
+        state: nextState,
+        conversation_id: cid ?? conversationId ?? undefined,
+      });
+      await applyCollectResult(data, cid, prevFlow);
+    } catch (e: any) {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "err",
+        text: e?.payload?.message || e?.message || "Something went wrong.",
+      });
+    } finally {
+      setBusy(false);
+      setSidebarRefreshKey((k) => k + 1);
     }
   }
 
@@ -515,97 +772,79 @@ export default function AutomationChat() {
 
     const prevFlow = flow;
     const carryState = prevFlow && prevFlow.matched ? prevFlow.state : null;
-    push({ role: "user", kind: "text", text });
+    const sentAttachments = attachments;
+    push({ role: "user", kind: "text", text, attachments: sentAttachments.length ? sentAttachments : undefined });
     setInput("");
+    setAttachments([]); // clear the composer row now that it's part of the sent bubble
     setBusy(true);
 
-    // Ensure a conversation exists so the turn is saved and its history feeds
-    // context; failure to create one must not block the chat.
-    let convId: string | null = null;
+    const attachmentIds = sentAttachments.map((a) => a.attachment_id);
+
+    // Every turn — even text-only — gets a backing conversation, so it shows up
+    // in the sidebar and later turns get real cross-turn context.
+    let cid: string | null = null;
     try {
-      convId = await ensureConversation(text);
-      void persistMessage(convId, { role: "user", kind: "text", text });
+      cid = await ensureConversation();
+      persistMessage(cid, "user", { kind: "text", text, attachment_ids: attachmentIds.length ? attachmentIds : undefined });
     } catch {
-      convId = null;
+      /* best-effort: chat still works without persistence */
     }
 
+    // A message may name several distinct actions ("schedule a meeting, create
+    // a Teams link, and email the agenda"). Ask the orchestrator first; a
+    // single-task message gets {single_task: true} back and falls straight
+    // through to the existing collect() flow below, unchanged.
     try {
-      const data = await api.post<CollectResponse>("/api/automation/collect", {
+      const orch = await api.post<{ single_task?: boolean } & Partial<OrchRun>>(
+        "/api/automation/orchestrate",
+        { message: text, conversation_id: cid ?? conversationId ?? undefined },
+      );
+      if (!orch.single_task && orch.run_id) {
+        const run = orch as OrchRun;
+        push({ role: "assistant", kind: "progress", runId: run.run_id, run });
+        if (run.status !== "done") {
+          await pollOrchestration(run);
+        }
+        setBusy(false);
+        setSidebarRefreshKey((k) => k + 1);
+        return;
+      }
+    } catch {
+      /* best-effort: fall through to the single-task flow below */
+    }
+
+    const runCollect = (loc: UserLocation | null) =>
+      api.post<CollectResponse>("/api/automation/collect", {
         message: text,
         state: carryState,
-        conversation_id: convId, // per-conversation memory of previous turns
+        conversation_id: cid ?? conversationId ?? undefined,
+        attachment_ids: attachmentIds.length ? attachmentIds : undefined,
+        user_location: loc ? { lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy } : undefined,
       });
 
-      if (!data.matched) {
-        // Not an automation: the backend classifies it as small talk (greeting,
-        // thanks, "what can you do") or an off-topic ask, and always returns a
-        // friendly reply — so render it as a normal bubble, not a warning.
-        setFlow(null);
-        activeResultRef.current = null;
-        const reply = data.message || "I couldn't match that to an automation.";
-        push({ role: "assistant", kind: "text", text: reply });
-        if (convId) void persistMessage(convId, { role: "assistant", kind: "text", text: reply });
-        return;
+    try {
+      // Send a recent fix if we already have one; otherwise ask only when the
+      // backend says the query actually needs "here" (below).
+      let data = await runCollect(cachedLocation());
+
+      // The query referenced the user's location and we have none yet: trigger
+      // the browser permission prompt, then retry the same message with coords.
+      if (!data.matched && data.reply === "needs_location") {
+        try {
+          const loc = await requestLocation();
+          data = await runCollect(loc);
+        } catch (geoErr) {
+          push({
+            role: "assistant",
+            kind: "text",
+            tone: "warn",
+            text: locationErrorMessage(geoErr as LocationError),
+          });
+          return;
+        }
       }
 
-      if (!data.complete) {
-        setFlow(data);
-        push({ role: "assistant", kind: "collecting", flow: data });
-        const ask = data.ask || (data.questions || []).map((q) => q.question).join(" ");
-        if (convId && ask) void persistMessage(convId, { role: "assistant", kind: "text", text: ask });
-        return;
-      }
-
-      // Complete. A write needs a connected Google account before it can run.
-      if (data.connected === false) {
-        setFlow(data);
-        const warn = "This needs a connected Google account — open the Dashboard to connect it, then try again.";
-        push({ role: "assistant", kind: "text", tone: "warn", text: warn });
-        if (convId) void persistMessage(convId, { role: "assistant", kind: "text", text: warn });
-        return;
-      }
-
-      // Auto-run immediately: read via /execute, write via /approve.
-      setFlow(data);
-      // Replace the previous result in place only when this turn refines the SAME
-      // request; a new/different intent gets its own result bubble.
-      const refining = !!(
-        prevFlow && prevFlow.matched && prevFlow.complete && data.intent === prevFlow.intent
-      );
-      const isWrite = data.mode === "write";
-      const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
-      const outcome = await api.post<{ result?: unknown; summary?: string }>(path, {
-        tool: data.tool,
-        // Several intents share one tool (a reminder is a calendar event), so the
-        // backend needs the intent to describe what it did.
-        intent: data.intent,
-        params: data.payload,
-      });
-      // For reads, prefer a backend-provided plain-English summary (e.g. weather)
-      // as the spoken/headline line so the user never sees a raw JSON dump.
-      const readText = summaryFrom(outcome.result) || "Here's what I found.";
-      const resultText = isWrite
-        ? outcome.summary || describeAction(data.intent, data.payload)
-        : readText;
-      commitResult(
-        {
-          role: "assistant",
-          kind: "result",
-          text: resultText,
-          // Writes show only the plain-language line; reads show their data.
-          result: isWrite ? undefined : outcome.result,
-        },
-        refining,
-      );
-      if (convId) {
-        void persistMessage(convId, {
-          role: "assistant",
-          kind: "result",
-          text: resultText,
-          tool: data.tool,
-          result: isWrite ? undefined : (outcome.result as Record<string, unknown>),
-        });
-      }
+      await applyCollectResult(data, cid, prevFlow);
     } catch (e: any) {
       push({
         role: "assistant",
@@ -615,7 +854,7 @@ export default function AutomationChat() {
       });
     } finally {
       setBusy(false);
-      void loadConversations(); // refresh titles/order (first message titles the chat)
+      setSidebarRefreshKey((k) => k + 1);
     }
   }
 
@@ -629,58 +868,26 @@ export default function AutomationChat() {
   const lastIndex = messages.length - 1;
 
   return (
-    <div className={`chat-shell${sidebarOpen ? "" : " collapsed"}`}>
-      <aside className="chat-sidebar" aria-label="Conversation history">
-        <div className="sidebar-head">
-          <button className="btn sidebar-new" onClick={newChat} title="Start a new chat">
-            ＋ New chat
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Hide conversations"
-            title="Hide conversations"
-          >
-            «
-          </button>
-        </div>
-        <nav className="conv-list">
-          {conversations.length === 0 && <p className="conv-empty">No conversations yet.</p>}
-          {conversations.map((c) => (
-            <div
-              key={c.conversation_id}
-              className={`conv-item ${c.conversation_id === conversationId ? "active" : ""}`}
-              onClick={() => openConversation(c.conversation_id)}
-              role="button"
-              tabIndex={0}
-              title={c.title || "New conversation"}
-            >
-              <span className="conv-title">{c.title || "New conversation"}</span>
-              <button
-                className="conv-del"
-                aria-label="Delete conversation"
-                title="Delete"
-                onClick={(e) => deleteConversation(c.conversation_id, e)}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </nav>
-      </aside>
-
+    <div className="chat-layout">
+      <ChatSidebar
+        activeId={conversationId}
+        refreshKey={sidebarRefreshKey}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onSelect={loadConversation}
+        onNewChat={newChat}
+      />
       <div className="chat">
-        <div className="chat-topbar">
-          <button
-            className="icon-btn sidebar-toggle"
-            onClick={() => setSidebarOpen((o) => !o)}
-            aria-label="Toggle conversations"
-            aria-pressed={sidebarOpen}
-            title="Conversations"
-          >
-            ☰
-          </button>
-          <div className="brand">Google Automation Hub</div>
+      <div className="chat-topbar">
+        <button
+          className="icon-btn sidebar-toggle"
+          onClick={() => setSidebarOpen((v) => !v)}
+          aria-label="Toggle chat history"
+          title="Chat history"
+        >
+          ☰
+        </button>
+        <div className="brand">Google Automation Hub</div>
         <div className="row chat-actions">
           {ttsSupported && (
             <button
@@ -723,15 +930,27 @@ export default function AutomationChat() {
               return (
                 <div key={i} className="msg user">
                   <div className="bubble">
-                    {m.kind === "attachment" ? (
-                      <span className="attach-chip">
-                        <span className="attach-icon" aria-hidden>📎</span>
-                        <span className="attach-name">{m.attachment.filename ?? "attachment"}</span>
-                        <span className="attach-meta">{humanSize(m.attachment.size_bytes)}</span>
-                      </span>
-                    ) : (
-                      m.text
+                    {m.attachments && m.attachments.length > 0 && (
+                      <div className="msg-attachments">
+                        {m.attachments.map((a) =>
+                          (a.content_type || "").startsWith("image/") ? (
+                            <img
+                              key={a.attachment_id}
+                              className="msg-attach-img"
+                              src={`/api/chat/attachments/${a.attachment_id}/file`}
+                              alt={a.filename || "attached image"}
+                              loading="lazy"
+                            />
+                          ) : (
+                            <span key={a.attachment_id} className="msg-attach-file" title={a.filename}>
+                              <span aria-hidden>📄</span>
+                              <span className="msg-attach-name">{a.filename || "file"}</span>
+                            </span>
+                          ),
+                        )}
+                      </div>
                     )}
+                    {m.text && <div>{m.text}</div>}
                   </div>
                 </div>
               );
@@ -746,10 +965,14 @@ export default function AutomationChat() {
                   )}
 
                   {m.kind === "collecting" && (
-                    <CollectingCard flow={m.flow} active={isLast && !busy} onPick={send} />
+                    <CollectingCard flow={m.flow} active={isLast && !busy} onPick={send} onPickEvent={pickEvent} />
                   )}
 
                   {m.kind === "result" && <ResultCard text={m.text} result={m.result} />}
+
+                  {m.kind === "progress" && (
+                    <StepsCard run={m.run} onConfirm={(taskId, approve) => confirmOrchTask(m.runId, taskId, approve)} />
+                  )}
                 </div>
               </div>
             );
@@ -768,7 +991,63 @@ export default function AutomationChat() {
       </div>
 
       <div className="composer">
+        {attachments.length > 0 && (
+          <div className="attach-row">
+            {attachments.map((a) => (
+              <span key={a.attachment_id} className="attach-chip" title={a.filename}>
+                {(a.content_type || "").startsWith("image/") ? (
+                  // Same-origin request → the session cookie authenticates it, so the
+                  // stored image renders inline as a thumbnail.
+                  <img
+                    className="attach-thumb"
+                    src={`/api/chat/attachments/${a.attachment_id}/file`}
+                    alt={a.filename || "image"}
+                    loading="lazy"
+                  />
+                ) : (
+                  <span className="attach-icon" aria-hidden>📄</span>
+                )}
+                <span className="attach-name">{a.filename || "file"}</span>
+                <button
+                  type="button"
+                  className="attach-x"
+                  aria-label={`Remove ${a.filename || "file"}`}
+                  onClick={() => removeAttachment(a.attachment_id)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="composer-col">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={ATTACH_ACCEPT}
+            multiple
+            hidden
+            onChange={onPickFiles}
+          />
+          <button
+            type="button"
+            className="attach"
+            aria-label="Attach a PDF or image"
+            title="Attach a PDF or image"
+            disabled={busy || uploading}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {uploading ? (
+              <span className="attach-spin" aria-hidden />
+            ) : (
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden>
+                <path
+                  fill="currentColor"
+                  d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5S13.5 3.62 13.5 5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v11.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z"
+                />
+              </svg>
+            )}
+          </button>
           <textarea
             ref={inputRef}
             className="auto-grow"
@@ -778,31 +1057,6 @@ export default function AutomationChat() {
             onKeyDown={onKey}
             rows={1}
           />
-          <input
-            ref={fileRef}
-            type="file"
-            accept={ATTACH_ACCEPT}
-            style={{ display: "none" }}
-            onChange={onAttach}
-          />
-          <button
-            className="attach"
-            aria-label="Attach a file"
-            title="Attach a PDF or image"
-            disabled={busy}
-            onClick={() => fileRef.current?.click()}
-          >
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden>
-              <path
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M21.44 11.05l-8.49 8.49a5 5 0 0 1-7.07-7.07l8.49-8.49a3 3 0 0 1 4.24 4.24l-8.49 8.49a1 1 0 0 1-1.41-1.41l7.78-7.78"
-              />
-            </svg>
-          </button>
           {dictation.supported && (
             <button
               className={`mic ${dictation.listening ? "on" : ""}`}
@@ -836,27 +1090,94 @@ function CollectingCard({
   flow,
   active,
   onPick,
+  onPickEvent,
 }: {
   flow: CollectResponse;
   active: boolean;
   onPick: (text: string) => void;
+  onPickEvent: (option: EventCard) => void;
 }) {
   const chips = flow.questions?.[0]?.suggestions ?? [];
-  // Prefer Gemini's natural phrasing; fall back to the deterministic questions.
-  const ask = flow.ask || (flow.questions || []).map((q) => q.question).join(" ");
+  const events = flow.event_selection?.events ?? [];
+  // Prefer Gemini's natural phrasing; fall back to the disambiguation message,
+  // then the deterministic questions.
+  const ask = flow.ask || flow.message || (flow.questions || []).map((q) => q.question).join(" ");
   return (
     <div className="turn">
       <p className="ask">{ask}</p>
 
-      {active && chips.length > 0 && (
-        <div className="chip-row">
-          {chips.map((c) => (
-            <button key={c} type="button" className="chip" onClick={() => onPick(c)}>
-              {c}
+      {active && events.length > 0 ? (
+        // Real matching events: tap one to apply the cancel/update to it directly.
+        <div className="event-picker">
+          {events.map((e) => (
+            <button
+              key={e.event_id}
+              type="button"
+              className="event-card"
+              onClick={() => onPickEvent(e)}
+            >
+              <span className="event-card-title">{e.title || "(untitled)"}</span>
+              {[e.date, e.time].filter(Boolean).length > 0 && (
+                <span className="event-card-when">{[e.date, e.time].filter(Boolean).join(" · ")}</span>
+              )}
+              {(e.location || (e.attendees && e.attendees.length > 0)) && (
+                <span className="event-card-meta">
+                  {[e.location, e.attendees && e.attendees.length ? e.attendees.join(", ") : ""]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              )}
             </button>
           ))}
         </div>
+      ) : (
+        active && chips.length > 0 && (
+          <div className="chip-row">
+            {chips.map((c) => (
+              <button key={c} type="button" className="chip" onClick={() => onPick(c)}>
+                {c}
+              </button>
+            ))}
+          </div>
+        )
       )}
+    </div>
+  );
+}
+
+const STEP_ICON: Record<OrchTask["status"], string> = {
+  pending: "•",
+  running: "⏳",
+  done: "✓",
+  failed: "✗",
+  skipped: "⊘",
+  awaiting_confirmation: "⚠",
+};
+
+function StepsCard({
+  run,
+  onConfirm,
+}: {
+  run: OrchRun;
+  onConfirm: (taskId: string, approve: boolean) => void;
+}) {
+  return (
+    <div className="turn steps">
+      {run.tasks.map((t) => (
+        <div key={t.id} className={`step step-${t.status}`}>
+          <span className="step-icon" aria-hidden>{STEP_ICON[t.status] || "•"}</span>
+          <span className="step-summary">{t.summary}</span>
+          {t.status === "awaiting_confirmation" && (
+            <span className="step-confirm">
+              <button type="button" className="btn" onClick={() => onConfirm(t.id, true)}>Approve</button>
+              <button type="button" className="btn" onClick={() => onConfirm(t.id, false)}>Decline</button>
+            </span>
+          )}
+          {(t.status === "failed" || t.status === "skipped") && t.error && (
+            <span className="step-error">{t.error}</span>
+          )}
+        </div>
+      ))}
     </div>
   );
 }

@@ -4,7 +4,8 @@ These exercise the spec's acceptance criteria: extract every field from each
 reply, never re-ask for a known date, and jump straight to the approval preview
 when one message already contains everything.
 """
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.automation import collect_service, intent_schemas, slot_filler
 
@@ -40,6 +41,140 @@ def test_calendar_compile_from_duration():
     }
 
 
+# --- recurrence / reminders / per-event timezone --------------------------
+
+def _base_calendar_fields():
+    return {"title": "Team sync", "startDate": "2026-07-20", "startTime": "10:00", "duration": 30}
+
+
+def test_calendar_compile_recurrence_daily():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "daily"}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"] == {"freq": "daily", "interval": 1, "end": {"type": "never"}}
+
+
+def test_calendar_compile_recurrence_weekly_with_days():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "weekly",
+                 "recurrenceDaysOfWeek": "monday, wednesday"}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["days_of_week"] == ["monday", "wednesday"]
+
+
+def test_calendar_compile_recurrence_business_days_shortcut():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "weekly", "recurrenceDaysOfWeek": "weekdays"}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["days_of_week"] == [
+        "monday", "tuesday", "wednesday", "thursday", "friday",
+    ]
+
+
+def test_calendar_compile_recurrence_monthly_defaults_day_of_month_from_start():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "monthly"}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["day_of_month"] == 20
+
+
+def test_calendar_compile_recurrence_custom_interval():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "weekly", "recurrenceInterval": 2}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["interval"] == 2
+
+
+def test_calendar_compile_recurrence_end_after_n_occurrences():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "daily", "recurrenceCount": 10}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["end"] == {"type": "after", "count": 10}
+
+
+def test_calendar_compile_recurrence_end_on_date():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "recurrenceFreq": "daily", "recurrenceEndDate": "2026-12-31"}
+    payload = schema.compile(collected, now)
+    assert payload["recurrence"]["end"] == {"type": "on_date", "date": "2026-12-31"}
+
+
+def test_calendar_compile_reminder_minutes():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "reminderMinutes": 15}
+    payload = schema.compile(collected, now)
+    assert payload["reminder_minutes"] == 15
+
+
+def test_calendar_compile_per_event_timezone_overrides_global_default():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = {**_base_calendar_fields(), "timezone": "America/New_York"}
+    payload = schema.compile(collected, now, "UTC")
+    assert payload["timezone"] == "America/New_York"
+
+
+def test_calendar_validation_rejects_unknown_recurrence_freq():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    errors = schema.validation_errors({**_base_calendar_fields(), "recurrenceFreq": "fortnightly"})
+    assert errors and "daily, weekly, monthly, or yearly" in errors[0]
+
+
+def test_calendar_validation_rejects_count_and_end_date_together():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    errors = schema.validation_errors({
+        **_base_calendar_fields(), "recurrenceFreq": "daily",
+        "recurrenceCount": 5, "recurrenceEndDate": "2026-12-31",
+    })
+    assert any("either" in e for e in errors)
+
+
+def test_calendar_validation_rejects_negative_reminder_minutes():
+    schema = intent_schemas.for_tool("calendar_create_event")
+    errors = schema.validation_errors({**_base_calendar_fields(), "reminderMinutes": -5})
+    assert errors and "non-negative" in errors[0]
+
+
+def test_plain_meeting_has_no_recurrence_and_asks_no_extra_questions():
+    """Regression guard: a simple one-off meeting must never surface a
+    recurrence/reminder question just because the fields exist on the schema."""
+    schema = intent_schemas.for_tool("calendar_create_event")
+    now = datetime(2026, 7, 13, 9, 0)
+    collected = _base_calendar_fields()
+    payload = schema.compile(collected, now)
+    assert "recurrence" not in payload
+    assert "reminder_minutes" not in payload
+    assert schema.is_complete(collected)
+    assert schema.questions_for(collected) == []
+    assert schema.validation_errors(collected) == []
+
+
+def test_collect_flow_rejects_malformed_recurrence_before_executing(app, make_user):
+    """The validation-errors gate in collect_service.collect() must stop an
+    otherwise-complete request that has a malformed recurrence, instead of
+    compiling and returning a payload ready for execution."""
+    user = make_user()
+    state = {
+        "intent": "create_calendar_event",
+        "collected": {
+            "title": "Team sync", "startDate": "2026-07-20", "startTime": "10:00", "duration": 30,
+            "recurrenceFreq": "daily", "recurrenceCount": 5, "recurrenceEndDate": "2026-12-31",
+        },
+        "asked": [],
+    }
+    result = collect_service.collect(user, app.config, "create the event", state)
+    assert result["complete"] is False
+    assert "either" in result["message"]
+
+
 # --- end-to-end flow via the API ------------------------------------------
 
 def _collect(client, headers, message, state=None):
@@ -47,9 +182,21 @@ def _collect(client, headers, message, state=None):
                        json={"message": message, "state": state}, headers=headers).get_json()
 
 
+def _app_today(client):
+    """Today's date in the app's configured timezone.
+
+    The collect flow resolves 'today'/'tomorrow' in DEFAULT_TIMEZONE, so a naive
+    date.today() (UTC) is a day off whenever UTC and that timezone fall on
+    different calendar days (e.g. an IST evening). Compute the expectation the
+    same way the app does so these tests are correct at every hour.
+    """
+    tz = client.application.config.get("DEFAULT_TIMEZONE") or "UTC"
+    return datetime.now(ZoneInfo(tz)).date()
+
+
 def test_example1_asks_only_missing_fields_and_never_reasks_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
 
     r1 = _collect(client, headers, "I need to add a calendar event.")
     assert r1["matched"] is True
@@ -79,7 +226,7 @@ def test_example1_asks_only_missing_fields_and_never_reasks_date(client, make_us
 
 def test_example2_full_request_goes_straight_to_preview(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "Create a calendar event called client meeting tomorrow at 4 pm for 1 hour.")
     assert r["complete"] is True
     assert r["collected"]["title"] == "Client meeting"
@@ -90,7 +237,7 @@ def test_example2_full_request_goes_straight_to_preview(client, make_user, auth_
 
 def test_example3_explicit_end_time_goes_straight_to_preview(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "Schedule client meeting tomorrow 4 pm to 5 pm.")
     assert r["complete"] is True
     assert r["collected"]["title"] == "Client meeting"
@@ -99,7 +246,7 @@ def test_example3_explicit_end_time_goes_straight_to_preview(client, make_user, 
 
 def test_end_time_answer_reuses_start_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r1 = _collect(client, headers, "add a calendar event called standup tomorrow at 9 am")
     assert r1["complete"] is False
     assert r1["questions"][0]["field"] == "end"
@@ -131,8 +278,8 @@ def test_collect_weather_asks_for_location_if_missing(client, make_user, auth_he
 
 def test_list_events_today_completes_from_first_message(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today().isoformat()
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    today = _app_today(client).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     r = _collect(client, headers, "what do I have on my calendar today")
     assert r["matched"] is True
     assert r["intent"] == "list_events"
@@ -145,7 +292,7 @@ def test_list_events_today_completes_from_first_message(client, make_user, auth_
 
 def test_list_events_defaults_to_today_without_a_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today().isoformat()
+    today = _app_today(client).isoformat()
     r = _collect(client, headers, "what's on my agenda")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
@@ -154,8 +301,8 @@ def test_list_events_defaults_to_today_without_a_date(client, make_user, auth_he
 
 def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    day_after = (date.today() + timedelta(days=2)).isoformat()
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
+    day_after = (_app_today(client) + timedelta(days=2)).isoformat()
     r = _collect(client, headers, "what do I have tomorrow")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
@@ -165,7 +312,7 @@ def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers)
 
 def test_list_events_this_week_spans_seven_days(client, make_user, auth_headers):
     headers = auth_headers(make_user())
-    today = date.today()
+    today = _app_today(client)
     r = _collect(client, headers, "what's on my calendar this week")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
@@ -280,9 +427,11 @@ def test_list_tasks_is_recognized_and_completes(client, make_user, auth_headers)
         assert r["mode"] == "read", m
 
 
-def test_ambiguous_tasks_falls_back_to_calendar_when_only_calendar_linked(
+def test_ambiguous_tasks_asks_to_connect_tasks_when_only_calendar_linked(
     client, make_user, auth_headers, connect_account,
 ):
+    """A tasks request must never silently become a calendar fetch just
+    because Tasks isn't connected -- it should honestly say so instead."""
     CAL = "https://www.googleapis.com/auth/calendar.events"
     user = make_user()
     connect_account(user, [CAL])
@@ -290,10 +439,10 @@ def test_ambiguous_tasks_falls_back_to_calendar_when_only_calendar_linked(
 
     r = _collect(client, headers, "were there any tasks?")
     assert r["matched"] is True
-    assert r["intent"] == "list_events"
-    assert r["tool"] == "calendar_list_events"
-    assert r["connector"] == "calendar"
-    assert r["connected"] is True
+    assert r["intent"] == "list_tasks"
+    assert r["tool"] == "tasks_list_tasks"
+    assert r["connector"] == "tasks"
+    assert r["connected"] is False
     assert r["complete"] is True
 
 
@@ -467,6 +616,35 @@ def test_classify_calendar_intent_matrix():
     assert classify_calendar_intent("am I free tomorrow at 3pm") == "calendar_find_free_time"
     assert classify_calendar_intent("move standup to 4pm") == "calendar_update_event"
     assert classify_calendar_intent("cancel my meeting with Alex") == "calendar_cancel_event"
+
+
+def test_add_verb_creates_even_when_noun_is_misspelled_or_informal():
+    # Regression: "add ... calender ... someone to meet ... from 12 pm" used to be
+    # read back ("Nothing on your calendar") because the create branch demanded an
+    # exact calendar noun and the greedy today/have list-fallback then stole it.
+    # A create verb + any scheduling cue must build the event, never list it.
+    from app.automation.calendar_flow import classify_calendar_intent
+
+    assert classify_calendar_intent(
+        "i need to add the calender to the today we have some one to meet for half and hour from 12 pm"
+    ) == "calendar_create_event"
+    assert classify_calendar_intent("add someone to meet at 12pm today") == "calendar_create_event"
+    assert classify_calendar_intent("book a sync tomorrow at 2pm") == "calendar_create_event"
+    # A bare "see"/"show"/"what do I have" is still a read.
+    assert classify_calendar_intent("show me what's on my calendar today") == "calendar_list_events"
+
+
+def test_add_event_message_does_not_get_read_back(client, make_user, auth_headers):
+    # End-to-end guard for the reported chat bug: the write intent survives /collect.
+    headers = auth_headers(make_user())
+    r = _collect(
+        client, headers,
+        "i need to add the calender to the today we have some one to meet for half and hour from 12 pm",
+    )
+    assert r["matched"] is True
+    assert r["intent"] == "create_calendar_event"
+    assert r["tool"] == "calendar_create_event"
+    assert r["mode"] == "write"
 
 
 def test_mid_collection_answer_still_continues_same_intent(client, make_user, auth_headers):

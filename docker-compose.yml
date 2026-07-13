@@ -26,8 +26,11 @@ services:
       FRONTEND_URL: https://talo.cortexcraft.com
       GOOGLE_ALLOWED_ORIGINS: https://talo.cortexcraft.com,http://localhost:8081
       GOOGLE_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/google/oauth/callback
+      MICROSOFT_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/microsoft/oauth/callback
       SESSION_COOKIE_SECURE: "true"
       MOBILE_DEEP_LINK_SCHEMES: "talofrontend"
+      # ENABLE_DEV_LOGIN_PAGE intentionally omitted (defaults to false) - it mints
+      # session tokens without real auth and must never be enabled in production.
     ports:
       - "5000:5000"
     volumes:

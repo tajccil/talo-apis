@@ -1,32 +1,27 @@
-"""Token lifecycle for connected accounts.
+"""Connected-account lifecycle: create/update on connect, forget a service's
+scopes, revoke a grant entirely.
 
-- Stores refresh tokens ENCRYPTED (never plaintext, never returned to clients).
-- Mints short-lived access tokens on demand and caches them in-process.
-- Handles refresh, expiry, revocation, and per-service "forget".
-
-Access tokens are cached per worker process in memory only; they are never
-persisted. Multiple gunicorn workers will each refresh independently, which is
-allowed by Google.
+The actual "return a valid access token without racing other gunicorn
+workers" logic lives in ``token_service.py`` (backed by ``token_repository.py``
++ ``token_lock.py``) — this module is the stable facade every connector and
+route already imports (``get_access_token``, ``invalidate_access_token``),
+kept so none of them (nor the account-lifecycle functions below, which never
+had a race condition to begin with) needed to change.
 """
 from __future__ import annotations
 
-import threading
 from datetime import timedelta
 
 import requests
-from flask import current_app
 
-from app.integrations.core import crypto, scope_registry
-from app.integrations.core.permission_policy import NotConnectedError
-from app.models import CONNECTION_ACTIVE, CONNECTION_REVOKED, ConnectedAccount
+from app.integrations.core import crypto, scope_registry, token_repository, token_service
+from app.models import CONNECTION_ACTIVE, ConnectedAccount
 from app.models.types import utcnow
 
-TOKEN_URI = "https://oauth2.googleapis.com/token"
-REVOKE_URI = "https://oauth2.googleapis.com/revoke"
+GOOGLE = "google"
+MICROSOFT = "microsoft"
 
-# in-process cache: account_id -> (access_token, expiry_datetime)
-_access_cache: dict[str, tuple[str, object]] = {}
-_cache_lock = threading.Lock()
+REVOKE_URI = "https://oauth2.googleapis.com/revoke"
 
 
 def save_connection(
@@ -70,69 +65,45 @@ def save_connection(
     account.save()
 
     if access_token and expiry:
-        with _cache_lock:
-            _access_cache[str(account.id)] = (access_token, expiry)
+        token_repository.write_access_token(account, access_token, expiry)
 
     return account
 
 
 def get_access_token(account: ConnectedAccount) -> str:
-    """Return a valid access token, refreshing if needed."""
-    key = str(account.id)
-    now = utcnow()
-    with _cache_lock:
-        cached = _access_cache.get(key)
-    if cached and cached[1] > now + timedelta(seconds=30):
-        return cached[0]
-
-    token, expiry = _refresh_access_token(account)
-    with _cache_lock:
-        _access_cache[key] = (token, expiry)
-    return token
+    """Return a valid access token, refreshing (at most once across every
+    worker) if needed. See ``token_service.get_valid_access_token``."""
+    return token_service.get_valid_access_token(account)
 
 
-def _refresh_access_token(account: ConnectedAccount) -> tuple[str, object]:
-    if not account.encrypted_refresh_token:
-        raise NotConnectedError("No refresh token stored for this account; reconnect required.")
-    refresh_token = crypto.decrypt(account.encrypted_refresh_token)
+def invalidate_access_token(account: ConnectedAccount) -> None:
+    """Drop this account's stored access token so the next call mints a fresh
+    one.
 
-    resp = requests.post(
-        TOKEN_URI,
-        data={
-            "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
-            "client_secret": current_app.config["GOOGLE_OAUTH_CLIENT_SECRET"],
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        },
-        timeout=15,
-    )
-
-    if resp.status_code == 400 and "invalid_grant" in resp.text:
-        account.connection_status = CONNECTION_REVOKED
-        account.save()
-        _drop_cache(account)
-        raise NotConnectedError("Google connection was revoked or expired; please reconnect.")
-    resp.raise_for_status()
-
-    data = resp.json()
-    token = data["access_token"]
-    expiry = utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)))
-    account.token_expiry = expiry
-    account.updated_at = utcnow()
-    account.save()
-    return token, expiry
+    Each gunicorn worker used to keep this in its own process memory, so one
+    worker could still be holding a token another worker's refresh had
+    already superseded. A provider 401 is the signal that happened; call this
+    and retry once rather than trusting what's cached.
+    """
+    token_repository.clear_access_token(account)
 
 
 def revoke_account(account: ConnectedAccount) -> None:
-    """Revoke the Google grant and delete the stored connection."""
-    if account.encrypted_refresh_token:
+    """Revoke the upstream grant where possible, then delete the connection.
+
+    Only Google exposes a token-revocation endpoint. Microsoft has none, and
+    posting its refresh token to Google's would hand a live Microsoft credential
+    to the wrong provider -- so Microsoft accounts are dropped locally and the
+    user revokes at account.microsoft.com if they want the grant gone upstream.
+    """
+    if account.provider == GOOGLE and account.encrypted_refresh_token:
         try:
             refresh_token = crypto.decrypt(account.encrypted_refresh_token)
             requests.post(REVOKE_URI, params={"token": refresh_token}, timeout=15)
         except Exception:
             # Best-effort: even if remote revoke fails, we still delete locally.
             pass
-    _drop_cache(account)
+    token_repository.clear_access_token(account)
     account.delete()
 
 
@@ -157,5 +128,6 @@ def forget_service_scopes(account: ConnectedAccount, service_key: str) -> Connec
 
 
 def _drop_cache(account: ConnectedAccount) -> None:
-    with _cache_lock:
-        _access_cache.pop(str(account.id), None)
+    """Back-compat alias for tests: the "cache" is now the account's own
+    Mongo-stored access token, not an in-process dict."""
+    token_repository.clear_access_token(account)

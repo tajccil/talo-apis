@@ -50,6 +50,19 @@ class Config:
     # Optional: iOS OAuth client id (id_token aud on native iOS sign-in).
     GOOGLE_IOS_CLIENT_ID = os.getenv("GOOGLE_IOS_CLIENT_ID", "")
 
+    # --- Microsoft Entra / Graph OAuth (server-side only; US-E1-API-3) ---
+    MICROSOFT_OAUTH_CLIENT_ID = os.getenv("MICROSOFT_OAUTH_CLIENT_ID", "")
+    MICROSOFT_OAUTH_CLIENT_SECRET = os.getenv("MICROSOFT_OAUTH_CLIENT_SECRET", "")
+    # "common" allows any Microsoft (work/school/personal) account; a specific
+    # tenant id locks sign-in to one organisation.
+    MICROSOFT_TENANT_ID = os.getenv("MICROSOFT_TENANT_ID", "common")
+    MICROSOFT_OAUTH_REDIRECT_URI = os.getenv(
+        "MICROSOFT_OAUTH_REDIRECT_URI", "http://localhost:5000/api/microsoft/oauth/callback"
+    )
+
+    # --- Apple Sign-In (native id_token verification; US-E1-API-4) ---
+    APPLE_CLIENT_ID = os.getenv("APPLE_CLIENT_ID", "")
+
     # --- Token encryption (Fernet key; never exposed) ---
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
 
@@ -88,10 +101,29 @@ class Config:
     # --- OAuth transaction security ---
     OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "600"))
 
+    # --- API docs ---
+    # Serves Swagger UI at /api/docs and the spec at /api/openapi.json. Both are
+    # unauthenticated and expose the full route surface; set false to disable.
+    ENABLE_API_DOCS = _bool("ENABLE_API_DOCS", True)
+
+    # --- Dev OAuth harness ---
+    # Serves /api/dev/login, a browser page that registers a user and drives the
+    # Microsoft connect flow. It mints session tokens from a form, so it defaults
+    # off and must never be enabled in production.
+    ENABLE_DEV_LOGIN_PAGE = _bool("ENABLE_DEV_LOGIN_PAGE", False)
+
+    # --- Email/password auth (US-E1-API-1) ---
+    # HIBP breach check on signup/reset; disabled in tests for determinism.
+    PASSWORD_BREACH_CHECK_ENABLED = _bool("PASSWORD_BREACH_CHECK_ENABLED", True)
+
     # --- Rate limiting ---
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
-    OAUTH_RATE_LIMIT = os.getenv("OAUTH_RATE_LIMIT", "20 per minute")
+    # Auth endpoints: 5 req/min/IP per NFR (US-E1-API-2). Env-overridable if the
+    # multi-provider connect flow proves too tight in practice.
+    OAUTH_RATE_LIMIT = os.getenv("OAUTH_RATE_LIMIT", "5 per minute")
     AUTOMATION_RATE_LIMIT = os.getenv("AUTOMATION_RATE_LIMIT", "60 per minute")
+    # Auth endpoints are more sensitive than the general OAuth flow (NFR / CAT 02).
+    AUTH_PASSWORD_RATE_LIMIT = os.getenv("AUTH_PASSWORD_RATE_LIMIT", "5 per minute")
 
     @classmethod
     def missing_required(cls) -> list[str]:
@@ -111,6 +143,8 @@ class TestConfig(Config):
     # make live LLM network calls (results would be non-deterministic/flaky).
     LLM_ASSIST_ENABLED = False
     GEMINI_API_KEY = ""
+    # Never hit the live HIBP API from the test suite.
+    PASSWORD_BREACH_CHECK_ENABLED = False
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
     MONGODB_SETTINGS = {
         "host": "localhost",

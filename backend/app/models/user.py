@@ -1,7 +1,18 @@
-"""Application user, identified by their Google subject id (never a password)."""
+"""Application user.
+
+Identity can come from any of: Google (``google_subject_id``), Microsoft
+(``microsoft_subject_id``), Apple (``apple_subject_id``), or email + password
+(``password_hash``). All are optional so a user may have one or several;
+``email`` is the one always-present key. OAuth-only users have no
+``password_hash``; password users have no provider subject id.
+
+Each subject-id index is ``sparse``: users without that provider are absent from
+the index entirely. A non-sparse unique index would collide across every
+document sharing a null value, 401-ing the whole app.
+"""
 from __future__ import annotations
 
-from mongoengine import DateTimeField, Document, StringField
+from mongoengine import DateTimeField, Document, IntField, StringField
 
 from app.models.types import utcnow
 
@@ -10,17 +21,37 @@ class User(Document):
     meta = {
         "collection": "users",
         "indexes": [
-            {"fields": ["google_subject_id"], "unique": True},
+            {"fields": ["google_subject_id"], "unique": True, "sparse": True},
+            {"fields": ["microsoft_subject_id"], "unique": True, "sparse": True},
+            {"fields": ["apple_subject_id"], "unique": True, "sparse": True},
             {"fields": ["email"], "unique": True},
         ],
     }
 
-    google_subject_id = StringField(required=True, unique=True, max_length=255)
+    # --- Identity (any subset may be set; email is always present) ---
+    google_subject_id = StringField(unique=True, sparse=True, max_length=255)
+    microsoft_subject_id = StringField(unique=True, sparse=True, max_length=255)
+    apple_subject_id = StringField(unique=True, sparse=True, max_length=255)
     email = StringField(required=True, unique=True, max_length=320)
     display_name = StringField(max_length=255)
     avatar_url = StringField()
+
+    # --- Email/password auth (US-E1-API-1) ---
+    # Argon2id hash; None for OAuth-only accounts. Never returned by any API.
+    password_hash = StringField()
+    failed_login_attempts = IntField(default=0)
+    last_failed_login_at = DateTimeField()
+    locked_until = DateTimeField()
+    # Single-use, time-boxed password-reset token (only the SHA-256 hash stored).
+    password_reset_token_hash = StringField()
+    password_reset_expires_at = DateTimeField()
+
     created_at = DateTimeField(default=utcnow)
     last_login_at = DateTimeField()
+
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password_hash)
 
     def to_public_dict(self) -> dict:
         return {

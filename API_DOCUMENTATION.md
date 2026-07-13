@@ -22,6 +22,8 @@ connecting a React (or any JS/TS) app to this Flask backend.
 13. [All Tool Names Reference](#13-all-tool-names-reference)
 14. [Error Reference](#14-error-reference)
 15. [Complete Application Wiring Guide](#15-complete-application-wiring-guide)
+16. [Auth & Calendar (Epic E1)](#16-auth--calendar-epic-e1)
+17. [Daily Brief (Epic E3)](#17-daily-brief-epic-e3)
 
 ---
 
@@ -2159,3 +2161,184 @@ connected. The `/collect` response already includes `connected: boolean` — use
   Approve and Run
 </button>
 ```
+
+---
+
+## 16. Auth & Calendar (Epic E1)
+
+Endpoints added by Epic E1 — Auth & Calendar Foundation. All calendar routes and
+Microsoft connect require a session (cookie or `Authorization: Bearer <jwt>`).
+Full per-ticket integration guides: [`documentation/epic/epic-1/`](documentation/epic/epic-1/README.md).
+
+### Email / password auth (US-E1-API-1)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/auth/register` | No | `{"email","password"}` (password ≥ 12 chars, not in HIBP) |
+| POST | `/api/auth/login` | No | `{"email","password"}` |
+| POST | `/api/auth/forgot-password` | No | `{"email"}` — always `200` (no user enumeration) |
+| POST | `/api/auth/reset-password` | No | `{"token","new_password"}` |
+
+`register` → `201 {"token","user","created":true}`. `login` → `200 {"token","user"}`.
+Errors: `400 weak_password` / `400 breached_password`, `409 email_taken`,
+`409 account_exists_use_oauth` (email belongs to a Google/Apple account),
+`401 invalid_credentials`, `423 account_locked` (5 failures / 15 min),
+`429` (5 req/min/IP). Passwords are Argon2id-hashed and never returned.
+
+### Google (US-E1-API-2, hardened)
+
+Unchanged surface (`GET /api/auth/login/google`, `POST /api/auth/google/mobile`,
+`GET /api/google/oauth/callback`). Now PKCE **S256** on every flow, encrypted TTL
+state, and the auth rate limit tightened to **5 req/min/IP**.
+
+### Microsoft / Outlook (US-E1-API-3)
+
+Microsoft Entra ID (Azure AD) OAuth 2.0, same security posture as Google: PKCE
+**S256** on every request, Fernet-encrypted TTL-bounded `state`, and the client
+secret only ever sent server→Microsoft (never to native). Two entry points share
+one callback, distinguished by the `flow` carried inside the encrypted state.
+
+| Method | Path | Auth | Notes |
+|--------|------|------|-------|
+| GET | `/api/auth/signin/microsoft` | No | **Continue with Microsoft** — creates or signs in a user. Returns `{"authorization_url"}`. Scopes: `openid email profile` only |
+| GET | `/api/auth/login/microsoft` | **Yes** | **Connect Outlook** for the signed-in user. Returns `{"authorization_url"}`. Scopes add `Calendars.ReadWrite` (read + create/update/cancel) + `offline_access` |
+| GET | `/api/microsoft/oauth/callback` | No | Microsoft redirect URI. Validates state (CSRF guard), redeems the code for **exactly** that flow's scopes, then branches |
+
+Both `signin`/`login` accept an optional `return_to` (validated against allowed
+origins, else `400 invalid_return_to`) and return `503 oauth_not_configured`
+with a `missing_config` list when credentials are unset.
+
+**Callback branching** (all redirects carry the outcome as query params, so the
+SPA / mobile deep-link reads them off the URL):
+- Sign-in flow → upserts the user by Microsoft `oid`/`sub`, issues a session, and
+  redirects to `/dashboard?signed_in=1` (or `return_to?token=…` for mobile). If
+  the id_token's email already belongs to a Google/password/Apple account it
+  **links** Microsoft to it (`microsoft_subject_id`) rather than duplicating.
+  Failures redirect with `auth_error=<slug>` (`no_id_token`, `invalid_id_token`,
+  `token_exchange_failed`).
+- Connect flow → stores the encrypted refresh token as a `provider="microsoft"`
+  connected account and redirects with `connected=microsoft`. Failures use
+  `connect_error=<slug>` (`invalid_state`, `token_exchange_failed`,
+  `missing_code_or_state`).
+
+`Calendars.ReadWrite` (Outlook Calendar now supports create/update/cancel and
+Teams online meetings, not just reads); tokens encrypted at rest with the shared
+`GOOGLE_TOKEN_ENCRYPTION_KEY` Fernet key. Graph calls are wrapped in a
+10s-timeout circuit breaker. **Existing read-only connections must reconnect
+Outlook Calendar once** to grant write. See
+[E1-08 provider-aware routing](documentation/epic/epic-1/E1-08-provider-aware-automation-routing.md).
+
+**Backend configuration.** Register the app in the **Microsoft Entra admin
+center** (entra.microsoft.com) → *App registrations* — this is the Entra
+equivalent of a Google Cloud OAuth client, and it is **free** (no Azure
+subscription or payment method; app registration and Graph `Calendars.ReadWrite`
+are not billable resources). Requires an *active* Entra tenant to register into.
+
+- Platform **Web** (not SPA/Mobile — a confidential client that accepts the
+  `client_secret`). Add the full redirect **URI** verbatim, path included:
+  - Dev: `http://localhost:5000/api/microsoft/oauth/callback`
+    (Microsoft permits plain `http` only for `localhost`)
+  - Prod: `https://<your-domain>/api/microsoft/oauth/callback`
+- Delegated Graph permissions: `openid`, `email`, `profile`, `offline_access`,
+  `Calendars.ReadWrite` (exactly `DEFAULT_SCOPES`; `offline_access` is what yields
+  the refresh token). All user-consentable — no admin consent required.
+- Env vars (`backend/.env`; prod also sets these in `docker-compose.prod.yml`):
+  `MICROSOFT_OAUTH_CLIENT_ID`, `MICROSOFT_OAUTH_CLIENT_SECRET` (secret **Value**,
+  not Secret ID), `MICROSOFT_TENANT_ID` (`common` for any account, or a tenant id
+  to lock to one org), `MICROSOFT_OAUTH_REDIRECT_URI`. No new encryption key —
+  `GOOGLE_TOKEN_ENCRYPTION_KEY` is reused.
+
+A redirect-URI mismatch between the portal and `MICROSOFT_OAUTH_REDIRECT_URI`
+surfaces as `AADSTS50011` — the most common setup failure.
+
+### Apple Sign-In (US-E1-API-4)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/auth/apple/mobile` | No | `{"identity_token"}` from `expo-apple-authentication` |
+
+Verifies the identity token against Apple's JWKS (aud=`APPLE_CLIENT_ID`).
+→ `200 {"token","user","created"}`. Links to an existing account when the
+verified email matches. Errors: `400 invalid_request`, `401 invalid_identity_token`,
+`503 apple_not_configured`.
+
+### iOS EventKit sync (US-E1-API-6)
+
+| Method | Path | Auth | Body |
+|--------|------|------|------|
+| POST | `/api/calendar/ios-sync` | Yes | `{"events":[{"title","start_time","end_time","location?"}]}` |
+
+Full-replace snapshot (soft-deletes the prior batch; re-sync never duplicates).
+→ `200 {"synced":n,"provider":"ios"}`. `400 invalid_payload` / `400 invalid_event`
+(validated before any write — no partial writes).
+
+### Unified calendar feed (US-E1-API-5)
+
+| Method | Path | Auth | Query |
+|--------|------|------|-------|
+| GET | `/api/calendar/events` | Yes | `start`, `end` (ISO 8601; optional, default 7-day window) |
+
+Merges Google + Outlook + iOS events, deduped by `(start_time, title)` and sorted
+by start. Canonical event shape:
+`{"id","title","start_time","end_time","location","provider"}`.
+→ `200 {"events":[...],"count":n}`. One provider failing still returns the others;
+no connected calendars → `{"events":[],"count":0}`.
+
+---
+
+## 17. Daily Brief (Epic E3)
+
+### Daily Brief — events-only MVP (US-E3-API-1)
+
+| Method | Path | Auth | Query |
+|--------|------|------|-------|
+| GET | `/api/brief/daily` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
+
+The home-screen feed. This first slice returns **today's events only**; `weather`,
+`travel`, and `greeting` are present but `null`, and `suggestions` is `[]` — they
+are filled by later stories (US-E3-API-2/-3, US-E4-API-2) as purely **additive**
+fields, so the native home screen can build against the final envelope now.
+
+Events are read through the same aggregator as `GET /api/calendar/events` and use
+the identical shape (`{"id","title","start_time","end_time","location","provider"}`),
+filtered to the target day and sorted by `start_time`. No connected calendar →
+`events: []` with `200` (never an error). An external provider outage degrades
+gracefully (that provider is skipped), so the brief never returns 5xx because a
+third party is down.
+
+**Request**
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief/daily
+# optional explicit day:
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?date=2026-07-11"
+```
+
+**Response** `200`
+
+```json
+{
+  "date": "2026-07-11",
+  "events": [
+    {
+      "id": "abc123",
+      "title": "Standup",
+      "start_time": "2026-07-11T09:00:00Z",
+      "end_time": "2026-07-11T09:30:00Z",
+      "location": "Zoom",
+      "provider": "google"
+    }
+  ],
+  "weather": null,
+  "travel": null,
+  "greeting": null,
+  "suggestions": []
+}
+```
+
+**Errors**
+
+| Situation | HTTP | Body |
+|-----------|------|------|
+| No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
+| Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |

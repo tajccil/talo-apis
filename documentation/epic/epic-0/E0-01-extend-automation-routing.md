@@ -288,4 +288,4 @@ Note the absence of `"executed": true` — nothing was written. Show the `previe
 - ✅ Ambiguous/unsupported → clarifying question, not an error dump (`test_collect_weather_asks_for_location_if_missing`).
 - ✅ Write intent + no approval → no mutation (preview-then-approve; `execution_policy.py` gate).
 
-Full suite: **85 passed** (`cd backend && venv/bin/python -m pytest -p no:warnings`).
+Full suite: **388 passed** (`cd backend && venv/bin/python -m pytest -p no:warnings`), as of 2026-07-11. The weather/maps routing this ticket introduced was later extended (US location work) with "here"/"near me" resolution, reverse-geocode ("where am I"), and multi-stop traffic-aware directions — all riding the same `/interpret → collect → execute` pipeline, with the acceptance tests above still green.

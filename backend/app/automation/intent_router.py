@@ -15,6 +15,11 @@ from app.automation import gmail_query
 _RULES = [
     (("unread",), "gmail_list_unread"),
     (("draft",), "gmail_create_draft"),
+    # Email send/search must beat the single-word "agenda" calendar-read rule
+    # below -- "email the meeting agenda to Bob" is about sending mail, not
+    # reading the calendar, even though it contains the word "agenda".
+    (("send", "email"), "gmail_send_message"),
+    (("send", "mail"), "gmail_send_message"),
     # Reading the calendar ("what do I have today", "my agenda") must be matched
     # BEFORE the create/schedule rules below, so "my schedule today" lists events
     # instead of trying to create one. Kept specific to avoid false positives
@@ -56,8 +61,6 @@ _RULES = [
     (("book", "event"), "calendar_create_event"),
     (("set", "event"), "calendar_create_event"),
     (("schedule",), "calendar_create_event"),
-    (("send", "email"), "gmail_send_message"),
-    (("send", "mail"), "gmail_send_message"),
     (("email",), "gmail_search_messages"),
     (("mail",), "gmail_search_messages"),
     (("create", "contact"), "contacts_create_contact"),
@@ -67,7 +70,36 @@ _RULES = [
     (("availability",), "calendar_find_free_time"),
     (("calendar",), "calendar_list_events"),
     (("create", "task"), "tasks_create_task"),
+    # Task writes must beat the generic ("task",) list rule below.
+    (("complete", "task"), "tasks_complete_task"),
+    (("mark", "task"), "tasks_complete_task"),
+    (("done", "task"), "tasks_complete_task"),
+    (("finish", "task"), "tasks_complete_task"),
+    (("tick", "task"), "tasks_complete_task"),
+    (("delete", "task"), "tasks_delete_task"),
+    (("remove", "task"), "tasks_delete_task"),
+    (("rename", "task"), "tasks_update_task"),
+    (("update", "task"), "tasks_update_task"),
+    (("edit", "task"), "tasks_update_task"),
+    (("change", "task"), "tasks_update_task"),
     (("task",), "tasks_list_tasks"),
+    # OneNote (Microsoft-only). "create note"/"onenote" beat the generic reads.
+    (("create", "note"), "onenote_create_page"),
+    (("add", "note"), "onenote_create_page"),
+    (("new", "note"), "onenote_create_page"),
+    (("onenote", "page"), "onenote_create_page"),
+    (("search", "note"), "onenote_search_pages"),
+    (("find", "note"), "onenote_search_pages"),
+    (("notebook",), "onenote_list_notebooks"),
+    (("my", "notes"), "onenote_list_pages"),
+    (("onenote",), "onenote_list_pages"),
+    # Teams (Microsoft-only; reads need an org account + admin consent).
+    # "chat" cues win over the generic "my teams" so "teams chats" -> chats.
+    (("teams", "chat"), "microsoft_teams_list_chats"),
+    (("teams", "chats"), "microsoft_teams_list_chats"),
+    (("my", "chats"), "microsoft_teams_list_chats"),
+    (("my", "teams"), "microsoft_teams_list_teams"),
+    (("list", "teams"), "microsoft_teams_list_teams"),
     (("forecast",), "weather_forecast"),
     (("weather",), "weather_current"),
     (("temperature",), "weather_current"),
@@ -78,6 +110,9 @@ _RULES = [
     (("directions",), "maps_get_directions"),
     (("how", "far"), "maps_get_directions"),
     (("route",), "maps_get_directions"),
+    (("where", "am", "i"), "maps_reverse_geocode"),
+    (("my", "location"), "maps_reverse_geocode"),
+    (("current", "location"), "maps_reverse_geocode"),
 ]
 
 
@@ -85,6 +120,8 @@ def _extract_params(tool: str, text: str) -> dict:
     params: dict = {}
     if tool == "gmail_search_messages":
         params["query"] = gmail_query.build_gmail_query(text)
+    elif tool == "onenote_search_pages":
+        params["query"] = text
     elif tool == "maps_search_places":
         m = re.search(r"(?:near|nearby|around)\s+(.+)", text, re.I)
         params["query"] = (m.group(1).strip() if m else text)
@@ -97,7 +134,31 @@ def _extract_params(tool: str, text: str) -> dict:
         m = re.search(r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)", text, re.I)
         if m:
             params["location"] = m.group(1).strip(" ?.")
+    elif tool == "tasks_update_task":
+        # "rename <old> to <new>" / "change <old> task to <new>".
+        m = re.search(r"\b(?:rename|update|edit|change)\b\s+(.+?)\s+to\s+(.+)$", text, re.I)
+        if m:
+            title = _task_title(m.group(1))
+            if title:
+                params["title"] = title
+            params["newTitle"] = _task_title(m.group(2)) or m.group(2).strip()
+    elif tool in ("tasks_complete_task", "tasks_delete_task"):
+        title = _task_title(text)
+        if title:
+            params["title"] = title
     return params
+
+
+_TASK_STOPWORDS = re.compile(
+    r"\b(complete|completed|finish|finished|mark|tick|done|delete|remove|rename|update|"
+    r"edit|change|task|tasks|the|my|a|an|as|to|please|off|list)\b",
+    re.I,
+)
+
+
+def _task_title(text: str) -> str | None:
+    """Strip command/filler words, leaving the task's name (best-effort)."""
+    return " ".join(_TASK_STOPWORDS.sub(" ", text or "").split()).strip() or None
 
 
 def route(text: str, limit: int = 3) -> dict:

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
 import { api, ApiError } from "../api/client";
 import { useAuth } from "../auth/useAuth";
 
@@ -7,6 +8,16 @@ const AUTH_ERRORS: Record<string, string> = {
   token_exchange_failed: "Could not complete Google sign-in. Please try again.",
   invalid_id_token: "Google sign-in could not be verified. Please try again.",
   access_denied: "You declined the Google permission request.",
+};
+
+// Maps the backend's email/password error slugs to friendly copy.
+const PASSWORD_ERRORS: Record<string, string> = {
+  weak_password: "Password must be at least 12 characters.",
+  breached_password: "That password has appeared in a data breach. Please choose another.",
+  email_taken: "An account with this email already exists — try logging in instead.",
+  invalid_credentials: "Incorrect email or password.",
+  account_locked: "Too many attempts. Please try again in about 15 minutes.",
+  invalid_request: "Enter a valid email and password.",
 };
 
 interface HealthResponse {
@@ -35,7 +46,7 @@ function apiErrorMessage(err: unknown) {
 }
 
 export default function Landing() {
-  const { loginWithGoogle } = useAuth();
+  const { loginWithGoogle, loginWithMicrosoft, loginWithPassword, registerWithPassword } = useAuth();
   const params = new URLSearchParams(window.location.search);
   const error = params.get("auth_error");
   const [backend, setBackend] = useState<Notice>({
@@ -43,6 +54,12 @@ export default function Landing() {
     message: "Checking backend: GET /api/health",
   });
   const [signin, setSignin] = useState<Notice | null>(null);
+
+  // Email + password form.
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,6 +93,42 @@ export default function Landing() {
       window.location.href = authorizationUrl;
     } catch (err) {
       setSignin({ kind: "err", message: apiErrorMessage(err) });
+    }
+  }
+
+  async function handleMicrosoftSignIn() {
+    setSignin({ kind: "checking", message: "Calling backend: GET /api/auth/signin/microsoft" });
+    try {
+      const authorizationUrl = await loginWithMicrosoft();
+      setSignin({ kind: "ok", message: "Backend replied. Redirecting to Microsoft..." });
+      window.location.href = authorizationUrl;
+    } catch (err) {
+      setSignin({ kind: "err", message: apiErrorMessage(err) });
+    }
+  }
+
+  async function handlePasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (submitting) return;
+    setSignin(null);
+    setSubmitting(true);
+    try {
+      if (mode === "register") {
+        await registerWithPassword(email.trim(), password);
+      } else {
+        await loginWithPassword(email.trim(), password);
+      }
+      // On success `user` is set; App redirects "/" to /dashboard automatically.
+    } catch (err) {
+      const payload = (err as { payload?: ApiError }).payload;
+      // A password account that turns out to be OAuth-only: guide, don't dead-end.
+      if (payload?.error === "account_exists_use_oauth") {
+        setSignin({ kind: "warn", message: "This email is registered with Google or Microsoft — use one of the buttons above." });
+      } else {
+        setSignin({ kind: "err", message: PASSWORD_ERRORS[payload?.error || ""] || apiErrorMessage(err) });
+      }
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -114,6 +167,52 @@ export default function Landing() {
           </svg>
           {signin?.kind === "checking" ? "Calling backend..." : "Continue with Google"}
         </button>
+
+        <button className="gbtn" onClick={handleMicrosoftSignIn} disabled={signin?.kind === "checking"}>
+          <svg className="glogo" viewBox="0 0 48 48" aria-hidden>
+            <path fill="#F25022" d="M6 6h18v18H6z" />
+            <path fill="#7FBA00" d="M24 6h18v18H24z" />
+            <path fill="#00A4EF" d="M6 24h18v18H6z" />
+            <path fill="#FFB900" d="M24 24h18v18H24z" />
+          </svg>
+          {signin?.kind === "checking" ? "Calling backend..." : "Continue with Microsoft"}
+        </button>
+
+        <div className="or-divider"><span>or {mode === "login" ? "sign in" : "sign up"} with email</span></div>
+
+        <form className="cred-form" onSubmit={handlePasswordSubmit}>
+          <input
+            type="email"
+            autoComplete="email"
+            placeholder="you@example.com"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+          />
+          <input
+            type="password"
+            autoComplete={mode === "login" ? "current-password" : "new-password"}
+            placeholder={mode === "login" ? "Password" : "Password (min 12 characters)"}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            minLength={mode === "register" ? 12 : undefined}
+            required
+          />
+          <button className="btn primary" type="submit" disabled={submitting}>
+            {submitting ? "Please wait…" : mode === "login" ? "Log in" : "Create account"}
+          </button>
+        </form>
+
+        <p className="cred-toggle">
+          {mode === "login" ? "New here?" : "Already have an account?"}{" "}
+          <button
+            type="button"
+            className="linklike"
+            onClick={() => { setMode(mode === "login" ? "register" : "login"); setSignin(null); }}
+          >
+            {mode === "login" ? "Create an account" : "Log in instead"}
+          </button>
+        </p>
 
         <div className="permissions">
           <h3>What you can connect</h3>

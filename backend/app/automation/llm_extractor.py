@@ -218,6 +218,59 @@ def suggest(config, history: str | None, message: str) -> list[str] | None:
     return [str(x).strip() for x in items if str(x).strip()][:4]
 
 
+_ANALYZE_SYSTEM = (
+    "You split a user's message into one or more DISTINCT automation actions for an "
+    "orchestration engine, each of which will be routed to its own tool later.\n"
+    "Rules:\n"
+    "- Respond with JSON ONLY, shaped exactly as: "
+    '{"tasks": [{"summary": "<one action, imperative, self-contained>", '
+    '"entities": {...}}, ...]}.\n'
+    "- If the message describes only ONE action, return a single-item array.\n"
+    "- Each task's \"summary\" must be a complete, self-contained instruction — carry over "
+    "any shared context (e.g. the meeting title, the date) into EVERY task's summary, since "
+    "each one is later interpreted independently, without seeing the others.\n"
+    "- \"entities\" uses ONLY these canonical keys, when the task's summary supplies them: "
+    "title, startDate, startTime, endTime, duration, location, attendees, to, subject, body, "
+    "content, query, notes. Use YYYY-MM-DD for dates, 24-hour HH:MM for times, an integer "
+    "number of minutes for duration, and an array of email addresses for attendees/to.\n"
+    "- Resolve relative dates ('tomorrow', 'next monday') against the current date given below.\n"
+    "- Order the tasks array in a sensible reading/execution order, but do not otherwise worry "
+    "about dependencies between them — that is handled separately.\n"
+    "- Only split into multiple tasks when the message names genuinely distinct actions "
+    "(e.g. 'create a meeting AND email the agenda' is two; 'create a meeting tomorrow at 4pm' "
+    "is one)."
+)
+
+
+def analyze_intents(config, message: str, history: str | None = None) -> list[dict] | None:
+    """Split one message into N distinct sub-task descriptors, or ``None``.
+
+    Each item is ``{"summary": str, "entities": dict}``. Returns ``None`` when
+    LLM assist is off/unavailable, on any failure, or when the message is
+    empty — callers treat that identically to "exactly one task" (the existing
+    single-intent ``collect()`` flow), so multi-task orchestration is a strict
+    superset of today's behavior, never a regression.
+    """
+    if not is_enabled(config) or not (message or "").strip():
+        return None
+    prompt = f"{_now_context(config)}\n\n{_history_block(history)}User request: {message}"
+    parsed = _post_json(config, _ANALYZE_SYSTEM, prompt)
+    if not parsed:
+        return None
+    tasks = parsed.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return None
+    out = []
+    for item in tasks:
+        if isinstance(item, dict) and str(item.get("summary") or "").strip():
+            entities = item.get("entities")
+            out.append({
+                "summary": str(item["summary"]).strip(),
+                "entities": entities if isinstance(entities, dict) else {},
+            })
+    return out or None
+
+
 def _now_context(config) -> str:
     tz_name = config.get("DEFAULT_TIMEZONE") or "UTC"
     now = None

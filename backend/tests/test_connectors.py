@@ -82,12 +82,6 @@ def test_create_event_preview_and_approval(app, make_user, connect_account, monk
     conn = CalendarConnector(user)
     params = {"title": "Sync", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:30:00Z"}
 
-    preview = conn.prepare_write_action("create_event", params)
-    assert preview["requires_confirmation"] is True
-
-    with pytest.raises(ConfirmationRequiredError):
-        conn.execute_approved_action("create_event", params, confirmed=False)
-
     class Svc:
         def events(self):
             class E:
@@ -95,7 +89,24 @@ def test_create_event_preview_and_approval(app, make_user, connect_account, monk
                     return _Exec({"id": "evt1", "htmlLink": "http://x", "hangoutLink": None})
             return E()
 
+        def freebusy(self):
+            class F:
+                def query(_self, **k):
+                    return _Exec({"calendars": {"primary": {"busy": []}}})
+            return F()
+
+    # The preview now runs a (best-effort) conflict check, which needs a real
+    # API client -- mock it before the preview too, not just before execute,
+    # so this never attempts a live token refresh with fixture-dummy creds.
     monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+
+    preview = conn.prepare_write_action("create_event", params)
+    assert preview["requires_confirmation"] is True
+    assert preview["preview"]["conflicts"] == []
+
+    with pytest.raises(ConfirmationRequiredError):
+        conn.execute_approved_action("create_event", params, confirmed=False)
+
     res = conn.execute_approved_action("create_event", params, confirmed=True)
     assert res["status"] == "created" and res["event_id"] == "evt1"
 

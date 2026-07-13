@@ -58,6 +58,30 @@ body {
 }
 .gbtn:hover { background: #f7f8fc; }
 .glogo { width: 18px; height: 18px; }
+
+/* Email + password form on the landing page */
+.or-divider {
+  display: flex; align-items: center; gap: 12px;
+  max-width: 320px; margin: 22px auto 14px; color: var(--muted); font-size: 13px;
+}
+.or-divider::before, .or-divider::after {
+  content: ""; flex: 1; height: 1px; background: var(--line);
+}
+.cred-form {
+  display: flex; flex-direction: column; gap: 10px;
+  max-width: 320px; margin: 0 auto;
+}
+.cred-form input {
+  padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px;
+  font-size: 15px; background: #fff;
+}
+.cred-form input:focus { outline: 2px solid var(--brand); outline-offset: 0; border-color: var(--brand); }
+.cred-form .btn.primary { padding: 11px; font-weight: 700; }
+.cred-toggle { color: var(--muted); font-size: 14px; margin: 12px auto 0; }
+.linklike {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--brand); font: inherit; font-weight: 700; text-decoration: underline;
+}
 .statusline {
   display: inline-flex; align-items: center; gap: 8px;
   max-width: 560px; margin: 0 auto 16px; padding: 8px 12px;
@@ -176,6 +200,43 @@ body {
 .mic.on { background: var(--danger); border-color: var(--danger); color: #fff; animation: micpulse 1.4s infinite; }
 @keyframes micpulse { 0% { box-shadow: 0 0 0 0 rgba(197,34,31,.45); } 70% { box-shadow: 0 0 0 10px rgba(197,34,31,0); } 100% { box-shadow: 0 0 0 0 rgba(197,34,31,0); } }
 
+/* Attach (file upload) button in the composer — matches the mic button. */
+.attach {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
+  border: 1px solid var(--line); background: #fff; color: var(--ink); display: grid; place-items: center;
+}
+.attach:hover:not(:disabled) { background: #f3f4f8; }
+.attach:disabled { opacity: .45; cursor: not-allowed; }
+.attach-spin {
+  width: 18px; height: 18px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--brand); animation: attachspin .7s linear infinite;
+}
+@keyframes attachspin { to { transform: rotate(360deg); } }
+
+/* Row of attached-file chips shown above the input. */
+.attach-row { max-width: 760px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  background: #f3f6fc; border: 1px solid #e1e9f7; border-radius: 999px; padding: 5px 6px 5px 12px; font-size: 13px;
+}
+.attach-icon { flex: 0 0 auto; }
+.attach-thumb { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 6px; object-fit: cover; display: block; }
+.attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-x {
+  flex: 0 0 auto; border: none; background: transparent; cursor: pointer; color: var(--muted);
+  width: 20px; height: 20px; border-radius: 50%; font-size: 16px; line-height: 1; display: grid; place-items: center;
+}
+.attach-x:hover { background: #e1e9f7; color: var(--ink); }
+
+/* Attachments shown inline above the text inside a sent user bubble. */
+.msg-attachments { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.msg-attach-img { display: block; max-width: 220px; max-height: 220px; width: 100%; height: auto; border-radius: 10px; object-fit: cover; }
+.msg-attach-file {
+  display: inline-flex; align-items: center; gap: 6px; align-self: flex-end; max-width: 220px;
+  background: rgba(255, 255, 255, .35); border-radius: 10px; padding: 6px 10px; font-size: 13px;
+}
+.msg-attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* Small icon-only button (e.g. read-aloud toggle in the chat topbar). */
 .icon-btn {
   flex: 0 0 auto; height: 38px; min-width: 38px; padding: 0 8px; border-radius: 10px; cursor: pointer;
@@ -184,9 +245,37 @@ body {
 .icon-btn.on { border-color: var(--brand); background: #e8f0fe; }
 
 .chip { background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; cursor: pointer; font-size: 13px; font-family: inherit; color: var(--ink); }
+
+/* Multi-task orchestration progress checklist (see StepsCard in AutomationChat.tsx). */
+.turn.steps { gap: 6px; }
+.step { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 4px 0; font-size: 14px; }
+.step-icon { flex: 0 0 auto; width: 18px; text-align: center; }
+.step-summary { flex: 1 1 auto; min-width: 0; }
+.step-done .step-summary { color: var(--muted); text-decoration: line-through; text-decoration-color: #c8ccd6; }
+.step-failed .step-icon, .step-failed .step-error { color: var(--danger); }
+.step-skipped .step-icon, .step-skipped .step-summary { color: var(--muted); }
+.step-running .step-icon { animation: blink 1.2s infinite ease-in-out; }
+.step-awaiting_confirmation .step-icon { color: var(--warn); }
+.step-error { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+.step-confirm { display: flex; gap: 6px; flex: 0 0 auto; }
+.step-confirm .btn { padding: 4px 10px; font-size: 12px; }
 .chip:hover { background: #f3f4f8; }
 .chip:disabled { opacity: .55; cursor: not-allowed; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
+
+/* Tap-to-pick which real event to cancel/update. Stacked vertically since a
+   title + date/time reads longer than a one-word suggestion chip. */
+.event-picker { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
+.event-card {
+  display: flex; flex-direction: column; gap: 2px; text-align: left;
+  padding: 10px 12px; background: #f8f9fc; border: 1px solid var(--line);
+  border-radius: 10px; cursor: pointer; font-family: inherit; color: var(--ink);
+  transition: background .12s, border-color .12s;
+}
+.event-card:hover { background: #eef1f8; border-color: var(--brand); }
+.event-card-title { font-weight: 600; font-size: 14px; }
+.event-card-when { color: var(--brand); font-size: 12px; font-weight: 600; }
+.event-card-meta { color: var(--muted); font-size: 12px; }
 
 .panel { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin-top: 16px; box-shadow: var(--shadow); }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
@@ -235,6 +324,39 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
 .chat-actions { flex: 0 0 auto; }
 .chat-actions .email { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Sidebar of previous chats, alongside the chat column. */
+.chat-layout { display: flex; height: 100dvh; overflow: hidden; }
+.chat-layout .chat { flex: 1 1 auto; min-width: 0; height: 100%; }
+.sidebar-toggle { display: none; }
+
+.chat-sidebar {
+  flex: 0 0 260px; width: 260px; height: 100%; overflow-y: auto;
+  background: #fff; border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+}
+.sidebar-new-btn {
+  flex: 0 0 auto; text-align: left; padding: 10px 12px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: #fff; font: inherit; font-weight: 600; color: var(--brand);
+}
+.sidebar-new-btn:hover { background: #f3f4f8; }
+.sidebar-list { flex: 1 1 auto; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.sidebar-empty { padding: 10px 12px; font-size: 13px; }
+.sidebar-item {
+  position: relative; display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+  padding: 9px 32px 9px 12px; border-radius: 10px; border: none; background: transparent; cursor: pointer;
+  font: inherit; color: var(--ink);
+}
+.sidebar-item:hover { background: #f3f4f8; }
+.sidebar-item.active { background: #e8f0fe; }
+.sidebar-item-title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.sidebar-item-when { flex: 0 0 auto; font-size: 11px; color: var(--muted); }
+.sidebar-item-del {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px;
+}
+.sidebar-item-del:hover { background: #e1e9f7; }
+.sidebar-overlay { display: none; }
+
 /* --- Mobile-first: phones and small viewports --- */
 @media (max-width: 640px) {
   .wrap { padding: 16px; }
@@ -261,6 +383,15 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
   .event-row { flex-wrap: wrap; gap: 4px 10px; }
   .event-when { flex-basis: 100%; }
   .event-link { margin-left: 0; }
+
+  /* Sidebar becomes an off-canvas panel behind a hamburger toggle. */
+  .sidebar-toggle { display: grid; }
+  .chat-sidebar {
+    position: fixed; top: 0; left: 0; z-index: 40; width: 280px;
+    transform: translateX(-100%); transition: transform .18s ease; box-shadow: var(--shadow);
+  }
+  .chat-sidebar.open { transform: translateX(0); }
+  .sidebar-overlay { display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, .35); z-index: 30; }
 }
 
 /* ---- Conversation history sidebar (ChatGPT-style) ---- */

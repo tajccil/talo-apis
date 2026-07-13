@@ -10,11 +10,15 @@ from another conversation (or another user) can leak in.
 """
 from __future__ import annotations
 
+from mongoengine.errors import ValidationError
+
 from app.automation import llm_extractor
 from app.models.chat_attachment import ChatAttachment
 from app.models.chat_message import ROLE_USER, ChatMessage
 
 _HISTORY_LIMIT = 12
+_IMAGE_MEMORY_WINDOW = 4
+_IMAGE_TYPES = ("image/jpeg", "image/png")
 _ATTACHMENT_HINTS = (
     "pdf", "document", "the doc", "attachment", "file i", "the file",
     "uploaded", "upload", "photo", "image", "picture", "earlier",
@@ -77,6 +81,57 @@ def recent_attachments(user, conversation_id):
         ChatAttachment.objects(conversation_id=conversation_id, user_id=str(user.id))
         .order_by("-created_at")
     )
+
+
+def recent_image_attachments(user, conversation_id, limit=_IMAGE_MEMORY_WINDOW):
+    """This conversation's last ``limit`` image attachments, oldest-first.
+
+    This is the automatic multimodal memory window: every conversational turn
+    that doesn't match a tool automatically gets these images handed to Gemini
+    alongside the question, so a follow-up like "who issued it?" resolves
+    without the user re-uploading or the message needing to contain a keyword
+    hinting at a file. Bounded so the window can't grow unbounded cost/size as
+    a conversation accumulates images; scoped to this user + conversation only.
+    """
+    if not conversation_id:
+        return []
+    atts = (
+        ChatAttachment.objects(
+            conversation_id=conversation_id,
+            user_id=str(user.id),
+            content_type__in=_IMAGE_TYPES,
+        )
+        .order_by("-created_at")
+        .limit(limit)
+    )
+    return list(reversed(list(atts)))
+
+
+def attachment_objects_by_ids(user, attachment_ids):
+    """Owner-scoped ``ChatAttachment`` rows for the given ids (this turn's files).
+
+    The composer sends the ids of files it attached to the message, so the flow
+    can act on the actual upload instead of guessing from hint words. Unknown or
+    malformed ids are skipped; a bad id must never 500 a chat turn.
+    """
+    if not attachment_ids:
+        return []
+    out = []
+    for aid in attachment_ids:
+        if not isinstance(aid, str):
+            continue
+        try:
+            att = ChatAttachment.objects(id=aid, user_id=str(user.id)).first()
+        except ValidationError:  # not a valid ObjectId
+            att = None
+        if att is not None:
+            out.append(att)
+    return out
+
+
+def attachments_by_ids(user, attachment_ids):
+    """Public dicts for :func:`attachment_objects_by_ids` (safe for API replies)."""
+    return [att.to_public_dict() for att in attachment_objects_by_ids(user, attachment_ids)]
 
 
 def resolve_referenced_attachment(message, user, conversation_id):

@@ -8,28 +8,8 @@ export interface ApiError {
   [key: string]: unknown;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  let res: Response;
-  // FormData (file uploads) is sent as-is: the browser sets the multipart
-  // Content-Type (with boundary) itself, so we must NOT set it here.
-  const isForm = typeof FormData !== "undefined" && body instanceof FormData;
-  try {
-    res = await fetch(path, {
-      method,
-      credentials: "include",
-      headers: body && !isForm ? { "Content-Type": "application/json" } : undefined,
-      body: body === undefined ? undefined : isForm ? (body as FormData) : JSON.stringify(body),
-    });
-  } catch {
-    throw Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
-      status: 0,
-      payload: {
-        error: "backend_unreachable",
-        message: "Backend is not reachable. Is Flask running on port 5000?",
-      },
-    });
-  }
-
+// Parse a fetch Response into T, throwing a normalized error on non-2xx.
+async function handle<T>(res: Response): Promise<T> {
   const text = await res.text();
   let data: unknown = {};
   try {
@@ -51,10 +31,46 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T;
 }
 
+const unreachable = () =>
+  Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
+    status: 0,
+    payload: {
+      error: "backend_unreachable",
+      message: "Backend is not reachable. Is Flask running on port 5000?",
+    },
+  });
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: "include",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw unreachable();
+  }
+  return handle<T>(res);
+}
+
+// Multipart upload (file attachments). No Content-Type header is set — the
+// browser adds the multipart boundary itself from the FormData body.
+async function upload<T>(path: string, form: FormData): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, { method: "POST", credentials: "include", body: form });
+  } catch {
+    throw unreachable();
+  }
+  return handle<T>(res);
+}
+
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
-  postForm: <T>(path: string, form: FormData) => request<T>("POST", path, form),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
   del: <T>(path: string) => request<T>("DELETE", path),
+  upload: <T>(path: string, form: FormData) => upload<T>(path, form),
 };

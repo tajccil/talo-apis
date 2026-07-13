@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
+from app.auth import apple_auth, password_service
 from app.auth.client_redirect import origin_allowed, redirect_to_client
 from app.auth.session import (
     clear_session_cookie,
@@ -18,15 +19,171 @@ from app.auth.session import (
 from app.extensions import limiter
 from app.integrations.core import scope_registry, token_manager
 from app.integrations.google import auth as gauth
+from app.integrations.microsoft import auth as msauth
 from app.models import User
 from app.models.types import utcnow
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 google_oauth_bp = Blueprint("google_oauth", __name__, url_prefix="/api/google")
+microsoft_oauth_bp = Blueprint("microsoft_oauth", __name__, url_prefix="/api/microsoft")
 
 
 def _oauth_limit():
     return current_app.config["OAUTH_RATE_LIMIT"]
+
+
+def _password_limit():
+    return current_app.config["AUTH_PASSWORD_RATE_LIMIT"]
+
+
+def _normalize_email(raw) -> str:
+    return (raw or "").strip().lower() if isinstance(raw, str) else ""
+
+
+def _looks_like_email(email: str) -> bool:
+    return "@" in email and "." in email.split("@")[-1] and len(email) <= 320
+
+
+# --- Email / password auth (US-E1-API-1) ---------------------------------
+@auth_bp.post("/register")
+@limiter.limit(_password_limit)
+def register():
+    """Create an email/password account and issue a session (Argon2id hash)."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    password = body.get("password")
+
+    if not email or not _looks_like_email(email) or not isinstance(password, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "A valid email and password are required."}), 400
+    if password_service.password_too_short(password):
+        return jsonify({
+            "error": "weak_password",
+            "message": f"Password must be at least {password_service.MIN_PASSWORD_LENGTH} characters.",
+        }), 400
+    if password_service.is_password_breached(password):
+        return jsonify({
+            "error": "breached_password",
+            "message": "This password has appeared in a data breach. Please choose another.",
+        }), 400
+
+    existing = User.objects(email=email).first()
+    if existing is not None:
+        if existing.has_password:
+            return jsonify({"error": "email_taken",
+                            "message": "An account with this email already exists."}), 409
+        # Google/Apple-only account: don't silently attach a password.
+        return jsonify({
+            "error": "account_exists_use_oauth",
+            "message": "An account with this email already exists. Please sign in with Google.",
+        }), 409
+
+    user = User(
+        email=email,
+        password_hash=password_service.hash_password(password),
+        display_name=(body.get("display_name") or email.split("@")[0]),
+        last_login_at=utcnow(),
+    )
+    user.save()
+    token = issue_session_token(user)
+    # Return the token for API/mobile clients AND set the httpOnly cookie the
+    # browser SPA authenticates with -- both share the same session JWT.
+    resp = jsonify({"token": token, "user": user.to_public_dict(), "created": True})
+    return set_session_cookie(resp, token), 201
+
+
+@auth_bp.post("/login")
+@limiter.limit(_password_limit)
+def login():
+    """Verify email/password and issue a session; lock after repeated failures."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    password = body.get("password")
+    invalid = (jsonify({"error": "invalid_credentials",
+                        "message": "Incorrect email or password."}), 401)
+
+    if not email or not isinstance(password, str) or not password:
+        return jsonify({"error": "invalid_request",
+                        "message": "Email and password are required."}), 400
+
+    user = User.objects(email=email).first()
+    if user is None:
+        return invalid  # no user enumeration — same generic error
+
+    if password_service.is_locked(user):
+        return jsonify({
+            "error": "account_locked",
+            "message": "Too many failed attempts. Try again in about 15 minutes.",
+        }), 423
+
+    if not user.has_password:
+        return jsonify({
+            "error": "account_exists_use_oauth",
+            "message": "This account was created with Google. Please sign in with Google.",
+        }), 409
+
+    if not password_service.verify_password(user.password_hash, password):
+        password_service.register_failed_login(user)
+        if password_service.is_locked(user):
+            return jsonify({
+                "error": "account_locked",
+                "message": "Too many failed attempts. Try again in about 15 minutes.",
+            }), 423
+        return invalid
+
+    password_service.reset_lockout(user)
+    user.last_login_at = utcnow()
+    user.save()
+    token = issue_session_token(user)
+    resp = jsonify({"token": token, "user": user.to_public_dict(), "created": False})
+    return set_session_cookie(resp, token), 200
+
+
+@auth_bp.post("/forgot-password")
+@limiter.limit(_password_limit)
+def forgot_password():
+    """Trigger a reset email. Always 200 (never reveals whether the email exists)."""
+    body = request.get_json(silent=True) or {}
+    email = _normalize_email(body.get("email"))
+    ok = jsonify({"ok": True,
+                  "message": "If an account exists for that email, a reset link has been sent."})
+
+    user = User.objects(email=email).first() if email else None
+    if user is not None and user.has_password:
+        raw_token = password_service.create_reset_token(user)
+        base = current_app.config["FRONTEND_URL"].rstrip("/")
+        password_service.send_password_reset_email(user, f"{base}/reset-password?token={raw_token}")
+    return ok, 200
+
+
+@auth_bp.post("/reset-password")
+@limiter.limit(_password_limit)
+def reset_password():
+    """Consume a single-use reset token and set a new Argon2id password hash."""
+    body = request.get_json(silent=True) or {}
+    token = body.get("token")
+    new_password = body.get("new_password")
+
+    if not isinstance(token, str) or not token or not isinstance(new_password, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "token and new_password are required."}), 400
+    if password_service.password_too_short(new_password):
+        return jsonify({
+            "error": "weak_password",
+            "message": f"Password must be at least {password_service.MIN_PASSWORD_LENGTH} characters.",
+        }), 400
+    if password_service.is_password_breached(new_password):
+        return jsonify({"error": "breached_password",
+                        "message": "This password has appeared in a data breach. Please choose another."}), 400
+
+    user = password_service.consume_reset_token(token)
+    if user is None:
+        return jsonify({"error": "invalid_or_expired_token",
+                        "message": "This reset link is invalid or has expired."}), 400
+
+    user.password_hash = password_service.hash_password(new_password)
+    password_service.reset_lockout(user)  # a reset also clears any lockout
+    return jsonify({"ok": True, "message": "Your password has been updated."}), 200
 
 
 def _oauth_config_error(missing: list[str]):
@@ -173,6 +330,252 @@ def google_mobile_signin():
         "user": user.to_public_dict(),
         "created": created,
     }), 200
+
+
+# --- Sign in with Apple (native id_token verification) — US-E1-API-4 --------
+def _upsert_user_from_apple_claims(sub: str, email: str) -> tuple[User, bool]:
+    """Find-or-create the user for an Apple ``sub``.
+
+    Cross-provider consistency (US-E1-API-1): if the verified Apple email already
+    belongs to a Google/password account, we LINK Apple to it rather than
+    crashing on the unique-email index or creating a duplicate. Apple only sends
+    the email on first authorization, so later logins match by ``sub`` alone.
+    """
+    user = User.objects(apple_subject_id=sub).first()
+    if user is not None:
+        if email and not user.email:
+            user.email = email
+        user.last_login_at = utcnow()
+        user.save()
+        return user, False
+
+    if email:
+        existing = User.objects(email=email).first()
+        if existing is not None:
+            existing.apple_subject_id = sub  # link Apple to the existing account
+            existing.last_login_at = utcnow()
+            existing.save()
+            return existing, False
+
+    user = User(
+        apple_subject_id=sub,
+        # Apple may withhold the email on repeat logins; keep a stable unique value.
+        email=email or f"{sub}@privaterelay.appleid.local",
+        last_login_at=utcnow(),
+    )
+    user.save()
+    return user, True
+
+
+@auth_bp.post("/apple/mobile")
+@limiter.limit(_oauth_limit)
+def apple_mobile_signin():
+    """Exchange a native Apple identity token for an app session (Bearer JWT)."""
+    if not current_app.config.get("APPLE_CLIENT_ID"):
+        return jsonify({
+            "error": "apple_not_configured",
+            "message": "Apple Sign-In is not configured on the backend.",
+        }), 503
+
+    body = request.get_json(silent=True) or {}
+    identity_token = body.get("identity_token")
+    if not identity_token or not isinstance(identity_token, str):
+        return jsonify({"error": "invalid_request",
+                        "message": "identity_token is required."}), 400
+
+    try:
+        claims = apple_auth.verify_apple_identity_token(identity_token)
+    except Exception:
+        return jsonify({"error": "invalid_identity_token",
+                        "message": "Apple identity token verification failed."}), 401
+
+    sub = claims.get("sub")
+    if not sub:
+        return jsonify({"error": "invalid_identity_token",
+                        "message": "Apple identity token is missing a subject."}), 401
+    email = (claims.get("email") or "").strip().lower()
+
+    user, created = _upsert_user_from_apple_claims(sub, email)
+    return jsonify({
+        "token": issue_session_token(user),
+        "user": user.to_public_dict(),
+        "created": created,
+    }), 200
+
+
+# --- Microsoft OAuth (connect Outlook calendar, read-only) — US-E1-API-3 ----
+def _ms_config_error(missing: list[str]):
+    return jsonify({
+        "error": "oauth_not_configured",
+        "message": "Microsoft OAuth is not configured on the backend.",
+        "missing_config": missing,
+    }), 503
+
+
+@auth_bp.get("/login/microsoft")
+@login_required
+@limiter.limit(_oauth_limit)
+def login_microsoft():
+    """Start connecting the signed-in user's Outlook calendar. Returns the consent URL."""
+    missing = msauth.missing_config()
+    if missing:
+        return _ms_config_error(missing)
+
+    return_to = request.args.get("return_to")
+    if return_to and not _origin_allowed(return_to):
+        return jsonify({"error": "invalid_return_to",
+                        "message": "return_to origin is not allowed."}), 400
+
+    url, _ = msauth.build_authorization_url(
+        flow=msauth.FLOW_CONNECT,
+        user_id=str(g.current_user.id),
+        return_to=return_to,
+    )
+    return jsonify({"authorization_url": url})
+
+
+@auth_bp.get("/signin/microsoft")
+@limiter.limit(_oauth_limit)
+def signin_microsoft():
+    """Start 'Continue with Microsoft'. Returns the consent URL for the frontend.
+
+    Unlike ``/login/microsoft`` (which connects a calendar to an existing
+    session), this creates or signs in a user. No session is required.
+    """
+    missing = msauth.missing_config()
+    if missing:
+        return _ms_config_error(missing)
+
+    return_to = request.args.get("return_to")
+    if return_to and not _origin_allowed(return_to):
+        return jsonify({"error": "invalid_return_to",
+                        "message": "return_to origin is not allowed."}), 400
+
+    url, _ = msauth.build_authorization_url(flow=msauth.FLOW_SIGNIN, return_to=return_to)
+    return jsonify({"authorization_url": url})
+
+
+def _upsert_user_from_microsoft_claims(sub: str, email: str | None, name: str | None):
+    """Find-or-create the user for a Microsoft ``oid``/``sub``.
+
+    Cross-provider consistency, as with Apple: if the email already belongs to a
+    Google/password account we LINK Microsoft to it rather than colliding on the
+    unique-email index or creating a duplicate person.
+    """
+    user = User.objects(microsoft_subject_id=sub).first()
+    if user is not None:
+        if email and not user.email:
+            user.email = email
+        if name and not user.display_name:
+            user.display_name = name
+        user.last_login_at = utcnow()
+        user.save()
+        return user, False
+
+    if email:
+        existing = User.objects(email=email).first()
+        if existing is not None:
+            existing.microsoft_subject_id = sub  # link Microsoft to the existing account
+            existing.display_name = existing.display_name or name
+            existing.last_login_at = utcnow()
+            existing.save()
+            return existing, False
+
+    user = User(
+        microsoft_subject_id=sub,
+        # A work account may expose only a UPN; keep a stable unique value.
+        email=email or f"{sub}@microsoft.local",
+        display_name=name,
+        last_login_at=utcnow(),
+    )
+    user.save()
+    return user, True
+
+
+def _handle_microsoft_signin(state: dict, tokens: dict):
+    """Turn a Microsoft id_token into an app session."""
+    return_to = state.get("return_to")
+    client_return = return_to if return_to and _origin_allowed(return_to) else None
+
+    def fail(slug: str):
+        if client_return:
+            return _redirect_to_client(client_return, auth_error=slug)
+        return _frontend_redirect("/", auth_error=slug)
+
+    # The id_token came straight from Microsoft's token endpoint over TLS in
+    # exchange for our client secret, so its claims are trusted unverified.
+    claims = msauth.read_id_token_claims(tokens.get("id_token") or "")
+    sub = claims.get("oid") or claims.get("sub")
+    if not sub:
+        return fail("no_id_token")
+
+    email = (claims.get("email") or claims.get("preferred_username") or "").strip() or None
+    try:
+        user, _created = _upsert_user_from_microsoft_claims(sub, email, claims.get("name"))
+    except Exception:
+        return fail("invalid_id_token")
+
+    token = issue_session_token(user)
+    if client_return:
+        return _redirect_to_client(client_return, token=token)
+
+    resp = _frontend_redirect("/dashboard", signed_in="1")
+    return set_session_cookie(resp, token)
+
+
+@microsoft_oauth_bp.get("/oauth/callback")
+@limiter.limit(_oauth_limit)
+def microsoft_oauth_callback():
+    """Microsoft redirect URI: validate state, exchange code, store the connection."""
+    if request.args.get("error"):
+        return _frontend_redirect("/", connect_error=request.args.get("error"))
+
+    code = request.args.get("code")
+    state_raw = request.args.get("state")
+    if not code or not state_raw:
+        return _frontend_redirect("/", connect_error="missing_code_or_state")
+
+    try:
+        state = msauth.read_state(state_raw)  # forged/expired -> raises (CSRF guard)
+    except Exception:
+        return _frontend_redirect("/", connect_error="invalid_state")
+
+    # Only now is the flow known, so failures below can name the right error param.
+    is_signin = state.get("flow") == msauth.FLOW_SIGNIN
+    error_key = "auth_error" if is_signin else "connect_error"
+
+    # Redeem for exactly the scopes this flow consented to, never the union: a
+    # sign-in code redeemed for Calendars.Read is rejected by Microsoft. States
+    # minted before scopes were recorded fall back on the flow, not on _scopes().
+    scopes = state.get("scopes") or (msauth.SIGNIN_SCOPES if is_signin else None)
+    try:
+        tokens = msauth.exchange_code(code, state["cv"], scopes=scopes)
+    except Exception:
+        return _frontend_redirect("/", **{error_key: "token_exchange_failed"})
+
+    if is_signin:
+        return _handle_microsoft_signin(state, tokens)
+
+    # Connect: the encrypted state is unforgeable, so trusting its user_id is safe.
+    user = User.objects(id=state.get("user_id")).first() if state.get("user_id") else None
+    if user is None:
+        return _frontend_redirect("/", connect_error="session_mismatch")
+
+    account_id, email = msauth.account_identity(tokens)
+    token_manager.save_connection(
+        user=user,
+        provider="microsoft",
+        provider_account_id=account_id or email or "microsoft",
+        refresh_token=tokens.get("refresh_token"),
+        scopes=msauth.granted_scope_list(tokens),
+        access_token=tokens.get("access_token"),
+        expires_in=tokens.get("expires_in"),
+    )
+
+    return_to = state.get("return_to")
+    if return_to and _origin_allowed(return_to):
+        return redirect_to_client(return_to, connected="microsoft")
+    return _frontend_redirect("/dashboard", connected="microsoft")
 
 
 def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):

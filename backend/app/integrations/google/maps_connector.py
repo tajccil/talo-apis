@@ -14,12 +14,21 @@ import requests
 from flask import current_app
 
 from app.integrations.core.base_connector import READ, GoogleConnector
-from app.integrations.core.permission_policy import IntegrationError, MapsNotConfiguredError
+from app.integrations.core.permission_policy import (
+    IntegrationError,
+    MapsNotConfiguredError,
+    UpstreamServiceError,
+)
 
 PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 PLACE_DETAILS_URL = "https://places.googleapis.com/v1/places/{place_id}"
 ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
 ROUTE_MATRIX_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
+
+# Traffic-aware routing is only supported for these modes; WALK/BICYCLE/TRANSIT
+# ignore live traffic, so we silently fall back to a plain route for them.
+_TRAFFIC_MODES = {"DRIVE", "TWO_WHEELER"}
 
 
 class MapsConnector(GoogleConnector):
@@ -33,12 +42,22 @@ class MapsConnector(GoogleConnector):
         {"name": "place_details", "mode": READ, "description": "Details for a place id.",
          "params": {"place_id": "string"}},
         {"name": "get_directions", "mode": READ,
-         "description": "Distance, duration, and a map between two places.",
+         "description": "Distance, duration, and a route between two places, optionally "
+                        "through multiple stops and accounting for live traffic. Use this "
+                        "for 'distance from A to B', 'directions', and 'plan a route through "
+                        "X and Y'.",
          "params": {"origin": "address or 'lat,lng'", "destination": "address or 'lat,lng'",
-                    "travel_mode": "DRIVE|WALK|BICYCLE|TRANSIT"}},
+                    "intermediates": "optional [address] stops between origin and destination",
+                    "travel_mode": "DRIVE|WALK|BICYCLE|TRANSIT",
+                    "traffic_aware": "bool - factor in current traffic (DRIVE only)",
+                    "optimize_order": "bool - reorder the stops for the fastest route"}},
         {"name": "distance_matrix", "mode": READ,
          "description": "Distances/durations between multiple origins and destinations.",
          "params": {"origins": "[address]", "destinations": "[address]", "travel_mode": "DRIVE"}},
+        {"name": "reverse_geocode", "mode": READ,
+         "description": "Turn coordinates into a readable street address / place name. Use "
+                        "this to answer 'where am I' from the user's current location.",
+         "params": {"location": "'lat,lng'"}},
     ]
 
     # Maps does not use OAuth -- override the OAuth-based behaviors.
@@ -57,6 +76,7 @@ class MapsConnector(GoogleConnector):
             "service": "maps",
             "label": self.label,
             "description": "Place search, distances, and directions via a server API key.",
+            "provider": self.provider,
             "requires_oauth": False,
             "connected": configured,
             "status": "available" if configured else "not_configured",
@@ -126,27 +146,46 @@ class MapsConnector(GoogleConnector):
         if not (origin and destination):
             raise IntegrationError("'origin' and 'destination' are required.")
         travel_mode = (params.get("travel_mode") or "DRIVE").upper()
+
+        intermediates = [s for s in (params.get("intermediates") or []) if s]
+        optimize = bool(params.get("optimize_order")) and len(intermediates) > 1
+        # Traffic is only meaningful for driving; asking for it on WALK/TRANSIT
+        # would make Google reject the request, so gate it.
+        traffic_aware = bool(params.get("traffic_aware")) and travel_mode in _TRAFFIC_MODES
+
+        body: dict = {
+            # computeRoutes: origin/destination ARE Waypoint objects directly.
+            # (The distanceMatrix endpoint below wraps them under "waypoint";
+            # this one must not, or Google returns 400 INVALID_ARGUMENT.)
+            "origin": self._waypoint(origin),
+            "destination": self._waypoint(destination),
+            "travelMode": travel_mode,
+        }
+        if intermediates:
+            body["intermediates"] = [self._waypoint(s) for s in intermediates]
+        if optimize:
+            body["optimizeWaypointOrder"] = True
+        if traffic_aware:
+            # TRAFFIC_AWARE_OPTIMAL is higher-quality but slower; AWARE is enough.
+            body["routingPreference"] = "TRAFFIC_AWARE"
+
+        field_mask = ("routes.distanceMeters,routes.duration,routes.staticDuration,"
+                      "routes.polyline.encodedPolyline,routes.optimizedIntermediateWaypointIndex")
         resp = requests.post(
             ROUTES_URL,
             headers={
                 "Content-Type": "application/json",
                 "X-Goog-Api-Key": self._api_key(),
-                "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline",
+                "X-Goog-FieldMask": field_mask,
             },
-            json={
-                # computeRoutes: origin/destination ARE Waypoint objects directly.
-                # (The distanceMatrix endpoint below wraps them under "waypoint";
-                # this one must not, or Google returns 400 INVALID_ARGUMENT.)
-                "origin": self._waypoint(origin),
-                "destination": self._waypoint(destination),
-                "travelMode": travel_mode,
-            },
+            json=body,
             timeout=15,
         )
         resp.raise_for_status()
         routes = resp.json().get("routes", [])
         if not routes:
-            return {"origin": origin, "destination": destination, "routes": [], "count": 0}
+            return {"origin": origin, "destination": destination,
+                    "intermediates": intermediates, "routes": [], "count": 0}
         route = routes[0]
         polyline = (route.get("polyline") or {}).get("encodedPolyline")
         meters = route.get("distanceMeters")
@@ -156,13 +195,52 @@ class MapsConnector(GoogleConnector):
             "travel_mode": travel_mode,
             "distance_meters": meters,
             "distance_km": round(meters / 1000, 2) if meters else None,
-            "duration": route.get("duration"),
+            "duration": route.get("duration"),  # includes traffic when traffic_aware
+            "duration_no_traffic": route.get("staticDuration"),
+            "traffic_aware": traffic_aware,
             "encoded_polyline": polyline,
         }
+        if intermediates:
+            order = route.get("optimizedIntermediateWaypointIndex")
+            result["stops"] = ([intermediates[i] for i in order] if order else intermediates)
+            result["optimized"] = bool(order)
         # A server-proxied static map URL (no key exposed to the browser).
         if polyline:
             result["static_map_path"] = "/api/maps/static-map?" + urlencode({"polyline": polyline})
         return result
+
+    def read_reverse_geocode(self, params: dict) -> dict:
+        location = params.get("location")
+        if not location:
+            raise IntegrationError("'location' ('lat,lng') is required.")
+        resp = requests.get(
+            GEOCODE_URL,
+            params={"latlng": location, "key": self._api_key()},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        # The Geocoding API returns HTTP 200 even on failure; the real outcome is
+        # in ``status``. ZERO_RESULTS is a legitimate "no address here"; anything
+        # else (REQUEST_DENIED when the API isn't enabled, OVER_QUERY_LIMIT, ...)
+        # is a server-side error the user should see, not a silent blank.
+        status = data.get("status")
+        if status not in ("OK", "ZERO_RESULTS"):
+            raise UpstreamServiceError(
+                f"Reverse geocoding failed ({status}): "
+                f"{data.get('error_message') or 'see Google Cloud Console.'}",
+                provider=self.provider, service=self.service_key,
+            )
+        results = data.get("results", [])
+        if not results:
+            return {"location": location, "address": None, "found": False}
+        best = results[0]
+        return {
+            "location": location,
+            "address": best.get("formatted_address"),
+            "place_id": best.get("place_id"),
+            "found": True,
+        }
 
     def read_distance_matrix(self, params: dict) -> dict:
         origins = params.get("origins") or []

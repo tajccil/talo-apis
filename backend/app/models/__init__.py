@@ -26,6 +26,21 @@ from app.models.chat_attachment import (
 )
 from app.models.chat_message import ROLE_ASSISTANT, ROLE_USER, ChatMessage
 from app.models.conversation import Conversation
+from app.models.ios_synced_event import IosSyncedEvent
+from app.models.token_lock import TokenLock
+from app.models.orchestration_run import (
+    RUN_AWAITING_CONFIRMATION,
+    RUN_DONE,
+    RUN_PLANNING,
+    RUN_RUNNING as ORCH_RUN_RUNNING,
+    TASK_AWAITING_CONFIRMATION,
+    TASK_DONE,
+    TASK_FAILED,
+    TASK_PENDING,
+    TASK_RUNNING,
+    TASK_SKIPPED,
+    OrchestrationRun,
+)
 from app.models.connected_account import (
     CONNECTION_ACTIVE,
     CONNECTION_EXPIRED,
@@ -44,6 +59,7 @@ __all__ = [
     "ATTACHMENT_FAILED",
     "Conversation",
     "ChatMessage",
+    "IosSyncedEvent",
     "ROLE_USER",
     "ROLE_ASSISTANT",
     "AutomationWorkflow",
@@ -61,4 +77,16 @@ __all__ = [
     "RUN_SUCCEEDED",
     "RUN_FAILED",
     "RUN_REJECTED",
+    "OrchestrationRun",
+    "RUN_PLANNING",
+    "ORCH_RUN_RUNNING",
+    "RUN_AWAITING_CONFIRMATION",
+    "RUN_DONE",
+    "TASK_PENDING",
+    "TASK_AWAITING_CONFIRMATION",
+    "TASK_RUNNING",
+    "TASK_DONE",
+    "TASK_FAILED",
+    "TASK_SKIPPED",
+    "TokenLock",
 ]

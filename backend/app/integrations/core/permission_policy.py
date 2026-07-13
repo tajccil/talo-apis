@@ -81,7 +81,8 @@ def has_service(user, service_key: str) -> bool:
         return False
     if not svc.requires_oauth:
         return True  # e.g. maps (api-key based); availability checked elsewhere
-    account = get_connected_account(user)
+    # Each provider has its own grant: a Google connection says nothing about Outlook.
+    account = get_connected_account(user, provider=svc.provider)
     if not account or account.connection_status != CONNECTION_ACTIVE:
         return False
     return account.has_scopes(scope_registry.required_scopes_for(service_key))
@@ -93,7 +94,7 @@ def require_connected_service(user, service_key: str) -> ConnectedAccount | None
         raise IntegrationError(f"Unknown service '{service_key}'.")
     if not svc.requires_oauth:
         return None
-    account = get_connected_account(user)
+    account = get_connected_account(user, provider=svc.provider)
     if not account or account.connection_status != CONNECTION_ACTIVE:
         raise NotConnectedError(f"{svc.label} is not connected.", service=service_key)
     required = scope_registry.required_scopes_for(service_key)

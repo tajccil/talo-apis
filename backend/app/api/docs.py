@@ -1,0 +1,581 @@
+"""OpenAPI 3.1 spec and Swagger UI.
+
+The spec is derived from ``app.url_map`` at request time, so a new route shows
+up in the docs the moment it is registered -- there is no second list to keep in
+sync. Operations are marked secured by reading ``__login_required__``, which
+``login_required`` stamps onto the view function.
+
+Only what cannot be introspected is declared by hand: request bodies in
+``_OVERLAY``, query parameters, and the enums that make Swagger UI render a
+dropdown instead of a free-text box.
+
+Served at ``/api/docs`` (UI) and ``/api/openapi.json`` (spec); set
+``ENABLE_API_DOCS=false`` to remove both routes.
+"""
+from __future__ import annotations
+
+import re
+
+from flask import Blueprint, current_app, jsonify, render_template_string
+
+docs_bp = Blueprint("docs", __name__, url_prefix="/api")
+
+# Flask "<int:workflow_id>" / "<service>" -> OpenAPI "{workflow_id}" / "{service}"
+_PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
+
+# --- Enumerations -------------------------------------------------------
+# Kept in step with their sources by test_openapi_docs.py, which imports the
+# real registries and fails if these drift.
+SERVICES = [
+    "gmail", "contacts", "calendar", "tasks", "meet", "maps", "weather",
+    "outlook_calendar", "outlook_mail", "outlook_contacts", "microsoft_todo",
+    "onenote", "microsoft_teams",
+]
+CHAT_ROLES = ["user", "assistant"]
+TRAVEL_MODES = ["DRIVE", "WALK", "BICYCLE", "TRANSIT"]
+
+_OBJECT_ID = {
+    "type": "string",
+    "pattern": "^[0-9a-fA-F]{24}$",
+    "description": "24-character hex ObjectId.",
+}
+
+# Path parameters are discovered automatically; these give them real schemas so
+# `service` renders as a dropdown rather than a text box.
+_PATH_PARAM_SCHEMAS: dict[str, dict] = {
+    "service": {"type": "string", "enum": SERVICES},
+    "workflow_id": _OBJECT_ID,
+    "conversation_id": _OBJECT_ID,
+    "attachment_id": _OBJECT_ID,
+}
+
+_TAG_DESCRIPTIONS = {
+    "audit": "Read-only audit trail, scoped to the signed-in user.",
+    "auth": "Registration, sign-in, and OAuth sign-in flows.",
+    "automation": "Workflow interpretation, approval, and execution.",
+    "brief": "The Daily Brief home-screen feed (today's events, plus placeholders).",
+    "calendar": "Unified calendar across Google, Microsoft, and iOS.",
+    "chat": "Conversations, messages, and attachments.",
+    "connections": "Connect and revoke third-party accounts.",
+    "docs": "This documentation and its OpenAPI spec.",
+    "google_oauth": "Google OAuth redirect endpoints.",
+    "maps": "Directions, places search, and static maps.",
+    "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
+    "system": "Health and diagnostics.",
+}
+
+_ERROR_SCHEMA = {
+    "type": "object",
+    "properties": {"error": {"type": "string"}, "message": {"type": "string"}},
+}
+
+
+# --- Small builders -----------------------------------------------------
+def _body(properties: dict, required: list[str] | None = None) -> dict:
+    schema: dict = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    return {"required": bool(required), "content": {"application/json": {"schema": schema}}}
+
+
+def _q(name: str, schema: dict, description: str = "", required: bool = False) -> dict:
+    param = {"name": name, "in": "query", "required": required, "schema": schema}
+    if description:
+        param["description"] = description
+    return param
+
+
+_STR = {"type": "string"}
+_OBJ = {"type": "object", "additionalProperties": True}
+_RETURN_TO = _q("return_to", _STR, "Client URL to bounce back to. Must be an allowed origin.")
+
+# OAuth providers redirect here; the browser supplies these, not the caller.
+_OAUTH_CALLBACK_PARAMS = [
+    _q("code", _STR, "Authorization code issued by the provider."),
+    _q("state", _STR, "Opaque encrypted state minted when the flow started."),
+    _q("error", _STR, "Present instead of `code` when the user denies consent."),
+]
+
+
+# Hand-declared request bodies and query parameters, keyed by (path, method).
+# Path parameters are added automatically and must not be repeated here.
+_OVERLAY: dict[tuple[str, str], dict] = {
+    # --- auth ---
+    ("/api/auth/register", "post"): {
+        "requestBody": _body(
+            {
+                "email": {"type": "string", "format": "email"},
+                "password": {"type": "string", "format": "password", "minLength": 8},
+                "display_name": {"type": "string", "description": "Defaults to the email local-part."},
+            },
+            ["email", "password"],
+        ),
+        "responses": {"201": {"description": "User created; returns a session JWT and the user."}},
+    },
+    ("/api/auth/login", "post"): {
+        "requestBody": _body(
+            {
+                "email": {"type": "string", "format": "email"},
+                "password": {"type": "string", "format": "password"},
+            },
+            ["email", "password"],
+        ),
+        "responses": {"200": {"description": "Returns a session JWT and the user."}},
+    },
+    ("/api/auth/forgot-password", "post"): {
+        "requestBody": _body({"email": {"type": "string", "format": "email"}}, ["email"]),
+        "responses": {"200": {"description": "Always 200, whether or not the email exists."}},
+    },
+    ("/api/auth/reset-password", "post"): {
+        "requestBody": _body(
+            {
+                "token": {"type": "string", "description": "Single-use token from the reset email."},
+                "new_password": {"type": "string", "format": "password", "minLength": 8},
+            },
+            ["token", "new_password"],
+        ),
+    },
+    ("/api/auth/google/mobile", "post"): {
+        "requestBody": _body(
+            {"id_token": {"type": "string", "description": "Google ID token from the native SDK."}},
+            ["id_token"],
+        ),
+    },
+    ("/api/auth/apple/mobile", "post"): {
+        "requestBody": _body(
+            {"identity_token": {"type": "string", "description": "Apple identity token."}},
+            ["identity_token"],
+        ),
+    },
+    ("/api/auth/login/google", "get"): {
+        "parameters": [_RETURN_TO],
+        "responses": {"200": {"description": "`{\"authorization_url\": \"...\"}`"}},
+    },
+    ("/api/auth/signin/microsoft", "get"): {
+        "description": (
+            "'Continue with Microsoft'. Creates or signs in a user and needs **no** session. "
+            "Requests identity scopes only (`openid email profile`) — never the calendar. "
+            "Returns a JSON `authorization_url` for the caller to redirect to. Contrast with "
+            "`/api/auth/login/microsoft`, which connects a calendar to an existing session."
+        ),
+        "parameters": [_RETURN_TO],
+        "responses": {
+            "200": {"description": "`{\"authorization_url\": \"...\"}`"},
+            "400": {"description": "`invalid_return_to`."},
+            "503": {"description": "`oauth_not_configured`."},
+        },
+    },
+    ("/api/auth/login/microsoft", "get"): {
+        "description": (
+            "Starts connecting the **signed-in** user's Outlook calendar. This is not a "
+            "sign-in endpoint: it requires an existing session and returns a JSON "
+            "`authorization_url` for the caller to redirect to. For sign-in, use "
+            "`/api/auth/signin/microsoft`."
+        ),
+        "parameters": [_RETURN_TO],
+        "responses": {
+            "200": {"description": "`{\"authorization_url\": \"https://login.microsoftonline.com/...\"}`"},
+            "503": {"description": "`oauth_not_configured` — Microsoft credentials are absent."},
+        },
+    },
+    ("/api/google/oauth/callback", "get"): {"parameters": _OAUTH_CALLBACK_PARAMS},
+    ("/api/microsoft/oauth/callback", "get"): {"parameters": _OAUTH_CALLBACK_PARAMS},
+
+    # --- audit ---
+    ("/api/audit/logs", "get"): {
+        "parameters": [
+            _q(
+                "limit",
+                {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "Clamped to 1..200. Unparseable values fall back to 50.",
+            )
+        ],
+    },
+
+    # --- automation ---
+    ("/api/automation/interpret", "post"): {
+        "requestBody": _body(
+            {"instruction": {"type": "string", "example": "email dana the Q3 numbers"}},
+            ["instruction"],
+        ),
+    },
+    ("/api/automation/collect", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string"},
+                "state": {**_OBJ, "description": "Slot-filling state echoed from the prior turn."},
+                "conversation_id": _OBJECT_ID,
+            },
+            ["message"],
+        ),
+    },
+    ("/api/automation/chat/stream", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string"},
+                "state": {**_OBJ, "description": "Slot-filling state echoed from the prior turn."},
+                "conversation_id": _OBJECT_ID,
+                "attachment_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            ["message"],
+        ),
+    },
+    ("/api/automation/execute", "post"): {
+        "requestBody": _body(
+            {
+                "tool": {"type": "string", "example": "gmail.send_email"},
+                "params": _OBJ,
+                "confirmed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Must be true for tools that require confirmation.",
+                },
+                "state": _OBJ,
+            },
+            ["tool"],
+        ),
+    },
+    ("/api/automation/approve", "post"): {
+        "requestBody": _body({"tool": {"type": "string"}, "params": _OBJ}, ["tool"]),
+    },
+    ("/api/automation/orchestrate", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string", "example": "Schedule a meeting tomorrow at 4pm with "
+                                                           "John, create a Teams meeting, and email him the agenda."},
+                "conversation_id": _OBJECT_ID,
+            },
+            ["message"],
+        ),
+    },
+    ("/api/automation/orchestrate/{run_id}/confirm", "post"): {
+        "requestBody": _body(
+            {
+                "task_id": {"type": "string"},
+                "approve": {"type": "boolean", "default": False},
+            },
+            ["task_id"],
+        ),
+    },
+    ("/api/automation/workflows", "post"): {
+        "requestBody": _body(
+            {
+                "name": {"type": "string"},
+                "natural_language_goal": {"type": "string"},
+                "trigger_type": {"type": "string", "default": "manual"},
+                "trigger_config": _OBJ,
+                "action_config": _OBJ,
+                "enabled": {"type": "boolean", "default": False},
+            },
+            ["name"],
+        ),
+        "responses": {"201": {"description": "Workflow created."}},
+    },
+    ("/api/automation/workflows/{workflow_id}", "patch"): {
+        "requestBody": _body(
+            {
+                "name": {"type": "string"},
+                "natural_language_goal": {"type": "string"},
+                "trigger_type": {"type": "string"},
+                "trigger_config": _OBJ,
+                "action_config": _OBJ,
+                "enabled": {"type": "boolean"},
+            }
+        ),
+    },
+
+    # --- calendar ---
+    ("/api/calendar/events", "get"): {
+        "parameters": [
+            _q("start", {"type": "string", "format": "date-time"}, "ISO 8601. Defaults to now."),
+            _q("end", {"type": "string", "format": "date-time"}, "ISO 8601. Defaults to now + 7 days."),
+        ],
+    },
+    ("/api/calendar/ios-sync", "post"): {
+        "description": "Full-replace: prior device-synced rows are soft-deleted, then the batch is inserted.",
+        "requestBody": _body(
+            {
+                "events": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["title", "start_time", "end_time"],
+                        "properties": {
+                            "title": {"type": "string"},
+                            "start_time": {"type": "string", "format": "date-time"},
+                            "end_time": {"type": "string", "format": "date-time"},
+                            "location": {"type": "string"},
+                        },
+                    },
+                }
+            },
+            ["events"],
+        ),
+    },
+
+    # --- chat ---
+    ("/api/chat/attachments", "post"): {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {
+                            "file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": "PDF, JPEG, or PNG.",
+                            },
+                            "conversation_id": _OBJECT_ID,
+                        },
+                    }
+                }
+            },
+        },
+        "responses": {
+            "400": {"description": "`no_file` or `unsupported_file_type`."},
+            "413": {"description": "`file_too_large`."},
+        },
+    },
+    ("/api/chat/conversations", "post"): {
+        "requestBody": _body({"title": {"type": "string", "maxLength": 200}}),
+        "responses": {"201": {"description": "Conversation created."}},
+    },
+    ("/api/chat/conversations", "get"): {
+        "parameters": [
+            _q("limit", {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}),
+            _q("offset", {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0}),
+        ],
+    },
+    ("/api/chat/conversations/{conversation_id}/messages", "get"): {
+        "parameters": [
+            _q("limit", {"type": "integer", "minimum": 1, "maximum": 500, "default": 200}),
+            _q("offset", {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 0}),
+        ],
+    },
+    ("/api/chat/conversations/{conversation_id}/messages", "post"): {
+        "requestBody": _body(
+            {
+                "role": {"type": "string", "enum": CHAT_ROLES},
+                "text": {"type": "string"},
+                "result": {**_OBJ, "description": "Structured tool result, for assistant turns."},
+                "kind": {"type": "string"},
+                "tool": {"type": "string"},
+                "attachment_ids": {"type": "array", "items": _OBJECT_ID},
+            },
+            ["role"],
+        ),
+        "responses": {
+            "400": {
+                "description": (
+                    "`bad_request` — `role` is not `user`/`assistant`, or `result` is not an object."
+                )
+            },
+            "404": {"description": "`not_found` — conversation missing, or owned by another user."},
+        },
+    },
+
+    # --- connections ---
+    ("/api/connections/{service}/connect", "post"): {
+        "requestBody": _body({"return_to": {"type": "string"}}),
+        "responses": {
+            "200": {"description": "`{\"authorization_url\": \"...\"}` for incremental consent."},
+            "404": {"description": "`unknown_service`."},
+        },
+    },
+    ("/api/connections/{service}/disconnect", "post"): {
+        "responses": {"404": {"description": "`unknown_service`."}},
+    },
+    ("/api/connections/{service}/capabilities", "get"): {
+        "responses": {"404": {"description": "`unknown_service`."}},
+    },
+
+    # --- maps ---
+    ("/api/maps/search", "post"): {
+        "requestBody": _body(
+            {
+                "query": {"type": "string", "example": "coffee near Shoreditch"},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                "place_id": {"type": "string", "description": "Fetch one place instead of searching."},
+            },
+            ["query"],
+        ),
+    },
+    ("/api/maps/directions", "post"): {
+        "requestBody": _body(
+            {
+                "origin": {"type": "string"},
+                "destination": {"type": "string"},
+                "travel_mode": {"type": "string", "enum": TRAVEL_MODES, "default": "DRIVE"},
+            },
+            ["origin", "destination"],
+        ),
+    },
+    ("/api/maps/distance-matrix", "post"): {
+        "requestBody": _body(
+            {
+                "origins": {"type": "array", "items": _STR},
+                "destinations": {"type": "array", "items": _STR},
+                "travel_mode": {"type": "string", "enum": TRAVEL_MODES, "default": "DRIVE"},
+            },
+            ["origins", "destinations"],
+        ),
+    },
+    ("/api/maps/static-map", "get"): {
+        "description": "Proxies Google Static Maps so `GOOGLE_MAPS_API_KEY` never reaches the browser.",
+        "parameters": [
+            _q("size", {"type": "string", "default": "640x400"}, "WIDTHxHEIGHT in pixels."),
+            _q("scale", {"type": "string", "default": "2"}),
+            _q("polyline", _STR, "Encoded polyline; drawn as the route path."),
+            _q("markers", {"type": "array", "items": _STR}, "Repeatable."),
+            _q("center", _STR, "`lat,lng` or a place name."),
+            _q("zoom", _STR),
+        ],
+        "responses": {
+            "200": {"description": "PNG image.", "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
+            "502": {"description": "`static_map_failed` — upstream Google error."},
+        },
+    },
+}
+
+
+def _openapi_path(rule) -> str:
+    return _PARAM_RE.sub(r"{\1}", str(rule))
+
+
+def _tag_for(endpoint: str) -> str:
+    return endpoint.split(".")[0] if "." in endpoint else "system"
+
+
+def _summary(view) -> str:
+    doc = (view.__doc__ or "").strip()
+    return doc.splitlines()[0] if doc else ""
+
+
+def build_spec() -> dict:
+    app = current_app
+    paths: dict[str, dict] = {}
+    used_tags: set[str] = set()
+
+    for rule in app.url_map.iter_rules():
+        if rule.endpoint == "static":
+            continue
+        methods = sorted(rule.methods - {"HEAD", "OPTIONS"})
+        if not methods:
+            continue
+
+        view = app.view_functions[rule.endpoint]
+        secured = getattr(view, "__login_required__", False)
+        path = _openapi_path(rule)
+        tag = _tag_for(rule.endpoint)
+        used_tags.add(tag)
+
+        path_params = [
+            {
+                "name": arg,
+                "in": "path",
+                "required": True,
+                "schema": _PATH_PARAM_SCHEMAS.get(arg, {"type": "string"}),
+            }
+            for arg in sorted(rule.arguments)
+        ]
+
+        for method in methods:
+            operation: dict = {
+                "operationId": f"{rule.endpoint}_{method.lower()}",
+                "tags": [tag],
+                "summary": _summary(view),
+                "responses": {"200": {"description": "Success"}},
+            }
+            if path_params:
+                operation["parameters"] = list(path_params)
+            if secured:
+                operation["security"] = [{"bearerAuth": []}, {"cookieAuth": []}]
+                operation["responses"]["401"] = {
+                    "description": "Missing or invalid session.",
+                    "content": {"application/json": {"schema": _ERROR_SCHEMA}},
+                }
+
+            override = _OVERLAY.get((path, method.lower()))
+            if override:
+                # Never mutate _OVERLAY: it is module-level and reused per request.
+                operation["responses"] = {
+                    **operation["responses"],
+                    **override.get("responses", {}),
+                }
+                for key, value in override.items():
+                    if key == "responses":
+                        continue
+                    if key == "parameters":
+                        # Query params are declared by hand; path params are derived.
+                        operation["parameters"] = path_params + list(value)
+                    else:
+                        operation[key] = value
+
+            paths.setdefault(path, {})[method.lower()] = operation
+
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Google Automation Hub API",
+            "version": "1.0.0",
+            "description": (
+                "Authenticate via `POST /api/auth/register` or `POST /api/auth/login`, then "
+                "click **Authorize** and paste the returned JWT. Browser clients receive the "
+                "same JWT as an httpOnly cookie."
+            ),
+        },
+        "servers": [{"url": "/"}],
+        "tags": [{"name": t, "description": _TAG_DESCRIPTIONS.get(t, "")} for t in sorted(used_tags)],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"},
+                "cookieAuth": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": app.config["SESSION_COOKIE_NAME"],
+                },
+            },
+            "schemas": {"Error": _ERROR_SCHEMA},
+        },
+        "paths": paths,
+    }
+
+
+_SWAGGER_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Automation Hub API</title>
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css" />
+  </head>
+  <body>
+    <div id="swagger-ui"></div>
+    <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js" crossorigin></script>
+    <script>
+      window.ui = SwaggerUIBundle({
+        url: "{{ spec_url }}",
+        dom_id: "#swagger-ui",
+        persistAuthorization: true,
+        deepLinking: true,
+        tryItOutEnabled: true,
+      });
+    </script>
+  </body>
+</html>
+"""
+
+
+@docs_bp.get("/openapi.json")
+def openapi_json():
+    """Machine-readable OpenAPI 3.1 description of every registered route."""
+    return jsonify(build_spec())
+
+
+@docs_bp.get("/docs")
+def swagger_ui():
+    """Interactive Swagger UI for exploring and calling the API."""
+    return render_template_string(_SWAGGER_HTML, spec_url="/api/openapi.json")

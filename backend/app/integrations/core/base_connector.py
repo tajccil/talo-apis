@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
+import logging
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
@@ -25,48 +26,28 @@ from app.integrations.core import permission_policy as pp
 READ = "read"
 WRITE = "write"
 
+log = logging.getLogger(__name__)
+
 
 class BaseConnector(ABC):
+    """Provider-neutral connector.
+
+    Status, permissions, dispatch, and audit live here and work for any provider.
+    A provider subclass supplies only its API client and its error translation --
+    see ``GoogleConnector`` and ``MicrosoftConnector``.
+    """
+
     key: str = "base"
     label: str = "Base"
     provider: str = "google"
+    provider_label: str = "the provider"  # used in user-facing upstream errors
     service_key: str | None = None
-
-    def __init__(self, user):
-        self.user = user
-
-    @abstractmethod
-    def connect(self) -> dict: ...
-
-    @abstractmethod
-    def disconnect(self) -> dict: ...
-
-    @abstractmethod
-    def connection_status(self) -> dict: ...
-
-    @abstractmethod
-    def list_capabilities(self) -> list[dict]: ...
-
-    @abstractmethod
-    def validate_permissions(self) -> None: ...
-
-    @abstractmethod
-    def execute_read_action(self, action: str, params: dict | None = None) -> dict: ...
-
-    @abstractmethod
-    def prepare_write_action(self, action: str, params: dict | None = None) -> dict: ...
-
-    @abstractmethod
-    def execute_approved_action(self, action: str, params: dict | None = None, confirmed: bool = False) -> dict: ...
-
-
-class GoogleConnector(BaseConnector):
-    provider = "google"
-    google_api: str | None = None
-    google_api_version: str | None = None
 
     # Subclasses declare: [{"name","mode","description","params": {...}}]
     CAPABILITIES: list[dict] = []
+
+    def __init__(self, user):
+        self.user = user
 
     # --- account / permissions ---
     def account(self):
@@ -101,6 +82,7 @@ class GoogleConnector(BaseConnector):
             "service": self.service_key,
             "label": svc.label,
             "description": svc.description,
+            "provider": svc.provider,
             "requires_oauth": svc.requires_oauth,
             "connected": connected,
             "status": (account.connection_status if account and connected else "not_connected"),
@@ -111,14 +93,22 @@ class GoogleConnector(BaseConnector):
     def list_capabilities(self) -> list[dict]:
         return [dict(cap) for cap in self.CAPABILITIES]
 
-    # --- google client helpers ---
     def _access_token(self) -> str:
         account = pp.require_connected_service(self.user, self.service_key)
         return token_manager.get_access_token(account)
 
-    def _service(self):
-        creds = Credentials(token=self._access_token())
-        return build(self.google_api, self.google_api_version, credentials=creds, cache_discovery=False)
+    def _retry_with_fresh_token(self) -> bool:
+        """Invalidate this account's cached access token so a retry mints a new one.
+
+        A 401 means the provider rejected the request before doing anything, so
+        retrying once after forcing a fresh token is safe for reads and writes
+        alike. Returns False (no retry) if there's no account to invalidate.
+        """
+        account = self.account()
+        if account is None:
+            return False
+        token_manager.invalidate_access_token(account)
+        return True
 
     # --- action dispatch ---
     def _capabilities_index(self) -> dict:
@@ -141,15 +131,22 @@ class GoogleConnector(BaseConnector):
             return self._handler(prefix, action)(params)
         except pp.IntegrationError:
             raise
-        except HttpError as exc:
-            raise self._upstream_error(exc) from exc
         except requests.exceptions.HTTPError as exc:
-            # A response WAS received (4xx/5xx) — surface Google's real message
-            # instead of the generic "could not reach" (which is for no response).
+            if getattr(exc.response, "status_code", None) == 401 and self._retry_with_fresh_token():
+                log.info("connector: retrying %s.%s after a 401", self.key, action)
+                try:
+                    result = self._handler(prefix, action)(params)
+                    log.info("connector: retry succeeded for %s.%s", self.key, action)
+                    return result
+                except requests.exceptions.HTTPError as retry_exc:
+                    log.warning("connector: retry failed for %s.%s", self.key, action)
+                    raise self._requests_http_error(retry_exc) from retry_exc
+            # A response WAS received (4xx/5xx) — surface the provider's real
+            # message instead of the generic "could not reach" (no response).
             raise self._requests_http_error(exc) from exc
         except requests.RequestException as exc:
             raise pp.UpstreamServiceError(
-                f"{self.label} could not reach Google. Please try again.",
+                f"{self.label} could not reach {self.provider_label}. Please try again.",
                 provider=self.provider,
                 service=self.service_key,
             ) from exc
@@ -177,34 +174,6 @@ class GoogleConnector(BaseConnector):
         if status:
             message += f" ({status})"
         message += f": {str(detail)[:300]}" if detail else ". Please try again."
-        return pp.UpstreamServiceError(
-            message,
-            provider=self.provider,
-            service=self.service_key,
-            upstream_status=status,
-        )
-
-    def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:
-        status = getattr(getattr(exc, "resp", None), "status", None)
-        detail = None
-        try:
-            raw = exc.content.decode("utf-8") if isinstance(exc.content, bytes) else str(exc.content)
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                error = parsed.get("error")
-                if isinstance(error, dict):
-                    detail = error.get("message")
-        except Exception:
-            detail = None
-
-        message = f"{self.label} returned an error"
-        if status:
-            message += f" ({status})"
-        if detail:
-            message += f": {str(detail)[:300]}"
-        else:
-            message += ". Please try again."
-
         return pp.UpstreamServiceError(
             message,
             provider=self.provider,
@@ -296,3 +265,63 @@ class GoogleConnector(BaseConnector):
             confirmed_by_user=True,
         )
         return result
+
+
+class GoogleConnector(BaseConnector):
+    """Google services: discovery-built API clients and googleapiclient errors."""
+
+    provider = "google"
+    provider_label = "Google"
+    google_api: str | None = None
+    google_api_version: str | None = None
+
+    def _service(self):
+        creds = Credentials(token=self._access_token())
+        return build(self.google_api, self.google_api_version, credentials=creds, cache_discovery=False)
+
+    def _run_handler(self, prefix: str, action: str, params: dict) -> dict:
+        # googleapiclient raises HttpError, which the generic handler cannot know
+        # about. Everything else (requests, IntegrationError) is handled upstream,
+        # including the base class's own 401-retry for requests-based providers.
+        try:
+            return super()._run_handler(prefix, action, params)
+        except HttpError as exc:
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            if status == 401 and self._retry_with_fresh_token():
+                log.info("connector: retrying %s.%s after a 401", self.key, action)
+                try:
+                    result = super()._run_handler(prefix, action, params)
+                    log.info("connector: retry succeeded for %s.%s", self.key, action)
+                    return result
+                except HttpError as retry_exc:
+                    log.warning("connector: retry failed for %s.%s", self.key, action)
+                    raise self._upstream_error(retry_exc) from retry_exc
+            raise self._upstream_error(exc) from exc
+
+    def _upstream_error(self, exc: HttpError) -> pp.UpstreamServiceError:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        detail = None
+        try:
+            raw = exc.content.decode("utf-8") if isinstance(exc.content, bytes) else str(exc.content)
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                error = parsed.get("error")
+                if isinstance(error, dict):
+                    detail = error.get("message")
+        except Exception:
+            detail = None
+
+        message = f"{self.label} returned an error"
+        if status:
+            message += f" ({status})"
+        if detail:
+            message += f": {str(detail)[:300]}"
+        else:
+            message += ". Please try again."
+
+        return pp.UpstreamServiceError(
+            message,
+            provider=self.provider,
+            service=self.service_key,
+            upstream_status=status,
+        )

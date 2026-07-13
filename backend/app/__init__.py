@@ -31,18 +31,33 @@ def create_app(config_object=Config) -> Flask:
 def _register_blueprints(app: Flask) -> None:
     from app.api.audit import audit_bp
     from app.api.automation import automation_bp
+    from app.api.brief import brief_bp
+    from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
     from app.api.connections import connections_bp
     from app.api.maps import maps_bp
-    from app.auth.routes import auth_bp, google_oauth_bp
+    from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(google_oauth_bp)
+    app.register_blueprint(microsoft_oauth_bp)
     app.register_blueprint(connections_bp)
     app.register_blueprint(maps_bp)
     app.register_blueprint(automation_bp)
     app.register_blueprint(audit_bp)
     app.register_blueprint(chat_bp)
+    app.register_blueprint(calendar_bp)
+    app.register_blueprint(brief_bp)
+
+    if app.config.get("ENABLE_API_DOCS"):
+        from app.api.docs import docs_bp
+
+        app.register_blueprint(docs_bp)
+
+    if app.config.get("ENABLE_DEV_LOGIN_PAGE"):
+        from app.api.dev import dev_bp
+
+        app.register_blueprint(dev_bp)
 
 
 def _register_health(app: Flask) -> None:

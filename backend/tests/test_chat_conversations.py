@@ -7,6 +7,7 @@ conversation isolation, and that a conversation's own history is loaded and fed
 to the assistant.
 """
 import io
+from datetime import datetime, timedelta, timezone
 
 from app.automation import collect_service, conversation_context, llm_extractor
 from app.models.chat_attachment import ChatAttachment
@@ -253,6 +254,40 @@ def test_resolve_referenced_attachment_prefers_named_type(app, make_user):
     photo_ref = conversation_context.resolve_referenced_attachment(
         "what's in the photo I uploaded?", user, cid)
     assert photo_ref["filename"] == "snap.png"
+
+
+def test_recent_image_attachments_bounded_oldest_first_images_only(app, make_user):
+    """The automatic multi-image memory window: only images (a PDF in between
+    is skipped), capped at the given limit, returned oldest-first so Gemini
+    reads them in chronological order."""
+    user = make_user()
+    convo = Conversation(user_id=str(user.id)).save()
+    cid = str(convo.id)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for i in range(3):
+        ChatAttachment(user_id=str(user.id), conversation_id=cid, filename=f"img{i}.png",
+                       file_path=f"/tmp/img{i}.png", content_type="image/png",
+                       created_at=base + timedelta(minutes=i * 2)).save()
+        ChatAttachment(user_id=str(user.id), conversation_id=cid, filename=f"doc{i}.pdf",
+                       file_path=f"/tmp/doc{i}.pdf", content_type="application/pdf",
+                       created_at=base + timedelta(minutes=i * 2 + 1)).save()
+
+    images = conversation_context.recent_image_attachments(user, cid, limit=2)
+    assert [a.filename for a in images] == ["img1.png", "img2.png"]
+
+
+def test_recent_image_attachments_scoped_to_conversation_and_user(app, make_user):
+    user_a = make_user(email="user-a@example.com")
+    user_b = make_user(email="user-b@example.com")
+    convo_a = Conversation(user_id=str(user_a.id)).save()
+    convo_b = Conversation(user_id=str(user_a.id)).save()
+    ChatAttachment(user_id=str(user_a.id), conversation_id=str(convo_a.id), filename="a.png",
+                   file_path="/tmp/a.png", content_type="image/png").save()
+    ChatAttachment(user_id=str(user_a.id), conversation_id=str(convo_b.id), filename="b.png",
+                   file_path="/tmp/b.png", content_type="image/png").save()
+
+    assert [a.filename for a in conversation_context.recent_image_attachments(user_a, str(convo_a.id))] == ["a.png"]
+    assert conversation_context.recent_image_attachments(user_b, str(convo_a.id)) == []
 
 
 def test_collect_loads_conversation_history(app, make_user, monkeypatch):

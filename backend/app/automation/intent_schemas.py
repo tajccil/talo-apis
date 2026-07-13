@@ -13,8 +13,10 @@ we only ask for the end time or duration.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone as _timezone
+from typing import Callable
 
 from app.automation import slot_filler
 
@@ -42,6 +44,19 @@ class Requirement:
     suggestions: tuple = ()
 
 
+@dataclass(frozen=True)
+class ValidationRule:
+    """One reusable, named check over already-collected fields.
+
+    Distinct from ``Requirement``: a requirement is about a field being
+    *missing*, a rule is about a present value being *malformed* (e.g. a
+    recurrence end-date and an occurrence count both set). ``check`` returns
+    a user-facing error message, or ``None`` if the value passes.
+    """
+    key: str
+    check: Callable[[dict], str | None]
+
+
 _EVENT_TITLES = ("Client meeting", "Interview", "Project sync", "1:1", "Team standup", "Doctor appointment")
 _REMINDER_TITLES = ("Call the dentist", "Pay the invoice", "Submit the report", "Take a break")
 
@@ -58,6 +73,7 @@ class IntentSchema:
     fields: list[Field]
     requirements: list[Requirement]
     extractor: str = "generic"  # "calendar" | "generic"
+    validators: list[ValidationRule] = field(default_factory=list)
 
     # --- introspection ---
     def field(self, name: str) -> Field | None:
@@ -77,6 +93,16 @@ class IntentSchema:
 
     def is_complete(self, collected: dict) -> bool:
         return not self.missing_requirements(collected)
+
+    def validation_errors(self, collected: dict) -> list[str]:
+        """Malformed-value checks, run only once every requirement is met."""
+        collected = collected or {}
+        errors = []
+        for rule in self.validators:
+            msg = rule.check(collected)
+            if msg:
+                errors.append(msg)
+        return errors
 
     # --- questions ---
     def questions_for(self, collected: dict) -> list[dict]:
@@ -225,6 +251,15 @@ class _CalendarSchema(IntentSchema):
             payload["attendees"] = collected["attendees"]
         if self.intent == "create_calendar_event" and not _is_blank(collected.get("add_meet")):
             payload["add_meet"] = True
+        event_tz = collected.get("timezone") or timezone
+        if event_tz and (payload.get("start") or payload.get("end")):
+            payload["timezone"] = event_tz
+        recurrence = _compile_recurrence(collected, now, start_dt)
+        if recurrence:
+            payload["recurrence"] = recurrence
+        reminder = _compile_reminder(collected)
+        if reminder is not None:
+            payload["reminder_minutes"] = reminder
         return payload
 
 
@@ -313,6 +348,126 @@ class _ReminderSchema(IntentSchema):
         if not _is_blank(collected.get("description")):
             payload["description"] = collected["description"]
         return payload
+# --- recurrence / reminder: shared by _CalendarSchema and _UpdateEventSchema ---
+
+_RECURRENCE_FREQS = ("daily", "weekly", "monthly", "yearly")
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_BUSINESS_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday")
+
+
+def _normalize_freq(value) -> str | None:
+    v = str(value or "").strip().lower()
+    return v if v in _RECURRENCE_FREQS else None
+
+
+def _normalize_days_of_week(value) -> list[str] | None:
+    if _is_blank(value):
+        return None
+    if isinstance(value, (list, tuple)):
+        days = [str(d).strip().lower() for d in value]
+    else:
+        s = str(value).strip().lower()
+        if s in ("weekdays", "business days", "workdays", "work days"):
+            return list(_BUSINESS_DAYS)
+        if s in ("weekends", "weekend"):
+            return ["saturday", "sunday"]
+        days = [d.strip() for d in re.split(r"[,/&]|\band\b", s) if d.strip()]
+    days = [d for d in days if d in _WEEKDAYS]
+    return days or None
+
+
+def _compile_recurrence(collected: dict, now: datetime, start_dt: datetime | None) -> dict | None:
+    """Turn the granular recurrence* fields into a provider-agnostic pattern.
+
+    Returns ``None`` when the user never mentioned recurrence at all, so a
+    plain one-off event never gets a ``recurrence`` key.
+    """
+    freq = _normalize_freq(collected.get("recurrenceFreq"))
+    if not freq:
+        return None
+    interval = collected.get("recurrenceInterval") or 1
+    rec: dict = {"freq": freq, "interval": int(interval)}
+
+    days = _normalize_days_of_week(collected.get("recurrenceDaysOfWeek"))
+    if freq == "weekly" and days:
+        rec["days_of_week"] = days
+
+    if freq in ("monthly", "yearly"):
+        day_of_month = collected.get("recurrenceDayOfMonth")
+        if _is_blank(day_of_month) and start_dt:
+            day_of_month = start_dt.day
+        if day_of_month:
+            rec["day_of_month"] = int(day_of_month)
+
+    count = collected.get("recurrenceCount")
+    end_date = collected.get("recurrenceEndDate")
+    if not _is_blank(count):
+        rec["end"] = {"type": "after", "count": int(count)}
+    elif not _is_blank(end_date):
+        resolved = slot_filler.resolve_date(end_date, now) or end_date
+        rec["end"] = {"type": "on_date", "date": resolved}
+    else:
+        rec["end"] = {"type": "never"}
+    return rec
+
+
+def _compile_reminder(collected: dict) -> int | None:
+    value = collected.get("reminderMinutes")
+    if _is_blank(value):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _check_recurrence_freq(collected: dict) -> str | None:
+    value = collected.get("recurrenceFreq")
+    if not _is_blank(value) and _normalize_freq(value) is None:
+        return "I didn't understand how often to repeat this — try daily, weekly, monthly, or yearly."
+    return None
+
+
+def _check_recurrence_interval(collected: dict) -> str | None:
+    value = collected.get("recurrenceInterval")
+    if _is_blank(value):
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        return "The repeat interval must be a positive number."
+    return None
+
+
+def _check_recurrence_count(collected: dict) -> str | None:
+    value = collected.get("recurrenceCount")
+    if _is_blank(value):
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        return "The number of occurrences must be a positive number."
+    return None
+
+
+def _check_recurrence_end_conflict(collected: dict) -> str | None:
+    if not _is_blank(collected.get("recurrenceCount")) and not _is_blank(collected.get("recurrenceEndDate")):
+        return "Tell me either how many times to repeat it or an end date, not both."
+    return None
+
+
+def _check_reminder_minutes(collected: dict) -> str | None:
+    value = collected.get("reminderMinutes")
+    if _is_blank(value):
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return "Reminder minutes should be a non-negative number, like 15, or 'none'."
+    return None
+
+
+_CALENDAR_VALIDATORS = [
+    ValidationRule("recurrence_freq", _check_recurrence_freq),
+    ValidationRule("recurrence_interval", _check_recurrence_interval),
+    ValidationRule("recurrence_count", _check_recurrence_count),
+    ValidationRule("recurrence_end_conflict", _check_recurrence_end_conflict),
+    ValidationRule("reminder_minutes", _check_reminder_minutes),
+]
 
 
 class _CancelEventSchema(IntentSchema):
@@ -375,6 +530,7 @@ class _UpdateEventSchema(IntentSchema):
 
         start_date = slot_filler.resolve_date(collected.get("startDate"), now)
         start_hm = collected.get("startTime")
+        start_dt = None
         if start_date and start_hm:
             start_dt = _combine(start_date, start_hm)
             if start_dt:
@@ -396,8 +552,15 @@ class _UpdateEventSchema(IntentSchema):
                 payload["end"] = (start_dt + timedelta(minutes=int(minutes))).isoformat()
         if not _is_blank(collected.get("location")):
             payload["location"] = collected["location"]
-        if timezone and (payload.get("start") or payload.get("end")):
-            payload["timezone"] = timezone
+        event_tz = collected.get("timezone") or timezone
+        if event_tz and (payload.get("start") or payload.get("end")):
+            payload["timezone"] = event_tz
+        recurrence = _compile_recurrence(collected, now, start_dt)
+        if recurrence:
+            payload["recurrence"] = recurrence
+        reminder = _compile_reminder(collected)
+        if reminder is not None:
+            payload["reminder_minutes"] = reminder
         return payload
 
 
@@ -482,6 +645,27 @@ def _today_iso(now: datetime) -> str:
 
 # --- the registry ----------------------------------------------------------
 
+def _recurrence_reminder_fields() -> list[Field]:
+    """Optional fields shared by create and update — never required, so a
+    plain one-off meeting is never asked about recurrence or reminders."""
+    return [
+        Field("timezone", "Which timezone should this use? (optional)", "text", "Asia/Kolkata"),
+        Field("reminderMinutes",
+              "How many minutes before should I remind you? (optional; say 'none' to turn reminders off)",
+              "text", "15"),
+        Field("recurrenceFreq",
+              "How often should this repeat? (optional — daily, weekly, monthly, or yearly)",
+              "text", "weekly"),
+        Field("recurrenceInterval", "Every how many days/weeks/months/years? (optional, default 1)", "text", "2"),
+        Field("recurrenceDaysOfWeek",
+              "Which day(s) of the week? (optional; e.g. monday, wednesday, or 'weekdays')",
+              "text", "monday, wednesday"),
+        Field("recurrenceDayOfMonth", "Which day of the month? (optional, for monthly/yearly)", "text", "15"),
+        Field("recurrenceCount", "How many occurrences? (optional — leave blank for no end / an end date)", "text", "10"),
+        Field("recurrenceEndDate", "What date should it stop repeating? (optional)", "text", "2026-12-31"),
+    ]
+
+
 def _calendar_fields(meet: bool = False) -> list[Field]:
     fields = [
         Field("title", "What should the calendar event be called?", "text", "Client meeting", _EVENT_TITLES),
@@ -492,6 +676,7 @@ def _calendar_fields(meet: bool = False) -> list[Field]:
         Field("location", "Where is it? (optional)", "text", "Office"),
         Field("attendees", "Who should be invited?", "email_list", "name@example.com"),
     ]
+    fields.extend(_recurrence_reminder_fields())
     return fields
 
 
@@ -499,10 +684,12 @@ _SCHEMAS: list[IntentSchema] = [
     _CalendarSchema(
         intent="create_calendar_event", tool="calendar_create_event", mode="write",
         fields=_calendar_fields(), requirements=[], extractor="calendar",
+        validators=_CALENDAR_VALIDATORS,
     ),
     _CalendarSchema(
         intent="create_meeting", tool="meet_create_meeting", mode="write",
         fields=_calendar_fields(meet=True), requirements=[], extractor="calendar",
+        validators=_CALENDAR_VALIDATORS,
     ),
     _ReminderSchema(
         intent="create_reminder", tool="calendar_create_event", mode="write",
@@ -539,9 +726,11 @@ _SCHEMAS: list[IntentSchema] = [
             Field("endTime", "What end time?", "text", "4 pm"),
             Field("duration", "How long should it last?", "text", "1 hour"),
             Field("location", "Where is it?", "text", "Office"),
+            *_recurrence_reminder_fields(),
         ],
         requirements=[],
         extractor="update_event",
+        validators=_CALENDAR_VALIDATORS,
     ),
     _FreeTimeSchema(
         intent="find_free_time", tool="calendar_find_free_time", mode="read",
@@ -622,9 +811,93 @@ _SCHEMAS: list[IntentSchema] = [
         intent="list_tasks", tool="tasks_list_tasks", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
+        # `title` names the task to act on; it is resolved to a task_id at collect
+        # time (collect_service._resolve_task_payload), like calendar cancel/update.
+        intent="complete_task", tool="tasks_complete_task", mode="write",
+        fields=[Field("title", "Which task should I mark done?", "text", "Buy milk")],
+        requirements=[Requirement("title", ("title", "task_id"),
+                                  "Which task should I mark done?", "text", "Buy milk")],
+    ),
+    IntentSchema(
+        intent="update_task", tool="tasks_update_task", mode="write",
+        fields=[
+            Field("title", "Which task should I update?", "text", "Buy milk"),
+            Field("newTitle", "What should the new title be?", "text", "Buy oat milk"),
+            Field("notes", "What notes should I set?", "textarea", "Get the barista blend"),
+        ],
+        requirements=[
+            Requirement("title", ("title", "task_id"), "Which task should I update?", "text", "Buy milk"),
+            Requirement("change", ("newTitle", "notes"),
+                        "What should I change — a new title or new notes?", "text", "Buy oat milk"),
+        ],
+    ),
+    IntentSchema(
+        intent="delete_task", tool="tasks_delete_task", mode="write",
+        fields=[Field("title", "Which task should I delete?", "text", "Buy milk")],
+        requirements=[Requirement("title", ("title", "task_id"),
+                                  "Which task should I delete?", "text", "Buy milk")],
+    ),
+    IntentSchema(
         intent="search_contacts", tool="contacts_search_contacts", mode="read",
         fields=[Field("query", "Whose contact should I look up?", "text", "Alex")],
         requirements=[Requirement("query", ("query",), "Whose contact should I look up?", "text", "Alex")],
+    ),
+    # --- Microsoft-only services (no Google twin; route directly when connected) ---
+    IntentSchema(
+        intent="create_note", tool="onenote_create_page", mode="write",
+        fields=[
+            Field("title", "What should the note be titled?", "text", "Meeting notes"),
+            Field("content", "What should the note say?", "textarea", "Write the note body"),
+        ],
+        requirements=[
+            Requirement("title", ("title",), "What should the note be titled?", "text", "Meeting notes"),
+        ],
+    ),
+    IntentSchema(
+        intent="list_notes", tool="onenote_list_pages", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="list_notebooks", tool="onenote_list_notebooks", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="search_notes", tool="onenote_search_pages", mode="read",
+        fields=[Field("query", "What should I search your notes for?", "text", "project ideas")],
+        requirements=[Requirement("query", ("query",), "What should I search your notes for?", "text", "project ideas")],
+    ),
+    IntentSchema(
+        # Teams reads work only on an org account with admin consent; on a personal
+        # account these return a friendly upstream error rather than data.
+        intent="list_team_chats", tool="microsoft_teams_list_chats", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        intent="list_joined_teams", tool="microsoft_teams_list_teams", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        # Graph needs opaque team_id/channel_id, not a channel name — there is no
+        # name-to-id resolution today, so this only completes when those ids are
+        # already known (e.g. supplied by an earlier step or explicitly named).
+        intent="notify_team_channel", tool="microsoft_teams_send_channel_message", mode="write",
+        fields=[
+            Field("team_id", "Which Team should I post to? (team id)", "text", ""),
+            Field("channel_id", "Which channel should I post to? (channel id)", "text", ""),
+            Field("content", "What should the message say?", "textarea", "Meeting details attached."),
+        ],
+        requirements=[
+            Requirement("team_id", ("team_id",), "Which Team should I post to? (team id)", "text", ""),
+            Requirement("channel_id", ("channel_id",), "Which channel should I post to? (channel id)", "text", ""),
+            Requirement("content", ("content",), "What should the message say?", "textarea", ""),
+        ],
+    ),
+    IntentSchema(
+        intent="notify_team_chat", tool="microsoft_teams_send_chat_message", mode="write",
+        fields=[
+            Field("chat_id", "Which chat should I post to? (chat id)", "text", ""),
+            Field("content", "What should the message say?", "textarea", "Meeting details attached."),
+        ],
+        requirements=[
+            Requirement("chat_id", ("chat_id",), "Which chat should I post to? (chat id)", "text", ""),
+            Requirement("content", ("content",), "What should the message say?", "textarea", ""),
+        ],
     ),
     IntentSchema(
         intent="search_places", tool="maps_search_places", mode="read",
@@ -632,10 +905,24 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[Requirement("query", ("query",), "What place or type of place should I search for?", "text", "cafes near me")],
     ),
     IntentSchema(
+        # "Where am I": the location field is auto-filled from the user's
+        # coordinates (resolve_here), so it is never asked -- it completes and
+        # runs straight away. The field must exist so compile() passes it through.
+        intent="where_am_i", tool="maps_reverse_geocode", mode="read",
+        fields=[Field("location", "Which coordinates?", "text", "19.07,72.87")],
+        requirements=[],
+    ),
+    IntentSchema(
         intent="get_directions", tool="maps_get_directions", mode="read",
         fields=[
             Field("origin", "Where should the route start?", "text", "Mumbai Airport"),
             Field("destination", "Where should the route end?", "text", "Gateway of India"),
+            # Optional (never asked): filled by the LLM for multi-stop / traffic
+            # requests, and passed straight through to the connector.
+            Field("intermediates", "Any stops along the way?", "place_list", "Dadar, Bandra"),
+            Field("travel_mode", "How are you travelling?", "text", "DRIVE"),
+            Field("traffic_aware", "Factor in current traffic?", "bool", "true"),
+            Field("optimize_order", "Reorder the stops for the fastest route?", "bool", "true"),
         ],
         requirements=[
             Requirement("origin", ("origin",), "Where should the route start?", "text", "Mumbai Airport"),
@@ -653,6 +940,45 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[Requirement("location", ("location",), "Which city or place should I forecast?", "text", "Bengaluru")],
     ),
 ]
+
+# Microsoft twins of the Google intents. The intent/slots are identical to the
+# Google versions -- provider is a routing detail (see
+# collect_service._route_by_connection) -- so they are derived rather than
+# re-declared, keeping the fields from drifting. Each needs its own intent,
+# because state round-trips `intent` to rebuild the schema across turns, and its
+# own tool, so execution hits the Microsoft connector. `_replace` preserves the
+# source schema's class (and thus its compile()/extractor), so a calendar twin
+# behaves exactly like its Google original.
+from dataclasses import replace as _replace  # noqa: E402
+
+_MS_TWINS = {
+    # Mail: Gmail -> Outlook Mail.
+    "gmail_send_message": ("send_email_outlook", "outlook_mail_send_message"),
+    "gmail_search_messages": ("search_emails_outlook", "outlook_mail_search_messages"),
+    "gmail_list_unread": ("list_unread_outlook", "outlook_mail_list_unread"),
+    # Calendar: Google Calendar -> Outlook Calendar. `meet_create_meeting` maps to
+    # a dedicated Outlook capability that adds a Teams online meeting (the Google
+    # Meet equivalent), so it needs its own tool distinct from a plain event.
+    "calendar_create_event": ("create_calendar_event_outlook", "outlook_calendar_create_event"),
+    "meet_create_meeting": ("create_meeting_outlook", "outlook_calendar_create_meeting"),
+    "calendar_update_event": ("update_calendar_event_outlook", "outlook_calendar_update_event"),
+    "calendar_cancel_event": ("cancel_calendar_event_outlook", "outlook_calendar_cancel_event"),
+    "calendar_list_events": ("list_events_outlook", "outlook_calendar_list_events"),
+    # Tasks: Google Tasks -> Microsoft To Do.
+    "tasks_create_task": ("create_task_todo", "microsoft_todo_create_task"),
+    "tasks_list_tasks": ("list_tasks_todo", "microsoft_todo_list_tasks"),
+    "tasks_complete_task": ("complete_task_todo", "microsoft_todo_complete_task"),
+    "tasks_update_task": ("update_task_todo", "microsoft_todo_update_task"),
+    "tasks_delete_task": ("delete_task_todo", "microsoft_todo_delete_task"),
+    # Contacts: Google Contacts -> Outlook Contacts.
+    "contacts_create_contact": ("create_contact_outlook", "outlook_contacts_create_contact"),
+    "contacts_search_contacts": ("search_contacts_outlook", "outlook_contacts_search_contacts"),
+}
+
+for _s in list(_SCHEMAS):
+    _twin = _MS_TWINS.get(_s.tool)
+    if _twin:
+        _SCHEMAS.append(_replace(_s, intent=_twin[0], tool=_twin[1]))
 
 _BY_INTENT = {s.intent: s for s in _SCHEMAS}
 # First schema wins per tool: several intents can share one tool (a reminder is a

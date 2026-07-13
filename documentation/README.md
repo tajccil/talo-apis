@@ -19,8 +19,14 @@ documentation/
     │   ├── README.md                             ← epic overview + shared "how to connect"
     │   ├── E0-01-extend-automation-routing.md    ← ticket US-E0-API-1
     │   └── E0-02-chat-attachments-endpoint.md    ← ticket US-E0-API-2
-    └── epic-1/                                    ← Epic E1 — Auth & Calendar (next)
-        └── …one file per ticket…
+    └── epic-1/                                    ← Epic E1 — Auth & Calendar Foundation  ✅
+        ├── README.md                             ← epic overview + status + credential blockers
+        ├── E1-01-email-password-auth.md
+        ├── E1-02-harden-google-oauth.md
+        ├── E1-03-microsoft-oauth-graph-calendar.md
+        ├── E1-04-apple-signin.md
+        ├── E1-05-calendar-aggregator.md
+        └── E1-06-ios-eventkit-sync.md
 ```
 
 One folder per epic (`epic-0`, `epic-1`, …), one Markdown file per ticket inside it. When a ticket's tests are green, its file is written/finalised here.
@@ -30,7 +36,7 @@ One folder per epic (`epic-0`, `epic-1`, …), one Markdown file per ticket insi
 | Epic | Title | Status | Docs |
 |------|-------|--------|------|
 | **E0** | Chat Assistant Core | ✅ Done | [epic/epic-0/](epic/epic-0/README.md) |
-| **E1** | Auth & Calendar Foundation | ⬜ Next | _pending_ |
+| **E1** | Auth & Calendar Foundation | ✅ Done | [epic/epic-1/](epic/epic-1/README.md) |
 
 > Full backlog, priorities and milestones: [`../docs/tickets.md`](../docs/tickets.md).
 

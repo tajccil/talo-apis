@@ -9,7 +9,7 @@ never returned through any API response.
 """
 from __future__ import annotations
 
-from mongoengine import DateTimeField, Document, ListField, StringField
+from mongoengine import DateTimeField, Document, IntField, ListField, StringField
 
 from app.models.types import utcnow
 
@@ -33,7 +33,15 @@ class ConnectedAccount(Document):
     granted_scopes = ListField(StringField(), default=list)
     connection_status = StringField(required=True, default=CONNECTION_ACTIVE, max_length=20)
     encrypted_refresh_token = StringField()
+    # The live access token, persisted (encrypted) in Mongo rather than an
+    # in-process cache -- Mongo, not any one gunicorn worker's memory, is the
+    # source of truth so every worker agrees on which token is current. See
+    # app/integrations/core/token_service.py.
+    encrypted_access_token = StringField()
     token_expiry = DateTimeField()
+    # Bumped on every successful refresh; lets callers detect a stale read
+    # (e.g. one taken before another worker's concurrent refresh landed).
+    token_version = IntField(default=0)
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 

@@ -1,3 +1,9 @@
+import base64
+import hashlib
+from urllib.parse import parse_qsl, urlparse
+
+import pytest
+
 from app.auth.session import decode_session_token
 from app.integrations.core import scope_registry
 from app.integrations.google import auth as gauth
@@ -176,6 +182,64 @@ def test_connect_with_return_to_redirects_mobile_client(client, app, make_user, 
     assert "connected=calendar" in location
     assert "token=" in location
     assert ConnectedAccount.objects(user_id=str(user.id)).first() is not None
+
+
+# --- Hardening / verification pass (US-E1-API-2) --------------------------
+def test_authorization_url_uses_pkce_s256(app):
+    """Every authorization URL carries a PKCE S256 challenge; the verifier is
+    only inside the encrypted state, never in the URL."""
+    url, state = gauth.build_authorization_url(flow="signin", scopes=["openid", "email"])
+    query = dict(parse_qsl(urlparse(url).query))
+
+    assert query["code_challenge_method"] == "S256"
+    verifier = gauth.read_state(state)["cv"]
+    assert verifier not in url  # the code_verifier is never exposed
+    expected = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).rstrip(b"=").decode("ascii")
+    assert query["code_challenge"] == expected
+
+
+def test_authorization_url_never_exposes_client_secret(app, client):
+    app.config["GOOGLE_OAUTH_CLIENT_SECRET"] = "super-secret-do-not-leak"
+    url, _ = gauth.build_authorization_url(flow="signin", scopes=["openid"])
+    assert "super-secret-do-not-leak" not in url
+    # The login endpoint's response body must not carry the secret either.
+    body = client.get("/api/auth/login/google").get_data(as_text=True)
+    assert "super-secret-do-not-leak" not in body
+
+
+def test_state_rejects_forged_or_expired_payload(app):
+    # Forged/garbage state -> decryption fails.
+    with pytest.raises(Exception):
+        gauth.read_state("not-a-valid-encrypted-state")
+    # Valid state but past its TTL -> rejected.
+    state = gauth.create_state({"flow": "signin", "cv": "v"})
+    app.config["OAUTH_STATE_TTL_SECONDS"] = -1  # any state is now already expired
+    with pytest.raises(ValueError):
+        gauth.read_state(state)
+
+
+def test_oauth_rate_limit_enforced_at_5_per_minute():
+    import os
+
+    from app import create_app
+    from app.config import TestConfig
+
+    class RateLimitedConfig(TestConfig):
+        RATELIMIT_ENABLED = True
+        OAUTH_RATE_LIMIT = "5 per minute"
+        GOOGLE_TOKEN_ENCRYPTION_KEY = os.environ["GOOGLE_TOKEN_ENCRYPTION_KEY"]
+
+    app = create_app(RateLimitedConfig)
+    with app.app_context():
+        client = app.test_client()
+        codes = [client.get("/api/auth/login/google").status_code for _ in range(6)]
+        assert codes[-1] == 429  # 6th request within the minute is blocked
+        from mongoengine.connection import get_db
+        test_db = get_db()
+        for coll in test_db.list_collection_names():
+            test_db.drop_collection(coll)
 
 
 def test_connect_rejects_session_mismatch(client, app, make_user, auth_headers, monkeypatch):

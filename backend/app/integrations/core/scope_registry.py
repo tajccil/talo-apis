@@ -11,11 +11,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 GOOGLE = "google"
+MICROSOFT = "microsoft"
 
 # Scopes used purely to authenticate the user (sign-in). No API data access.
+# Both providers happen to use the same OIDC names.
 SIGNIN_SCOPES = ["openid", "email", "profile"]
 
 _BASE = "https://www.googleapis.com/auth/"
+_GRAPH = "https://graph.microsoft.com/"
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,76 @@ SERVICES: dict[str, ServiceDefinition] = {
         google_apis=["Weather API", "Places API (New)"],
         notes="Reuses the same GOOGLE_MAPS_API_KEY; enable the Weather API in the Cloud project.",
         api_key_env="GOOGLE_MAPS_API_KEY",
+    ),
+    "outlook_calendar": ServiceDefinition(
+        key="outlook_calendar",
+        label="Outlook Calendar",
+        provider=MICROSOFT,
+        description="See Outlook calendar events and create, update, or cancel them. Writes require approval.",
+        requires_oauth=True,
+        # Calendars.ReadWrite supersedes Read (list_events still works), and
+        # offline_access is what makes Microsoft issue a refresh token at all.
+        # required_scopes_for returns scopes[:1], so "connected" keys on
+        # ReadWrite -- an existing read-only grant reads as disconnected until
+        # reconnected, which is exactly what grants write (same bundling posture
+        # as outlook_mail's Mail.Read + Mail.Send).
+        scopes=[f"{_GRAPH}Calendars.ReadWrite", "offline_access"],
+        notes="Delegated Microsoft Graph permission; a tenant may require admin consent.",
+    ),
+    "outlook_mail": ServiceDefinition(
+        key="outlook_mail",
+        label="Outlook Mail",
+        provider=MICROSOFT,
+        description="Search and read Outlook email, and send email. Sending requires approval.",
+        requires_oauth=True,
+        scopes=[f"{_GRAPH}Mail.Read", f"{_GRAPH}Mail.Send", "offline_access"],
+        notes="Mail.Send is a delegated Graph permission; a tenant may require admin consent.",
+    ),
+    "outlook_contacts": ServiceDefinition(
+        key="outlook_contacts",
+        label="Outlook Contacts",
+        provider=MICROSOFT,
+        description="Search and read Outlook contacts, and create contacts. Creating requires approval.",
+        requires_oauth=True,
+        # Read first so 'connected' keys on read access; ReadWrite enables creates.
+        scopes=[f"{_GRAPH}Contacts.Read", f"{_GRAPH}Contacts.ReadWrite", "offline_access"],
+        notes="Delegated Graph permissions; user-consentable (no admin consent required).",
+    ),
+    "microsoft_todo": ServiceDefinition(
+        key="microsoft_todo",
+        label="Microsoft To Do",
+        provider=MICROSOFT,
+        description="List To Do lists and tasks, create tasks and mark them complete. Writes require approval.",
+        requires_oauth=True,
+        scopes=[f"{_GRAPH}Tasks.Read", f"{_GRAPH}Tasks.ReadWrite", "offline_access"],
+        notes="Delegated Graph permissions; user-consentable (no admin consent required).",
+    ),
+    "onenote": ServiceDefinition(
+        key="onenote",
+        label="OneNote",
+        provider=MICROSOFT,
+        description="List notebooks and pages, search pages, and create pages. Creating requires approval.",
+        requires_oauth=True,
+        scopes=[f"{_GRAPH}Notes.Read", f"{_GRAPH}Notes.ReadWrite", "offline_access"],
+        notes="Delegated Graph permissions; user-consentable (no admin consent required).",
+    ),
+    "microsoft_teams": ServiceDefinition(
+        key="microsoft_teams",
+        label="Microsoft Teams",
+        provider=MICROSOFT,
+        description="List chats/teams, read chat messages, and send chat or channel messages. Sending requires approval.",
+        requires_oauth=True,
+        scopes=[
+            f"{_GRAPH}Chat.Read",
+            f"{_GRAPH}Chat.ReadWrite",
+            f"{_GRAPH}ChatMessage.Send",
+            f"{_GRAPH}Team.ReadBasic.All",
+            f"{_GRAPH}Channel.ReadBasic.All",
+            f"{_GRAPH}ChannelMessage.Send",
+            "offline_access",
+        ],
+        notes="Teams Graph permissions REQUIRE Global Admin consent on the app registration "
+              "(Chat.*, Team.ReadBasic.All, Channel.ReadBasic.All, ChannelMessage.Send).",
     ),
 }
 

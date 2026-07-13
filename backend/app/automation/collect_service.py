@@ -1,7 +1,12 @@
 """Requirement-collection orchestration for the automation page."""
 from __future__ import annotations
 
+import logging
+import queue
+import re
+import threading
 from datetime import datetime
+from typing import Callable
 
 try:
     from zoneinfo import ZoneInfo
@@ -12,16 +17,33 @@ from app.automation import (
     attachment_qa,
     calendar_flow,
     conversation_context,
+    event_resolution,
     gmail_query,
     intent_router,
     intent_schemas,
     llm_extractor,
+    location as location_mod,
     slot_filler,
     smalltalk,
     tool_registry,
+    vision,
 )
 from app.integrations.core import permission_policy as pp
 from app.integrations.core import scope_registry
+from app.models.chat_message import CONTENT_IMAGE, CONTENT_TEXT, ROLE_ASSISTANT, ROLE_USER, MessageContent
+from app.models.conversation import Conversation
+from app.services import chat_message_service
+
+log = logging.getLogger(__name__)
+
+_STREAM_SENTINEL = object()
+# A handful of `collect()`/smalltalk reply kinds are free-form prose the user
+# reads as a message (as opposed to a structured tool/slot-filling payload);
+# these are the ones a stored ChatMessage should carry as its display text.
+_PROSE_REPLY_KINDS = {
+    "attachment_answer", "attachment_unreadable", "greeting", "thanks",
+    "capabilities", "offtopic", "howareyou", "farewell",
+}
 
 
 def _now(config) -> datetime:
@@ -32,6 +54,138 @@ def _now(config) -> datetime:
         except Exception:
             pass
     return datetime.now()
+
+
+
+
+# Provider-neutral intents whose concrete tool is chosen by which provider is
+# connected -- the same mechanism for every paired service (mail, calendar,
+# meet, tasks, contacts). Each entry is
+# ``(google_tool, microsoft_tool, google_service, microsoft_service)``.
+_PROVIDER_TWINS = [
+    ("gmail_send_message", "outlook_mail_send_message", "gmail", "outlook_mail"),
+    ("gmail_search_messages", "outlook_mail_search_messages", "gmail", "outlook_mail"),
+    ("gmail_list_unread", "outlook_mail_list_unread", "gmail", "outlook_mail"),
+    ("calendar_create_event", "outlook_calendar_create_event", "calendar", "outlook_calendar"),
+    # A "meet" maps to a Teams online meeting, which lives on the Outlook calendar.
+    ("meet_create_meeting", "outlook_calendar_create_meeting", "meet", "outlook_calendar"),
+    ("calendar_update_event", "outlook_calendar_update_event", "calendar", "outlook_calendar"),
+    ("calendar_cancel_event", "outlook_calendar_cancel_event", "calendar", "outlook_calendar"),
+    ("calendar_list_events", "outlook_calendar_list_events", "calendar", "outlook_calendar"),
+    ("tasks_create_task", "microsoft_todo_create_task", "tasks", "microsoft_todo"),
+    ("tasks_list_tasks", "microsoft_todo_list_tasks", "tasks", "microsoft_todo"),
+    ("tasks_complete_task", "microsoft_todo_complete_task", "tasks", "microsoft_todo"),
+    ("tasks_update_task", "microsoft_todo_update_task", "tasks", "microsoft_todo"),
+    ("tasks_delete_task", "microsoft_todo_delete_task", "tasks", "microsoft_todo"),
+    ("contacts_create_contact", "outlook_contacts_create_contact", "contacts", "outlook_contacts"),
+    ("contacts_search_contacts", "outlook_contacts_search_contacts", "contacts", "outlook_contacts"),
+]
+_TWIN_BY_TOOL: dict[str, dict] = {}
+for _g, _m, _gs, _ms in _PROVIDER_TWINS:
+    _entry = {"google": _g, "microsoft": _m, "google_service": _gs, "microsoft_service": _ms}
+    _TWIN_BY_TOOL[_g] = _entry
+    _TWIN_BY_TOOL[_m] = _entry
+
+# Words that name the provider explicitly, used only to disambiguate when BOTH
+# providers are connected (or to name the provider in a connect prompt).
+_MICROSOFT_CUES = ("outlook", "microsoft", "office 365", "o365", "via outlook",
+                   "hotmail", "teams", "entra", "live.com")
+_GOOGLE_CUES = ("gmail", "google", "google mail", "google account", "via google", "hangout")
+
+
+def _provider_cue(message: str) -> str | None:
+    low = (message or "").lower()
+    if any(cue in low for cue in _MICROSOFT_CUES):
+        return "microsoft"
+    if any(cue in low for cue in _GOOGLE_CUES):
+        return "google"
+    return None
+
+
+def _route_by_connection(user, tool: str | None, message: str):
+    """Point a provider-neutral tool at the connected provider.
+
+    Returns ``(tool, ask_provider)``. ``ask_provider`` is True only when BOTH
+    providers are connected for this intent and the message gives no cue -- the
+    caller then asks which to use instead of guessing. Unpaired tools (maps,
+    weather, OneNote, Teams) pass through unchanged.
+    """
+    entry = _TWIN_BY_TOOL.get(tool)
+    if not entry:
+        return tool, False
+    google_tool, ms_tool = entry["google"], entry["microsoft"]
+
+    google_ok = pp.has_service(user, entry["google_service"])
+    ms_ok = pp.has_service(user, entry["microsoft_service"])
+
+    if google_ok and ms_ok:
+        cue = _provider_cue(message)
+        if cue == "microsoft":
+            return ms_tool, False
+        if cue == "google":
+            return google_tool, False
+        return tool, True  # ambiguous -> ask
+    if ms_ok:
+        return ms_tool, False
+    if google_ok:
+        return google_tool, False
+    # Neither connected: honour an explicit cue so the connect prompt names the
+    # provider the user actually asked for; otherwise leave the tool unchanged.
+    cue = _provider_cue(message)
+    if cue == "microsoft":
+        return ms_tool, False
+    if cue == "google":
+        return google_tool, False
+    return tool, False
+
+
+def current_time(config) -> datetime:
+    """Public wrapper around ``_now`` — the orchestrator needs "now" too."""
+    return _now(config)
+
+
+def detect_tool_for_text(config, text: str, history: str | None = None) -> str | None:
+    """Public wrapper around ``_detect_tool`` for the multi-task orchestrator,
+    which classifies each extracted sub-task's own summary the same way a
+    single-message turn is classified."""
+    return _detect_tool(config, text, history=history)
+
+
+def route_tool_for_provider(user, tool: str | None, text: str):
+    """Public wrapper around ``_route_by_connection`` for the orchestrator."""
+    return _route_by_connection(user, tool, text)
+
+
+def extract_fields_for_task(config, schema, collected: dict, message: str,
+                             history: str | None = None) -> dict:
+    """Public wrapper around ``_extract`` for one orchestrator task: runs the
+    same deterministic + LLM field extraction a single-message turn would, but
+    against a sub-task's own summary text instead of the raw user message."""
+    return _extract(config, schema, collected, [], message, current_time(config), history=history)
+
+
+def resolve_by_title(user, tool: str, collected: dict, payload: dict, now: datetime) -> tuple[dict | None, str | None]:
+    """Public wrapper: resolve a cancel/update-event or task-action tool's
+    "title" into the concrete ``event_id``/``task_id`` the connector needs —
+    the same resolution the single-message flow runs, reused here so an
+    orchestrator task named by title (not by opaque id, which no one types in
+    chat) doesn't just fail on a missing id.
+    """
+    if tool in _RESOLVE_TOOLS:
+        outcome = _resolve_event_payload(user, tool, collected, payload, now, {})
+        if outcome["status"] == event_resolution.RESOLVED:
+            return {**payload, **outcome["event"]}, None
+        if outcome["status"] == event_resolution.SELECTION:
+            # An orchestrator task can't render selection cards; surface the
+            # ambiguity as a resolve error so the task pauses with a clear reason.
+            return None, outcome["selection"]["message"]
+        return None, outcome["message"]  # NONE
+    if tool in _TASK_RESOLVE_TOOLS:
+        resolved, error = _resolve_task_payload(user, tool, collected, payload)
+        if error:
+            return None, error
+        return (resolved or payload), None
+    return payload, None
 
 
 _GOOGLE_TASKS_CUES = (
@@ -95,7 +249,15 @@ def _detect_tool(config, message: str, history: str | None = None) -> str | None
 
 def _seed_from_router(message: str, tool: str, schema: intent_schemas.IntentSchema) -> dict:
     routed = intent_router.route(message)
-    params = next((s.get("params") or {} for s in routed.get("suggestions", []) if s.get("tool") == tool), {})
+    # The router only emits Google tool names; when `tool` is a Microsoft twin,
+    # also match its Google counterpart so router-extracted params (e.g. a task
+    # title) still seed the twin's schema. Values are provider-agnostic.
+    entry = _TWIN_BY_TOOL.get(tool)
+    candidates = {tool, entry["google"]} if entry else {tool}
+    params = next(
+        (s.get("params") or {} for s in routed.get("suggestions", []) if s.get("tool") in candidates),
+        {},
+    )
     names = {f.name for f in schema.fields}
     return {k: v for k, v in params.items() if k in names and v not in (None, "", [], {})}
 
@@ -111,10 +273,38 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
         if isinstance(value, (int, float)):
             return int(value) or None
         return slot_filler.parse_duration(str(value))
+    if name in ("recurrenceInterval", "recurrenceCount", "recurrenceDayOfMonth"):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    if name == "recurrenceEndDate":
+        return slot_filler.resolve_date(value, now)
+    if name == "reminderMinutes":
+        text = str(value).strip().lower()
+        if text in ("none", "off", "no", "no reminder"):
+            return 0
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
     if input_type == "email_list":
         if isinstance(value, str):
             return slot_filler.find_emails(value) or [value] if "@" in value else None
         return [str(v) for v in value] if isinstance(value, list) else None
+    if input_type == "place_list":
+        if isinstance(value, list):
+            items = [str(v).strip() for v in value if str(v).strip()]
+        elif isinstance(value, str):
+            # "A, then B and C via D" -> ["A","B","C","D"]
+            items = [p.strip() for p in re.split(r"\s*(?:,|;|\bthen\b|\band\b|\bvia\b)\s*", value) if p.strip()]
+        else:
+            items = []
+        return items or None
+    if input_type == "bool":
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("true", "yes", "1", "on")
     return value
 
 
@@ -159,6 +349,22 @@ def _build_state(intent: str, collected: dict, asked: list, calendar_context: di
     return calendar_flow.state_with_calendar_context(intent, collected, asked, calendar_context)
 
 
+_CANCEL_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
+_RESOLVE_TOOLS = _CANCEL_TOOLS + ("calendar_update_event", "outlook_calendar_update_event")
+
+
+# Intents whose action operates on an existing event, so a carried `event_id`
+# (a tapped selection card) resumes the action directly instead of re-detecting.
+_RESOLVE_INTENTS = {
+    s.intent for s in (intent_schemas.for_tool(t) for t in _RESOLVE_TOOLS) if s
+}
+
+
+def _resolution_action(tool: str) -> str:
+    """Coarse verb for the resolution engine's selection prompt."""
+    return "cancel" if tool in _CANCEL_TOOLS else "update"
+
+
 def _resolve_event_payload(
     user,
     tool: str,
@@ -166,22 +372,245 @@ def _resolve_event_payload(
     payload: dict,
     now: datetime,
     calendar_context: dict,
-) -> tuple[dict | None, str | None, dict]:
-    action = "cancel" if tool == "calendar_cancel_event" else "update"
+    message: str = "",
+) -> dict:
+    """Run the generic Event Resolution Engine for a mutating calendar action.
+
+    Returns the engine's outcome dict (``status`` = resolved / selection / none).
+    The engine records conversation memory into ``calendar_context`` in place, so
+    the resolved (or searched) event is remembered for the next turn's "move it".
+    """
+    provider = "microsoft" if tool.startswith("outlook_calendar_") else "google"
     merged = {**collected, **payload}
-    resolved, error = calendar_flow.resolve_event_by_title(
-        user, merged, now, action=action, calendar_context=calendar_context,
+    return event_resolution.resolve_event(
+        user,
+        action=_resolution_action(tool),
+        collected=merged,
+        now=now,
+        calendar_context=calendar_context,
+        provider=provider,
+        message=message,
     )
-    if resolved:
-        return {**payload, **resolved}, None, {**collected, **resolved}
-    return None, error, collected
+
+
+# Task complete/update/delete need a task_id, but a user names the task by title
+# ("mark buy milk done"). Resolve title -> id against the connected provider,
+# mirroring calendar's resolve-by-title.
+_TASK_CONNECTOR = {"google": "tasks", "microsoft": "microsoft_todo"}
+_TASK_RESOLVE_TOOLS = (
+    "tasks_complete_task", "tasks_update_task", "tasks_delete_task",
+    "microsoft_todo_complete_task", "microsoft_todo_update_task", "microsoft_todo_delete_task",
+)
+
+
+def _pick_task(tasks: list[dict], title: str) -> dict | None:
+    low = title.lower()
+    exact = [t for t in tasks if (t.get("title") or "").lower() == low]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [t for t in tasks if low in (t.get("title") or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def _resolve_task_by_title(user, provider: str, title: str) -> tuple[str | None, str | None]:
+    """Return (task_id, error). Lists the provider's tasks and matches by title."""
+    if provider == "microsoft":
+        from app.integrations.microsoft import registry as ms_registry
+        conn = ms_registry.get_connector("microsoft_todo", user)
+    else:
+        from app.integrations.google import registry as google_registry
+        conn = google_registry.get_connector("tasks", user)
+    tasks = (conn.execute_read_action("list_tasks", {}) or {}).get("tasks") or []
+    match = _pick_task(tasks, title)
+    if match:
+        return match["id"], None
+    if not tasks:
+        return None, "You have no tasks to act on right now."
+    names = ", ".join(f'"{t.get("title") or "Untitled"}"' for t in tasks[:4])
+    suffix = "…" if len(tasks) > 4 else ""
+    return None, f'I could not find a task matching "{title}". Your tasks: {names}{suffix}.'
+
+
+def _resolve_task_payload(user, tool: str, collected: dict, payload: dict):
+    """Resolve payload's task by title -> task_id. Returns (payload, error)."""
+    provider = "microsoft" if tool.startswith("microsoft_todo_") else "google"
+    if payload.get("task_id"):
+        return payload, None
+    title = (collected.get("title") or "").strip()
+    if not title:
+        return None, "Which task did you mean? Please tell me the task name."
+    task_id, error = _resolve_task_by_title(user, provider, title)
+    if error:
+        return None, error
+    resolved = dict(payload)
+    resolved["task_id"] = task_id
+    # `title` was only the lookup key. For update, the new title lives in
+    # newTitle; promote it (so the connector renames). Otherwise drop it so a
+    # complete/delete/notes-only update never accidentally renames the task.
+    new_title = (collected.get("newTitle") or "").strip()
+    if tool in ("tasks_update_task", "microsoft_todo_update_task") and new_title:
+        resolved["title"] = new_title
+    else:
+        resolved.pop("title", None)
+    resolved.pop("newTitle", None)
+    return resolved, None
+
+
+# Tools whose location fields can mean "the user's current position". The first
+# field is the primary one an implicit "here" fills.
+_LOCATION_FIELDS = {
+    "maps_get_directions": ("origin", "destination"),
+    "maps_distance_matrix": ("origins", "destinations"),
+    "maps_reverse_geocode": ("location",),
+    "weather_current": ("location",),
+    "weather_forecast": ("location",),
+}
+
+# Tools where an EMPTY primary field means "here": the query is inherently about
+# the user's own position ("where am I").
+_HERE_WHEN_BLANK = {"maps_reverse_geocode"}
+
+
+def _resolve_here(schema, collected: dict, message: str, user_location: dict | None):
+    """Substitute 'here'/'my location' with the user's coordinates.
+
+    Returns ``"needs_location"`` when the request references the user's location
+    but no coordinates are available, so the caller can prompt for permission.
+    Mutates ``collected`` in place otherwise.
+    """
+    fields = _LOCATION_FIELDS.get(schema.tool)
+    if not fields:
+        return None
+
+    coords = location_mod.coords_str(user_location)
+    primary = fields[0]
+
+    # Fill an implicit "here": either the tool is inherently about the user
+    # ("where am I"), or the message says so ("weather near me", "from here").
+    if not collected.get(primary) and (
+        schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message)
+    ):
+        collected[primary] = "here"
+
+    needs_location = False
+    for field in fields:
+        value = collected.get(field)
+        if isinstance(value, list):  # distance_matrix origins/destinations
+            resolved = []
+            for item in value:
+                if location_mod.is_here_token(item):
+                    resolved.append(coords) if coords else resolved.append(item)
+                    needs_location = needs_location or not coords
+                else:
+                    resolved.append(item)
+            collected[field] = resolved
+        elif location_mod.is_here_token(value):
+            if coords:
+                collected[field] = coords
+            else:
+                needs_location = True
+
+    return "needs_location" if needs_location else None
+
+
+# Verbs/phrasings that mean "tell me what this file contains" — used only when a
+# file is attached to the turn, to keep a content question about the file from
+# falling through to an unrelated automation (e.g. mail search).
+# A verb that means "tell me what this file is/contains".
+_CONTENT_VERB = re.compile(
+    r"\b(read|describe|explain|summar(?:ise|ize)|translate|transcribe|caption|"
+    r"analys[ez]e?|interpret|decode|tell|identify|check)\b",
+    re.I,
+)
+# Words that point at the attached file. "it/this/that" are weak (ambiguous), the
+# rest are strong (clearly the upload).
+_FILE_NOUN = re.compile(
+    r"\b(it|this|that|image|images|photo|photos|picture|pic|file|files|pdf|"
+    r"doc|document|screenshot|attachment|scan)\b",
+    re.I,
+)
+_STRONG_FILE_NOUN = re.compile(
+    r"\b(this|that|image|images|photo|photos|picture|pic|file|files|pdf|"
+    r"doc|document|screenshot|attachment|scan)\b",
+    re.I,
+)
+_WHAT_CONTENT = re.compile(
+    r"\bwhat(?:'?s| is| are| does)?\b.*\b(say|saying|says|about|in|inside|"
+    r"contain|contains|mean|means|written|write|show|showing)\b",
+    re.I,
+)
+_WHAT_IS_THIS = re.compile(
+    r"\bwhat(?:'?s| is| are)?\s+(?:this|that|it|the\s+(?:image|photo|picture|"
+    r"pic|file|pdf|doc|document|screenshot))\b",
+    re.I,
+)
+# A question opener — "who is in this photo", "is this a receipt", "how much …".
+_QUESTION_LEAD = re.compile(
+    r"^\s*(what'?s?|who'?s?|where'?s?|when'?s?|why|how|which|is|are|does|do|can|could|tell)\b",
+    re.I,
+)
+
+
+def _is_attachment_content_question(message: str) -> bool:
+    """True when the message asks about a file's *contents* (not an automation).
+
+    Meant to fire for "what is it saying", "what's in the image", "read this",
+    "describe the photo", "tell me about this", "who is in this picture" — but not
+    for a real command that merely happens to carry a file ("add a calendar
+    event", "send an email …"). Only consulted when a file is attached to the turn.
+    """
+    low = (message or "").strip()
+    if not low:
+        return False
+    if _CONTENT_VERB.search(low) and _FILE_NOUN.search(low):
+        return True
+    if _WHAT_CONTENT.search(low):
+        return True
+    if _WHAT_IS_THIS.search(low):
+        return True
+    # A plain question that points at the upload ("is this a receipt?").
+    if _QUESTION_LEAD.search(low) and _STRONG_FILE_NOUN.search(low):
+        return True
+    return False
+
+
+def _attachment_unreadable_message(att: dict) -> str:
+    name = (att or {}).get("filename") or "your file"
+    return (
+        f"I've saved your file ({name}) 📎 — but I can't read a file's contents yet, "
+        "so I can't tell you what's inside it or what it says. I can still add calendar "
+        "events, set up meetings, send emails, check your schedule, and manage tasks "
+        "and contacts."
+    )
+
+
+def _run_vision(config, images, message, history, on_chunk):
+    """Answer via vision, streaming chunks through ``on_chunk`` when given.
+
+    Blocking (``vision.read_conversation``) when ``on_chunk`` is ``None`` — the
+    exact behavior every existing caller/test relies on; when a caller wants
+    incremental delivery (the streaming chat endpoint), it drains
+    ``vision.stream_conversation`` instead and reports each delta as it arrives.
+    """
+    if on_chunk is None:
+        return vision.read_conversation(config, images, message, history=history)
+    chunks = []
+    for delta in vision.stream_conversation(config, images, message, history=history):
+        chunks.append(delta)
+        on_chunk(delta)
+    return "".join(chunks).strip() or None
 
 
 def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
-            conversation_id: str | None = None) -> dict:
+            conversation_id: str | None = None, user_location: dict | None = None,
+            attachment_ids: list | None = None,
+            on_chunk: Callable[[str], None] | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config)
     state = state or {}
+    user_location = location_mod.normalize_user_location(user_location)
     calendar_context = calendar_flow.calendar_context_from_state(state)
 
     # Per-conversation context (empty when no conversation_id / no history).
@@ -192,15 +621,54 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     # whether the turn maps to a tool, so it's surfaced on every reply.
     referenced = conversation_context.resolve_referenced_attachment(message, user, conversation_id)
 
+    # Files the composer attached to THIS message take priority: resolved by id,
+    # not by hint words. If the user attached a file and is asking about its
+    # contents ("what is it saying", "read this"), answer about the file instead
+    # of letting the vague question fall through to an unrelated tool like mail
+    # search.
+    attached_objs = conversation_context.attachment_objects_by_ids(user, attachment_ids)
+    if attached_objs:
+        referenced = attached_objs[0].to_public_dict()
+    if attached_objs and _is_attachment_content_question(message):
+        # Read the file with the multimodal model, seeded with any other recent
+        # images already in this conversation (automatic multi-image memory) so
+        # a question about a fresh upload can still draw on earlier context; fall
+        # back to an honest note if that isn't available or fails, so the turn
+        # never dead-ends.
+        row = attached_objs[0]
+        answer = None
+        if vision.is_enabled(config):
+            memory_images = conversation_context.recent_image_attachments(user, conversation_id)
+            images = [(row.file_path, row.content_type)] + [
+                (a.file_path, a.content_type) for a in memory_images if a.id != row.id
+            ]
+            answer = _run_vision(config, images, message, history_text, on_chunk)
+        if answer:
+            return {"matched": False, "reply": "attachment_answer",
+                    "message": answer, "referenced_attachment": referenced}
+        return {"matched": False, "reply": "attachment_unreadable",
+                "message": _attachment_unreadable_message(referenced),
+                "referenced_attachment": referenced}
+
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
     carried_complete = bool(carried_schema and carried_schema.is_complete(carried_collected))
+
+    # A mutating calendar action awaiting a card tap resumes directly on its
+    # carried intent once the client sends back the chosen event_id — the follow
+    # up "message" may be trivial ("that one"), so never re-detect the tool here.
+    resuming_resolution = bool(
+        carried_schema
+        and carried_schema.intent in _RESOLVE_INTENTS
+        and carried_collected.get("event_id")
+    )
+    mid_collection = bool(carried_schema and (not carried_complete or resuming_resolution))
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
     # routing, which would misfire (a content question isn't a Gmail search).
     # Skipped while mid-way through collecting details for another action.
-    if not (carried_schema and not carried_complete):
+    if not mid_collection:
         target = conversation_context.attachment_query_target(message, user, conversation_id)
         if target is not None:
             reply = attachment_qa.answer(config, target, message, history=history_text)
@@ -211,11 +679,17 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
                 "referenced_attachment": target.to_public_dict(),
             }
 
-    if carried_schema and not carried_complete:
+    if mid_collection:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
     else:
         tool = _detect_tool(config, message, history=history_text)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
+        tool, ask_provider = _route_by_connection(user, tool, message)
+        if ask_provider:
+            return {"matched": False, "reply": "clarify_provider",
+                    "message": "You have both Google and Microsoft connected. Which should I use "
+                               "for this — Google or Microsoft?",
+                    "referenced_attachment": referenced}
         # A bare refinement like "yesterday" or "unread" right after an email
         # search should continue that search, not fall through to the off-topic
         # reply. (The router can't classify "yesterday" on its own.)
@@ -228,7 +702,25 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
             tool = carried_schema.tool
         schema = intent_schemas.resolve(tool) if tool else None
         if schema is None:
+            # No tool matched (deterministic tool-routing above stays
+            # authoritative and always runs first). If this conversation has
+            # recent images, automatically try a conversational vision answer
+            # before falling back to smalltalk — no keyword gate, so follow-ups
+            # like "who issued it?" work without re-uploading or naming the file.
+            memory_images = conversation_context.recent_image_attachments(user, conversation_id)
+            if memory_images and vision.is_enabled(config):
+                images = [(a.file_path, a.content_type) for a in memory_images]
+                answer = _run_vision(config, images, message, history_text, on_chunk)
+                if answer:
+                    return {"matched": False, "reply": "attachment_answer",
+                            "message": answer, "referenced_attachment": referenced}
             chat = smalltalk.reply(message)
+            if on_chunk is not None:
+                # Smalltalk replies are static, pre-written strings — there is no
+                # Gemini call to stream, so "streaming" is simulated by chunking
+                # the known text word-by-word, purely for a consistent typing UX.
+                for word in chat["message"].split(" "):
+                    on_chunk(word + " ")
             return {"matched": False, "reply": chat["kind"], "message": chat["message"],
                     "referenced_attachment": referenced}
         same_intent = carried_schema is not None and schema.intent == carried_schema.intent
@@ -238,7 +730,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
             collected, asked = {}, []
             if schema.extractor not in ("calendar", "none"):
                 collected = _seed_from_router(message, tool, schema)
-            if schema.tool in ("calendar_cancel_event", "calendar_update_event"):
+            if schema.tool in _RESOLVE_TOOLS:
                 collected = calendar_flow.seed_from_calendar_context(
                     collected, calendar_context, schema.tool,
                 )
@@ -265,6 +757,12 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     # sentence is used as a literal full-text query and matches nothing.
     if schema.tool == "gmail_search_messages":
         collected["query"] = gmail_query.build_gmail_query(message, now)
+
+    if _resolve_here(schema, collected, message, user_location) == "needs_location":
+        return {"matched": False, "reply": "needs_location",
+                "message": "To answer that from your current location, I need to use your "
+                           "location. Please allow location access and try again.",
+                "referenced_attachment": referenced}
 
     svc = scope_registry.get_service(connector_key) if connector_key else None
     base = {
@@ -299,12 +797,69 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         })
         return base
 
+    validation_errors = schema.validation_errors(collected)
+    if validation_errors:
+        error_text = " ".join(validation_errors)
+        base.update({
+            "complete": False,
+            "missing_fields": [],
+            "questions": [],
+            # The "collecting" bubble reads `ask` (falling back to `questions`,
+            # which is empty here) -- `message` alone would render as a blank
+            # bubble, so set both.
+            "ask": error_text,
+            "message": error_text,
+            "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+        })
+        return base
+
     payload = schema.compile(collected, now, config.get("DEFAULT_TIMEZONE"))
 
-    if schema.tool in ("calendar_cancel_event", "calendar_update_event"):
-        resolved, resolve_error, collected = _resolve_event_payload(
-            user, schema.tool, collected, payload, now, calendar_context,
+    if schema.tool in _RESOLVE_TOOLS:
+        outcome = _resolve_event_payload(
+            user, schema.tool, collected, payload, now, calendar_context, message=message,
         )
+        if outcome["status"] == event_resolution.SELECTION:
+            # Several candidates: return the structured selection so the frontend
+            # renders selectable cards. The user taps one; the client re-calls
+            # with `state.collected.event_id` set and resolution resumes.
+            selection = outcome["selection"]
+            base.update({
+                "complete": False,
+                "missing_fields": ["event_id"],
+                "questions": [],
+                "reply": "event_selection",
+                "event_selection": selection,
+                "ask": selection["message"],
+                "message": selection["message"],
+                "state": _build_state(schema.intent, collected, ["event_id"], calendar_context),
+            })
+            return base
+        if outcome["status"] == event_resolution.NONE:
+            questions = schema.questions_for(collected)
+            base.update({
+                "complete": False,
+                "missing_fields": [q["field"] for q in questions] or ["title"],
+                "questions": questions,
+                "ask": outcome["message"],
+                "message": outcome["message"],
+                "state": _build_state(
+                    schema.intent, collected,
+                    [f for q in questions for f in q.get("fields", [q["field"]])],
+                    calendar_context,
+                ),
+            })
+            return base
+        # Resolved to exactly one event — fold its ids into the execute payload
+        # and the carried collected (mirrors the pre-engine behavior).
+        resolved = outcome["event"]
+        payload = {**payload, **resolved}
+        collected = {**collected, **resolved}
+
+    # Resolve a task's title -> id, but only when connected (the list call needs a
+    # live connection; an unconnected user just gets the connect prompt instead).
+    if schema.tool in _TASK_RESOLVE_TOOLS and base["connected"]:
+        resolved, resolve_error = _resolve_task_payload(user, schema.tool, collected, payload)
         if resolve_error:
             questions = schema.questions_for(collected)
             base.update({
@@ -330,3 +885,130 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         "state": _build_state(schema.intent, collected, [], calendar_context),
     })
     return base
+
+
+# --- streaming chat endpoint (POST /api/automation/chat/stream) ----------
+
+def _persist_user_turn(user, convo: Conversation, message: str, attachment_ids: list | None) -> None:
+    """Best-effort: a persistence failure must never break the chat turn."""
+    try:
+        atts = conversation_context.attachment_objects_by_ids(user, attachment_ids)
+        contents = []
+        for att in atts:
+            if (att.content_type or "").startswith("image/"):
+                contents.append(MessageContent(
+                    type=CONTENT_IMAGE, attachment_id=str(att.id), mime_type=att.content_type,
+                ))
+        if message:
+            contents.append(MessageContent(type=CONTENT_TEXT, text=message))
+        chat_message_service.append_message(
+            user, convo, ROLE_USER, text=message, contents=contents,
+            attachment_ids=[str(a.id) for a in atts] or None,
+        )
+    except Exception:  # noqa: BLE001 — persistence is best-effort, never breaks the reply
+        log.exception("stream_reply: failed to persist the user's message")
+
+
+def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | None:
+    """Best-effort persistence of the assistant's turn; returns the new message id.
+
+    A tool-routing result (``matched: True``) is stored as ``kind="collecting"``
+    — it is a proposal/slot-filling state the client still has to run through
+    ``/execute`` or ``/approve``, not an executed result — mirroring exactly what
+    the frontend already renders for that reply shape. Everything else
+    (``matched: False``: vision answers, smalltalk, clarifications) is stored as
+    plain ``kind="text"``.
+    """
+    try:
+        matched = bool(result.get("matched"))
+        text = result.get("message") or result.get("ask") or ""
+        kind = "collecting" if matched else "text"
+        contents = [MessageContent(type=CONTENT_TEXT, text=text)] if text else []
+        message, _linked = chat_message_service.append_message(
+            user, convo, ROLE_ASSISTANT, text=text, kind=kind,
+            tool=(result.get("tool") if matched else None),
+            result=(result if matched else None),
+            contents=contents,
+        )
+        return str(message.id)
+    except Exception:  # noqa: BLE001
+        log.exception("stream_reply: failed to persist the assistant's message")
+        return None
+
+
+def stream_reply(user, config, message: str, state: dict | None,
+                  conversation_id: str | None = None, user_location: dict | None = None,
+                  attachment_ids: list | None = None):
+    """Generator of ``(event_name, payload)`` tuples for the streaming chat
+    endpoint (``POST /api/automation/chat/stream``).
+
+    Runs the existing ``collect()`` routing decision unchanged, so deterministic
+    tool-routing/slot-filling behavior is identical to ``/collect``. Structured
+    results (a completed or still-collecting tool call) are delivered as one
+    ``done`` event carrying exactly what ``/collect`` already returns for that
+    shape — no fake streaming, since the frontend's chip/approve UI needs it
+    atomically. Free-form prose (a vision answer or smalltalk) streams
+    incrementally via ``chunk`` events, using ``collect()``'s ``on_chunk``
+    side-channel to relay text as Gemini itself streams it back (a background
+    thread runs the blocking ``collect()`` call and reports each delta through a
+    queue, so this generator can ``yield`` them to the HTTP response as they
+    arrive rather than waiting for the whole reply to finish). Persists both
+    the user's and the assistant's message server-side once the turn resolves —
+    a deliberate, scoped departure from ``/collect``'s "the client persists"
+    contract, since streaming makes client-side reconstruction fragile and this
+    endpoint already has the resolved attachment/content data.
+    """
+    convo = None
+    if conversation_id:
+        convo = Conversation.objects(id=conversation_id, user_id=str(user.id)).first()
+
+    if convo is not None:
+        _persist_user_turn(user, convo, message, attachment_ids)
+
+    q: queue.Queue = queue.Queue()
+    holder: dict = {}
+
+    def on_chunk(delta: str) -> None:
+        q.put(("chunk", delta))
+
+    def worker() -> None:
+        try:
+            holder["result"] = collect(
+                user, config, message, state, conversation_id=conversation_id,
+                user_location=user_location, attachment_ids=attachment_ids, on_chunk=on_chunk,
+            )
+        except Exception as exc:  # noqa: BLE001 — never let a worker crash hang the stream
+            log.exception("stream_reply: collect() failed")
+            holder["error"] = str(exc)
+        finally:
+            q.put((_STREAM_SENTINEL, None))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    # The first item off the queue tells us, before writing anything else,
+    # whether this turn will stream prose (a chunk arrived) or return a
+    # structured result straight away (the sentinel arrived with nothing
+    # buffered) — so `meta` can be emitted first either way.
+    first_kind, first_payload = q.get()
+    streamed_any = first_kind is not _STREAM_SENTINEL
+    yield "meta", {"reply_mode": "stream" if streamed_any else "structured"}
+
+    if streamed_any:
+        yield "chunk", {"text": first_payload}
+        while True:
+            kind, payload = q.get()
+            if kind is _STREAM_SENTINEL:
+                break
+            yield "chunk", {"text": payload}
+
+    if "error" in holder:
+        yield "error", {"error": "generation_failed",
+                        "message": "Something went wrong generating a reply."}
+        return
+
+    result = holder.get("result") or {}
+    yield "done", result
+
+    if convo is not None:
+        assistant_message_id = _persist_assistant_turn(user, convo, result)
+        yield "saved", {"assistant_message_id": assistant_message_id}
