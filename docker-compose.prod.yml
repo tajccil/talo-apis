@@ -51,12 +51,26 @@ services:
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
       SESSION_COOKIE_SAMESITE: "${SESSION_COOKIE_SAMESITE:-Lax}"
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      # Long-term memory / semantic retrieval. Points at the in-network Qdrant
+      # below; the default (localhost) only works outside Docker, so without
+      # this the feature silently no-ops and logs "connection refused".
+      QDRANT_URL: "${QDRANT_URL:-http://qdrant:6333}"
     volumes:
       # Persist chat attachment uploads across rebuilds/redeploys.
       - uploads:/app/uploads
     depends_on:
       db:
         condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  qdrant:
+    # Vector store for cross-conversation memory. Server version matches the
+    # pinned qdrant-client (1.18.x) so the client's compatibility check passes.
+    image: qdrant/qdrant:v1.18.0
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
 
   db:
     image: mongo:7
@@ -77,3 +91,4 @@ volumes:
   caddy_data:
   caddy_config:
   uploads:
+  qdrant_data:

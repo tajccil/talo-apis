@@ -29,6 +29,8 @@ services:
       MICROSOFT_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/microsoft/oauth/callback
       SESSION_COOKIE_SECURE: "true"
       MOBILE_DEEP_LINK_SCHEMES: "talofrontend"
+      # Long-term memory / semantic retrieval -> the in-network Qdrant below.
+      QDRANT_URL: http://qdrant:6333
       # ENABLE_DEV_LOGIN_PAGE intentionally omitted (defaults to false) - it mints
       # session tokens without real auth and must never be enabled in production.
     ports:
@@ -40,6 +42,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  qdrant:
+    image: qdrant/qdrant:v1.18.0
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
 
   frontend:
     build: ./frontend
@@ -51,3 +63,4 @@ services:
 
 volumes:
   mongodata:
+  qdrant_data:
