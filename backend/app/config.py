@@ -88,7 +88,7 @@ class Config:
     # suggestions). These are simple JSON tasks that don't need the slow
     # "thinking" pro model, so the fast tier keeps the chat responsive. Vision /
     # document reading stays on GEMINI_MODEL for quality.
-    LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "gemini-2.5-flash")
+    LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "gemini-3.1-flash-lite")
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")
