@@ -83,6 +83,12 @@ class Config:
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")
+    # Low-latency model for the interactive structured calls a chat turn makes
+    # back-to-back (tool routing, field extraction, question phrasing, follow-up
+    # suggestions). These are simple JSON tasks that don't need the slow
+    # "thinking" pro model, so the fast tier keeps the chat responsive. Vision /
+    # document reading stays on GEMINI_MODEL for quality.
+    LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "gemini-2.5-flash")
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")

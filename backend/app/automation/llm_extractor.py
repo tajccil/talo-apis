@@ -150,10 +150,15 @@ def phrase_question(config, intent: str, missing: list[dict], collected: dict,
     return question.strip() if isinstance(question, str) and question.strip() else None
 
 
+def _fast_model(config) -> str:
+    """The low-latency model for the chat's back-to-back structured JSON calls."""
+    return config.get("LLM_FAST_MODEL") or config.get("GEMINI_MODEL") or "gemini-2.5-flash"
+
+
 def _post_json(config, system: str, prompt: str) -> dict | None:
     """Shared Gemini call; returns parsed JSON dict or None on any failure."""
     api_key = config.get("GEMINI_API_KEY")
-    model = config.get("GEMINI_MODEL") or "gemini-2.5-pro"
+    model = _fast_model(config)
     timeout = config.get("LLM_TIMEOUT_SECONDS") or 20
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
@@ -330,7 +335,7 @@ def route(config, instruction: str, catalog, history: str | None = None) -> dict
         return None
 
     api_key = config.get("GEMINI_API_KEY")
-    model = config.get("GEMINI_MODEL") or "gemini-2.5-pro"
+    model = _fast_model(config)  # tool routing is latency-critical -> fast tier
     timeout = config.get("LLM_TIMEOUT_SECONDS") or 20
 
     prompt = (
