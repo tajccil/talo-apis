@@ -14,6 +14,7 @@ import logging
 import time
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import Distance, VectorParams
 
 log = logging.getLogger(__name__)
@@ -56,11 +57,20 @@ class _VectorStore:
             return
         try:
             existing = {c.name for c in self._client.get_collections().collections}
-            if self._collection not in existing:
-                self._client.create_collection(
-                    self._collection,
-                    vectors_config=VectorParams(size=self._dimension, distance=Distance.COSINE),
-                )
+            if self._collection in existing:
+                return
+            self._client.create_collection(
+                self._collection,
+                vectors_config=VectorParams(size=self._dimension, distance=Distance.COSINE),
+            )
+        except UnexpectedResponse as exc:
+            # Both gunicorn workers boot at once and race to create the collection
+            # on a fresh Qdrant volume: they each see it missing, both POST, and
+            # the loser gets a 409 "already exists". The collection is there, so
+            # that is success — only warn on genuinely unexpected responses.
+            if exc.status_code == 409:
+                return
+            log.warning("qdrant: could not ensure collection %s (%s)", self._collection, exc)
         except Exception as exc:  # noqa: BLE001
             log.warning("qdrant: could not ensure collection %s (%s)", self._collection, exc)
 
