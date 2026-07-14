@@ -15,11 +15,16 @@ from app.models.types import utcnow
 RUN_PLANNING = "planning"
 RUN_RUNNING = "running"
 RUN_AWAITING_CONFIRMATION = "awaiting_confirmation"
+# A task is missing a required detail (e.g. a Meet with no invitee). The run
+# pauses here and waits for the user to supply it via /orchestrate/<id>/provide,
+# keeping everything else it already knows — see the engine's provide_input().
+RUN_AWAITING_INPUT = "awaiting_input"
 RUN_DONE = "done"
 
 # Per-task status values, stored inside each ``tasks`` dict.
 TASK_PENDING = "pending"
 TASK_AWAITING_CONFIRMATION = "awaiting_confirmation"
+TASK_AWAITING_INPUT = "awaiting_input"
 TASK_RUNNING = "running"
 TASK_DONE = "done"
 TASK_FAILED = "failed"
@@ -58,6 +63,10 @@ class OrchestrationRun(Document):
                     "result": t.get("result"),
                     "error": t.get("error"),
                     "sensitive": bool(t.get("sensitive")),
+                    # Present only while a task is awaiting_input: the missing
+                    # detail(s) to ask for, plus a ready-to-show phrasing.
+                    "questions": t.get("questions") or [],
+                    "ask": t.get("ask"),
                 }
                 for t in (self.tasks or [])
             ],

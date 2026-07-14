@@ -115,17 +115,20 @@ interface OrchTask {
   summary: string;
   tool: string | null;
   depends_on: string[];
-  status: "pending" | "running" | "done" | "failed" | "skipped" | "awaiting_confirmation";
+  status: "pending" | "running" | "done" | "failed" | "skipped" | "awaiting_confirmation" | "awaiting_input";
   result?: unknown;
   error?: string | null;
   sensitive: boolean;
+  // Present only while awaiting_input: the missing detail(s) to ask for.
+  questions?: { field: string | null; question: string }[];
+  ask?: string | null;
 }
 
 interface OrchRun {
   run_id: string;
   conversation_id: string | null;
   message: string;
-  status: "planning" | "running" | "awaiting_confirmation" | "done";
+  status: "planning" | "running" | "awaiting_confirmation" | "awaiting_input" | "done";
   tasks: OrchTask[];
 }
 
@@ -377,6 +380,9 @@ export default function AutomationChat() {
   const [memoryPanelOpen, setMemoryPanelOpen] = useState(false);
   // Bumped whenever a conversation is created/renamed so the sidebar re-fetches.
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
+  // A run paused for a missing detail (e.g. a Meet's invitee): the next typed
+  // message answers THAT task rather than starting a new request.
+  const [awaitingInput, setAwaitingInput] = useState<{ runId: string; taskId: string } | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -720,6 +726,27 @@ export default function AutomationChat() {
   // across a long conversation.
   function updateRunBubble(run: OrchRun) {
     setMessages((prev) => prev.map((m) => (m.role === "assistant" && m.kind === "progress" && m.runId === run.run_id ? { ...m, run } : m)));
+    syncAwaitingInput(run);
+  }
+
+  // Keep the "answer the paused task" target in sync with the run: point at the
+  // first task waiting on a missing detail, or clear it once the run moves on.
+  function syncAwaitingInput(run: OrchRun) {
+    if (run.status === "awaiting_input") {
+      const t = run.tasks.find((t) => t.status === "awaiting_input");
+      setAwaitingInput(t ? { runId: run.run_id, taskId: t.id } : null);
+    } else {
+      setAwaitingInput((cur) => (cur && cur.runId === run.run_id ? null : cur));
+    }
+  }
+
+  // Fill a paused task's missing detail from the user's reply and resume the run.
+  async function provideOrchInput(runId: string, taskId: string, answer: string) {
+    const next = await api.post<OrchRun>(`/api/automation/orchestrate/${runId}/provide`, { task_id: taskId, answer });
+    updateRunBubble(next);
+    if (next.status !== "done" && next.status !== "awaiting_confirmation" && next.status !== "awaiting_input") {
+      await pollOrchestration(next);
+    }
   }
 
   // Advance a run by repeatedly polling /continue — no long-lived streamed
@@ -728,7 +755,7 @@ export default function AutomationChat() {
   // fast, cheap re-requests until the run settles or pauses for confirmation.
   async function pollOrchestration(run: OrchRun) {
     let current = run;
-    while (current.status !== "done" && current.status !== "awaiting_confirmation") {
+    while (current.status !== "done" && current.status !== "awaiting_confirmation" && current.status !== "awaiting_input") {
       await new Promise((r) => setTimeout(r, 500));
       try {
         current = await api.post<OrchRun>(`/api/automation/orchestrate/${current.run_id}/continue`, {});
@@ -958,6 +985,24 @@ export default function AutomationChat() {
       /* best-effort: chat still works without persistence */
     }
 
+    // If a run is paused waiting for a missing detail (e.g. a Meet's invitee),
+    // this message answers THAT task — fill the gap and resume, never start a
+    // fresh request that would re-ask for what was already given.
+    if (awaitingInput) {
+      try {
+        await provideOrchInput(awaitingInput.runId, awaitingInput.taskId, text);
+      } catch (err: any) {
+        push({
+          role: "assistant", kind: "text", tone: "err",
+          text: err?.payload?.message || "Couldn't apply that answer.",
+        });
+      } finally {
+        setBusy(false);
+        setSidebarRefreshKey((k) => k + 1);
+      }
+      return;
+    }
+
     // A message may name several distinct actions ("schedule a meeting, create
     // a Teams link, and email the agenda"). Ask the orchestrator first; a
     // single-task message gets {single_task: true} back and falls straight
@@ -970,6 +1015,7 @@ export default function AutomationChat() {
       if (!orch.single_task && orch.run_id) {
         const run = orch as OrchRun;
         push({ role: "assistant", kind: "progress", runId: run.run_id, run });
+        syncAwaitingInput(run);  // may already be paused on a missing detail after the first advance
         if (run.status !== "done") {
           await pollOrchestration(run);
         }
@@ -1339,6 +1385,7 @@ const STEP_ICON: Record<OrchTask["status"], string> = {
   failed: "✗",
   skipped: "⊘",
   awaiting_confirmation: "⚠",
+  awaiting_input: "❓",
 };
 
 function StepsCard({
@@ -1359,6 +1406,9 @@ function StepsCard({
               <button type="button" className="btn" onClick={() => onConfirm(t.id, true)}>Approve</button>
               <button type="button" className="btn" onClick={() => onConfirm(t.id, false)}>Decline</button>
             </span>
+          )}
+          {t.status === "awaiting_input" && t.ask && (
+            <span className="step-ask">{t.ask} — just type your answer below.</span>
           )}
           {(t.status === "failed" || t.status === "skipped") && t.error && (
             <span className="step-error">{t.error}</span>

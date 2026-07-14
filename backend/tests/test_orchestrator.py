@@ -22,7 +22,9 @@ from app.integrations.google import registry as google_registry
 from app.integrations.microsoft import registry as ms_registry
 from app.models.orchestration_run import (
     RUN_AWAITING_CONFIRMATION,
+    RUN_AWAITING_INPUT,
     RUN_DONE,
+    TASK_AWAITING_INPUT,
     TASK_DONE,
     TASK_FAILED,
     TASK_SKIPPED,
@@ -261,8 +263,9 @@ def test_engine_failed_task_skips_dependents_but_not_siblings(app, make_user, co
     fake_connectors["gmail"] = {"send_message": lambda p: {"status": "sent", "message_id": "M1"}}
 
     tasks = task_planner.build_tasks(user, app.config, [
-        {"summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup",
-         "entities": {"title": "Standup", "startDate": "2099-06-25", "startTime": "16:00", "duration": 30}},
+        {"summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup with john@example.com",
+         "entities": {"title": "Standup", "startDate": "2099-06-25", "startTime": "16:00", "duration": 30,
+                      "attendees": ["john@example.com"]}},
         {"summary": "send an email to john@example.com with subject Standup notes and body hi",
          "entities": {"to": ["john@example.com"], "subject": "Standup notes", "body": "hi"}},
         {"summary": "what's the weather in Bengaluru", "entities": {"location": "Bengaluru"}},
@@ -277,6 +280,113 @@ def test_engine_failed_task_skips_dependents_but_not_siblings(app, make_user, co
     assert by_tool["gmail_send_message"]["status"] == TASK_SKIPPED
     assert by_tool["weather_current"]["status"] == TASK_DONE  # independent — unaffected
     assert run.status == RUN_DONE
+
+
+# --- Engine: pause-and-collect a missing required detail --------------------
+
+def _meet_missing_invitee_run(user, app):
+    """A Meet with a full date/time/title but no invitee, plus an email that
+    depends on it — the exact shape of the reported bug."""
+    tasks = task_planner.build_tasks(user, app.config, [
+        {"summary": "create a video call meeting today from 15:00 to 16:00 titled Client Meeting",
+         "entities": {"title": "Client Meeting", "startDate": "2099-06-25", "startTime": "15:00",
+                      "endTime": "16:00"}},
+        {"summary": "send an email about the Client Meeting to john@example.com",
+         "entities": {"to": ["john@example.com"], "subject": "Client Meeting", "body": "see you"}},
+    ])
+    dependency_rules.infer_dependencies(tasks)
+    run = engine.create_run(user, "create a meet and email about it, today 3 to 4", None, tasks)
+    return engine.advance(user, app.config, run)
+
+
+def test_engine_pauses_for_missing_invitee_instead_of_failing(app, make_user, connect_account, fake_connectors):
+    user = make_user()
+    _connect_google(connect_account, user, "meet", "gmail")
+
+    run = _meet_missing_invitee_run(user, app)
+
+    meet = next(t for t in run.tasks if t["tool"] == "meet_create_meeting")
+    # The bug was that this said TASK_FAILED; now it pauses and asks.
+    assert meet["status"] == TASK_AWAITING_INPUT
+    assert run.status == RUN_AWAITING_INPUT
+    assert meet["questions"] and "field" in meet["questions"][0]
+    assert "invite" in (meet.get("ask") or "").lower()
+    # The dependent email must NOT be failed/skipped while we wait — it stays pending.
+    email = next(t for t in run.tasks if t["tool"] == "gmail_send_message")
+    assert email["status"] not in (TASK_FAILED, TASK_SKIPPED)
+
+
+def test_engine_provide_input_fills_gap_keeps_context_and_runs_dependent(app, make_user, connect_account, fake_connectors):
+    user = make_user()
+    _connect_google(connect_account, user, "meet", "gmail")
+
+    created = {}
+    fake_connectors["meet"] = {
+        "create_meeting": lambda p: (created.update(p) or {
+            "status": "created", "event_id": "E1", "meeting_url": "https://meet.example/xyz",
+            "title": p.get("title"), "start": p.get("start"), "end": p.get("end"),
+        }),
+    }
+    sent = {}
+    fake_connectors["gmail"] = {
+        "send_message": lambda p: (sent.update(p) or {"status": "sent", "message_id": "M1"}),
+    }
+
+    run = _meet_missing_invitee_run(user, app)
+    meet_id = next(t for t in run.tasks if t["tool"] == "meet_create_meeting")["id"]
+
+    # Supply ONLY the missing invitee — the date/time/title were never re-asked.
+    run = engine.provide_input(user, app.config, run, meet_id, "sara@acme.com")
+
+    by_tool = {t["tool"]: t for t in run.tasks}
+    assert by_tool["meet_create_meeting"]["status"] == TASK_DONE
+    # Context kept: the meeting still carries the title + times from the first message.
+    assert created["title"] == "Client Meeting"
+    assert created["start"].endswith("15:00:00") or "15:00" in created["start"]
+    assert "sara@acme.com" in created["attendees"]
+    # And the dependent email ran off the now-completed meeting.
+    run = engine.advance(user, app.config, run)
+    assert {t["tool"]: t["status"] for t in run.tasks}["gmail_send_message"] == TASK_DONE
+    assert run.status == RUN_DONE
+
+
+def test_engine_provide_input_still_missing_asks_only_for_remainder(app, make_user, connect_account, fake_connectors):
+    user = make_user()
+    _connect_google(connect_account, user, "meet", "gmail")
+
+    run = _meet_missing_invitee_run(user, app)
+    meet_id = next(t for t in run.tasks if t["tool"] == "meet_create_meeting")["id"]
+
+    # A reply with no email address (the user's "conference meet") must not
+    # complete the task or wipe context — it stays paused, still asking to invite.
+    run = engine.provide_input(user, app.config, run, meet_id, "conference meet")
+
+    meet = next(t for t in run.tasks if t["tool"] == "meet_create_meeting")
+    assert meet["status"] == TASK_AWAITING_INPUT
+    assert run.status == RUN_AWAITING_INPUT
+    assert "invite" in (meet.get("ask") or "").lower()
+    assert meet["collected"].get("title") == "Client Meeting"  # context preserved
+
+
+def test_engine_provide_input_rejects_task_not_awaiting(app, make_user, connect_account, fake_connectors):
+    user = make_user()
+    _connect_google(connect_account, user, "meet")
+    fake_connectors["meet"] = {
+        "create_meeting": lambda p: {"status": "created", "event_id": "E1"},
+    }
+    tasks = task_planner.build_tasks(user, app.config, [
+        {"summary": "create a meeting today from 15:00 to 16:00 titled Sync with sara@acme.com",
+         "entities": {"title": "Sync", "startDate": "2099-06-25", "startTime": "15:00",
+                      "endTime": "16:00", "attendees": ["sara@acme.com"]}},
+    ])
+    dependency_rules.infer_dependencies(tasks)
+    run = engine.create_run(user, "create a meeting", None, tasks)
+    run = engine.advance(user, app.config, run)
+    done_id = run.tasks[0]["id"]
+    assert run.tasks[0]["status"] == TASK_DONE
+
+    with pytest.raises(IntegrationError):
+        engine.provide_input(user, app.config, run, done_id, "sara@acme.com")
 
 
 # --- Intent Analyzer: never regresses the single-task flow ------------------

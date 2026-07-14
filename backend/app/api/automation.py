@@ -256,6 +256,35 @@ def orchestrate_confirm(run_id):
     return jsonify(run.to_public_dict())
 
 
+@automation_bp.post("/orchestrate/<run_id>/provide")
+@login_required
+@limiter.limit(_automation_limit)
+def orchestrate_provide(run_id):
+    """Supply the missing detail for a task that paused the run (status
+    ``awaiting_input`` — e.g. a Meet with no invitee). Body:
+    ``{"task_id": str, "answer": str}``. The task keeps everything it already
+    knew (date, time, title); only the gap is filled from ``answer``. If the
+    answer still leaves a required field open the task stays ``awaiting_input``
+    and asks for the remainder; otherwise the run resumes.
+    """
+    run = orch_engine.get_owned_run(g.current_user, run_id)
+    if run is None:
+        return jsonify({"error": "not_found", "message": "Run not found."}), 404
+    data = request.get_json(silent=True) or {}
+    task_id = data.get("task_id")
+    if not task_id:
+        return jsonify({"error": "bad_request", "message": "'task_id' is required."}), 400
+    if not str(data.get("answer", "")).strip():
+        return jsonify({"error": "bad_request", "message": "'answer' is required."}), 400
+    try:
+        run = orch_engine.provide_input(
+            g.current_user, current_app.config, run, task_id, str(data.get("answer"))
+        )
+    except pp.IntegrationError as exc:
+        return jsonify({"error": "bad_request", "message": exc.message}), 400
+    return jsonify(run.to_public_dict())
+
+
 @automation_bp.post("/execute")
 @login_required
 @limiter.limit(_automation_limit)

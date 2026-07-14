@@ -258,6 +258,15 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             ["task_id"],
         ),
     },
+    ("/api/automation/orchestrate/{run_id}/provide", "post"): {
+        "requestBody": _body(
+            {
+                "task_id": {"type": "string"},
+                "answer": {"type": "string", "example": "sara@acme.com"},
+            },
+            ["task_id", "answer"],
+        ),
+    },
     ("/api/automation/workflows", "post"): {
         "requestBody": _body(
             {
