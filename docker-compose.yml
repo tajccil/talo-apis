@@ -1,6 +1,6 @@
 # Full local stack for the Google Automation Hub.
 #   docker compose up --build
-# Backend on :5000, frontend on :8081, MongoDB on :27019.
+# Backend on :5000, frontend on :8080, MongoDB on :27019.
 # Put your Google credentials in backend/.env first (see backend/.env.example).
 services:
   db:
@@ -24,7 +24,7 @@ services:
     environment:
       MONGODB_URI: mongodb://db:27017/automation_hub
       FRONTEND_URL: https://talo.cortexcraft.com
-      GOOGLE_ALLOWED_ORIGINS: https://talo.cortexcraft.com,http://localhost:8081
+      GOOGLE_ALLOWED_ORIGINS: https://talo.cortexcraft.com,http://localhost:8080
       GOOGLE_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/google/oauth/callback
       MICROSOFT_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/microsoft/oauth/callback
       SESSION_COOKIE_SECURE: "true"
@@ -57,7 +57,7 @@ services:
     build: ./frontend
     restart: unless-stopped
     ports:
-      - "8081:80"
+      - "8080:80"
     depends_on:
       - backend
 
