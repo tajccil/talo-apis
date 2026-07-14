@@ -3,6 +3,7 @@ callback (used for both sign-in and per-service connection).
 """
 from __future__ import annotations
 
+import logging
 from urllib.parse import urlencode
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
@@ -22,6 +23,8 @@ from app.integrations.google import auth as gauth
 from app.integrations.microsoft import auth as msauth
 from app.models import User
 from app.models.types import utcnow
+
+log = logging.getLogger(__name__)
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 google_oauth_bp = Blueprint("google_oauth", __name__, url_prefix="/api/google")
@@ -588,10 +591,21 @@ def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):
         if client_return:
             return _redirect_to_client(client_return, auth_error="no_id_token")
         return _frontend_redirect("/", auth_error="no_id_token")
+    # The frontend only ever sees "invalid_id_token", so log which of the two
+    # very different failures actually happened: a rejected Google token (bad
+    # audience, clock skew, cert fetch) vs. a DB error persisting the user (e.g.
+    # a stale sparse=false google_subject_id index -> IndexKeySpecsConflict).
     try:
         claims = gauth.verify_id_token(id_token)
+    except Exception:
+        log.warning("google sign-in: id_token verification failed", exc_info=True)
+        if client_return:
+            return _redirect_to_client(client_return, auth_error="invalid_id_token")
+        return _frontend_redirect("/", auth_error="invalid_id_token")
+    try:
         user, _created = _upsert_user_from_google_claims(claims)
     except Exception:
+        log.exception("google sign-in: could not persist user from verified claims")
         if client_return:
             return _redirect_to_client(client_return, auth_error="invalid_id_token")
         return _frontend_redirect("/", auth_error="invalid_id_token")
