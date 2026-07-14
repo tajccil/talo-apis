@@ -23,11 +23,20 @@ services:
       - ./backend/.env
     environment:
       MONGODB_URI: mongodb://db:27017/automation_hub
-      FRONTEND_URL: https://talo.cortexcraft.com
-      GOOGLE_ALLOWED_ORIGINS: https://talo.cortexcraft.com,http://localhost:8080
-      GOOGLE_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/google/oauth/callback
-      MICROSOFT_OAUTH_REDIRECT_URI: https://talo.cortexcraft.com/api/microsoft/oauth/callback
-      SESSION_COOKIE_SECURE: "true"
+      # LOCAL DEV ONLY — everything stays on http://localhost:8080. The frontend
+      # container (nginx) proxies /api/* to this backend, so the browser, the
+      # OAuth callback and the post-login redirect are all same-origin on :8080
+      # and never touch production. Production URLs live in docker-compose.prod.yml
+      # (driven by ${DOMAIN}); do not point this file at a real domain.
+      FRONTEND_URL: http://localhost:8080
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:8080
+      # Register this exact URI as an Authorized redirect URI on the Google OAuth
+      # client (adding it alongside the prod one is safe — it does not affect prod).
+      GOOGLE_OAUTH_REDIRECT_URI: http://localhost:8080/api/google/oauth/callback
+      MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:8080/api/microsoft/oauth/callback
+      # http://localhost is served over plain HTTP, so a Secure cookie would be
+      # dropped by the browser and the session would never stick. Prod keeps true.
+      SESSION_COOKIE_SECURE: "false"
       MOBILE_DEEP_LINK_SCHEMES: "talofrontend"
       # Long-term memory / semantic retrieval -> the in-network Qdrant below.
       QDRANT_URL: http://qdrant:6333
