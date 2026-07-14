@@ -199,6 +199,11 @@ _GOOGLE_TASKS_CUES = (
 
 def _is_google_tasks_specific(message: str) -> bool:
     low = (message or "").lower()
+    # Any explicit mention of a "task" is a Tasks request -- honour it and let the
+    # flow honestly report if Tasks isn't connected, rather than silently showing
+    # the calendar instead ("were there any tasks?").
+    if re.search(r"\btasks?\b", low):
+        return True
     return any(cue in low for cue in _GOOGLE_TASKS_CUES)
 
 

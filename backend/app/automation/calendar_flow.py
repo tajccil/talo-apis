@@ -31,8 +31,6 @@ _THAT_ONE = re.compile(
     r"\b(that one|that meeting|that event|the one|this one|it)\b", re.I
 )
 
-# "book a meet" — the standalone noun, which \b keeps distinct from "meeting".
-_MEET_WORD = re.compile(r"\bmeet\b", re.I)
 _REMINDER = re.compile(r"\b(remind me|reminder|reminders)\b", re.I)
 
 
@@ -45,7 +43,11 @@ def is_meet_request(message: str) -> bool:
     that stays a calendar event, which needs no attendees.
     """
     low = (message or "").lower()
-    if any(k in low for k in MEET_KEYWORDS) or _MEET_WORD.search(low):
+    if any(k in low for k in MEET_KEYWORDS):
+        return True
+    # The bare noun ("book a meet", "set up the meet") is a Meet; the *verb*
+    # ("someone to meet", "let's meet") is not -- it's a plain calendar event.
+    if re.search(r"\b(?:a|an|the|new|another)\s+meet\b", low):
         return True
     return "meet" in low and ("with" in low or "@" in low)
 

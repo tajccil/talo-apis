@@ -89,7 +89,7 @@ def test_task_planner_routes_and_seeds_from_entities(app, make_user, connect_acc
     items = [
         {
             "summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup",
-            "entities": {"title": "Standup", "startDate": "2026-06-25", "startTime": "16:00", "duration": 30},
+            "entities": {"title": "Standup", "startDate": "2099-06-25", "startTime": "16:00", "duration": 30},
         },
         {
             "summary": "send an email to john@example.com with subject Standup notes",
@@ -160,7 +160,7 @@ def test_engine_runs_dependent_task_with_upstream_meeting_link(app, make_user, c
 
     items = [
         {"summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup with john@example.com",
-         "entities": {"title": "Standup", "startDate": "2026-06-25", "startTime": "16:00",
+         "entities": {"title": "Standup", "startDate": "2099-06-25", "startTime": "16:00",
                       "duration": 30, "attendees": ["john@example.com"]}},
         {"summary": "send an email to john@example.com with subject Standup notes and body 'See you there'",
          "entities": {"to": ["john@example.com"], "subject": "Standup notes", "body": "See you there"}},
@@ -262,7 +262,7 @@ def test_engine_failed_task_skips_dependents_but_not_siblings(app, make_user, co
 
     tasks = task_planner.build_tasks(user, app.config, [
         {"summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup",
-         "entities": {"title": "Standup", "startDate": "2026-06-25", "startTime": "16:00", "duration": 30}},
+         "entities": {"title": "Standup", "startDate": "2099-06-25", "startTime": "16:00", "duration": 30}},
         {"summary": "send an email to john@example.com with subject Standup notes and body hi",
          "entities": {"to": ["john@example.com"], "subject": "Standup notes", "body": "hi"}},
         {"summary": "what's the weather in Bengaluru", "entities": {"location": "Bengaluru"}},

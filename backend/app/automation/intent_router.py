@@ -28,7 +28,10 @@ _RULES = [
     (("upcoming",), "calendar_list_events"),
     (("my", "schedule"), "calendar_list_events"),
     (("schedule", "today"), "calendar_list_events"),
-    (("what", "have"), "calendar_list_events"),
+    # "what do I have today" lists the calendar, but must NOT steal a message
+    # that names another domain ("what tasks do I have", "any new email").
+    (("what", "have"), "calendar_list_events",
+     ("task", "tasks", "email", "mail", "weather", "forecast", "temperature", "note", "notes")),
     (("list", "event"), "calendar_list_events"),
     (("show", "event"), "calendar_list_events"),
     (("on", "my", "calendar"), "calendar_list_events"),
@@ -80,12 +83,18 @@ _RULES = [
     (("availability",), "calendar_find_free_time"),
     (("calendar",), "calendar_list_events"),
     (("create", "task"), "tasks_create_task"),
+    # "add a task ..." / "new task ..." are creates, not the generic list below.
+    (("add", "task"), "tasks_create_task"),
+    (("new", "task"), "tasks_create_task"),
     # Task writes must beat the generic ("task",) list rule below.
     (("complete", "task"), "tasks_complete_task"),
     (("mark", "task"), "tasks_complete_task"),
     (("done", "task"), "tasks_complete_task"),
     (("finish", "task"), "tasks_complete_task"),
     (("tick", "task"), "tasks_complete_task"),
+    # "mark X as done" / "mark X complete" -- the word "task" is often implied.
+    (("mark", "done"), "tasks_complete_task"),
+    (("mark", "complete"), "tasks_complete_task"),
     (("delete", "task"), "tasks_delete_task"),
     (("remove", "task"), "tasks_delete_task"),
     (("rename", "task"), "tasks_update_task"),
@@ -116,6 +125,11 @@ _RULES = [
     (("nearby",), "maps_search_places"),
     (("near", "me"), "maps_search_places"),
     (("places",), "maps_search_places"),
+    # "find coffee shops near X" / "restaurants around Y" -- place search. These
+    # sit after the calendar/task/gmail rules, so they only fire when nothing
+    # more specific matched.
+    (("near",), "maps_search_places"),
+    (("around",), "maps_search_places"),
     (("distance",), "maps_get_directions"),
     (("directions",), "maps_get_directions"),
     (("how", "far"), "maps_get_directions"),
@@ -124,6 +138,22 @@ _RULES = [
     (("my", "location"), "maps_reverse_geocode"),
     (("current", "location"), "maps_reverse_geocode"),
 ]
+
+
+# Trailing time-of-day phrases that are not part of a place name: "weather in
+# Paris right now" -> "Paris", "forecast for London today" -> "London".
+_LOCATION_TRAILING = re.compile(
+    r"\s*\b(?:right now|now|today|tonight|tomorrow|currently|at the moment|"
+    r"this (?:week|weekend|morning|afternoon|evening)|"
+    r"for (?:today|tomorrow|tonight|the week|this week))\b.*$",
+    re.I,
+)
+
+
+def _clean_location(raw: str) -> str | None:
+    t = (raw or "").strip(" ?.!,")
+    t = _LOCATION_TRAILING.sub("", t).strip(" ?.!,")
+    return t or None
 
 
 def _extract_params(tool: str, text: str) -> dict:
@@ -143,7 +173,18 @@ def _extract_params(tool: str, text: str) -> dict:
     elif tool in ("weather_current", "weather_forecast"):
         m = re.search(r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)", text, re.I)
         if m:
-            params["location"] = m.group(1).strip(" ?.")
+            loc = _clean_location(m.group(1))
+            if loc:
+                params["location"] = loc
+    elif tool == "tasks_create_task":
+        # "add a task buy groceries due friday" -> title "Buy groceries".
+        m = re.search(r"\b(?:task|todo|to-do)\b[:\s]+(.+)$", text, re.I)
+        if m:
+            name = re.sub(r"^to\s+", "", m.group(1).strip(" :.-"), flags=re.I)
+            # The create schema collects only a title; drop a trailing "due …" clause.
+            name = re.split(r"\s+\bdue\b\s+", name, maxsplit=1, flags=re.I)[0].strip()
+            if name:
+                params["title"] = name[0].upper() + name[1:]
     elif tool == "tasks_update_task":
         # "rename <old> to <new>" / "change <old> task to <new>".
         m = re.search(r"\b(?:rename|update|edit|change)\b\s+(.+?)\s+to\s+(.+)$", text, re.I)
@@ -175,7 +216,11 @@ def route(text: str, limit: int = 3) -> dict:
     lowered = (text or "").lower()
     suggestions = []
     seen = set()
-    for keywords, tool in _RULES:
+    for rule in _RULES:
+        keywords, tool = rule[0], rule[1]
+        excludes = rule[2] if len(rule) > 2 else ()
+        if any(x in lowered for x in excludes):
+            continue
         if all(k in lowered for k in keywords) and tool not in seen:
             seen.add(tool)
             suggestions.append({

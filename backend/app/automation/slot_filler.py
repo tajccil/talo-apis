@@ -401,6 +401,31 @@ _CANCEL_LEAD = re.compile(
 )
 _CANCEL_WHICH_IS = re.compile(r"\bwhich is\s+(.+?)(?:\?|$)", re.I)
 
+# A leading command + article, for messages where the event name sits between
+# the verb and the noun ("move my Budget review meeting", "cancel the standup").
+# Unlike _CANCEL_LEAD/_UPDATE_LEAD it does NOT require a calendar noun, so the
+# words "move my"/"cancel the" are dropped even when the noun trails the name.
+_COMMAND_LEAD = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:reschedule|move|rename|change|update|shift|postpone|"
+    r"cancel|delete|remove|drop)\s+"
+    r"(?:one of\s+)?(?:the\s+|my\s+|a\s+|an\s+|that\s+|this\s+)*",
+    re.I,
+)
+
+
+def _event_name_from_command(message: str) -> str | None:
+    """Event title for an update/cancel request: drop the leading command verb
+    and article, then cut the trailing date/time clause ("to 4pm", "tomorrow"),
+    leaving just the name the user typed."""
+    if not message:
+        return None
+    stripped = _COMMAND_LEAD.sub("", message, count=1)
+    clause = _CLAUSE_START.search(stripped)
+    if clause:
+        stripped = stripped[: clause.start()]
+    return _clean_title(stripped.rstrip("?. "))
+
 
 def extract_cancel_event(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
     """Pull the event title (and optional day) from a cancel/delete request."""
@@ -422,8 +447,12 @@ def extract_cancel_event(message: str, collected: dict, asked: list[str], now: d
             out["title"] = title
 
     if not out.get("title"):
+        # Try the strict lead (verb + noun) first, then the general command
+        # stripper that also handles a name sitting before the noun.
         stripped = _CANCEL_LEAD.sub("", message or "", count=1)
-        title = _clean_title(stripped.rstrip("?."))
+        title = _clean_title(stripped.rstrip("?.")) if stripped != (message or "") else None
+        if not title:
+            title = _event_name_from_command(message)
         if title:
             out["title"] = title
 
@@ -528,22 +557,17 @@ def extract_update_event(message: str, collected: dict, asked: list[str], now: d
             if title:
                 out["title"] = title
         if not out.get("title"):
+            # Strict lead (verb + noun) when it matched; otherwise the general
+            # command stripper that also handles a name before the noun
+            # ("move my Budget review meeting to 4pm" -> "Budget review meeting").
             stripped = _UPDATE_LEAD.sub("", message or "", count=1)
-            move = _MOVE_TO.search(stripped)
-            if move:
-                stripped = stripped[: move.start()].strip()
-            title = _clean_title(stripped.rstrip("?."))
-            if title:
-                out["title"] = title
-
-    if not out.get("title"):
-        move_match = re.search(
-            r"\b(?:move|reschedule|shift|postpone)\s+(.+?)\s+to\s+",
-            message or "",
-            re.I,
-        )
-        if move_match:
-            title = _clean_title(move_match.group(1))
+            if stripped != (message or ""):
+                move = _MOVE_TO.search(stripped)
+                if move:
+                    stripped = stripped[: move.start()].strip()
+                title = _clean_title(stripped.rstrip("?."))
+            else:
+                title = _event_name_from_command(message)
             if title:
                 out["title"] = title
 

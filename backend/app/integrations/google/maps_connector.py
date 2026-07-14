@@ -26,6 +26,26 @@ ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
 ROUTE_MATRIX_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 
+
+def _humanize_duration(value) -> str | None:
+    """Turn the Routes API's ``"14474s"`` seconds string into ``"4 hr 1 min"``."""
+    if not value:
+        return None
+    try:
+        secs = int(str(value).rstrip("s").strip())
+    except (TypeError, ValueError):
+        return None
+    if secs < 60:
+        return f"{secs} sec"
+    hours, rem = divmod(secs, 3600)
+    minutes = rem // 60
+    parts = []
+    if hours:
+        parts.append(f"{hours} hr")
+    if minutes:
+        parts.append(f"{minutes} min")
+    return " ".join(parts) or "0 min"
+
 # Traffic-aware routing is only supported for these modes; WALK/BICYCLE/TRANSIT
 # ignore live traffic, so we silently fall back to a plain route for them.
 _TRAFFIC_MODES = {"DRIVE", "TWO_WHEELER"}
@@ -196,6 +216,7 @@ class MapsConnector(GoogleConnector):
             "distance_meters": meters,
             "distance_km": round(meters / 1000, 2) if meters else None,
             "duration": route.get("duration"),  # includes traffic when traffic_aware
+            "duration_text": _humanize_duration(route.get("duration")),
             "duration_no_traffic": route.get("staticDuration"),
             "traffic_aware": traffic_aware,
             "encoded_polyline": polyline,
@@ -274,6 +295,7 @@ class MapsConnector(GoogleConnector):
                 "distance_meters": meters,
                 "distance_km": round(meters / 1000, 2) if meters else None,
                 "duration": cell.get("duration"),
+                "duration_text": _humanize_duration(cell.get("duration")),
                 "condition": cell.get("condition"),
             })
         return {"origins": origins, "destinations": destinations, "cells": cells, "count": len(cells)}

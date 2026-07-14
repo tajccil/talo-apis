@@ -97,6 +97,13 @@ def build_tasks(user, config, items: list[dict], history: str | None = None) -> 
             if value not in (None, "", [], {}):
                 collected[name] = value
 
+        # The orchestrator runs in one shot with no interactive follow-ups, so a
+        # Meet seeded with at least one invitee is done collecting attendees --
+        # close the optional "anyone else?" round so is_complete can pass (an
+        # interactive turn closes it when the user replies "no").
+        if schema.intent == "create_meeting" and collected.get("attendees"):
+            collected["attendees_done"] = True
+
         tasks.append(_new_task(
             summary, intent=schema.intent, tool=schema.tool, collected=collected,
             sensitive=confirmation_registry.is_sensitive(schema.tool),
