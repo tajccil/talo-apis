@@ -79,6 +79,16 @@ def classify_calendar_intent(message: str) -> str | None:
     # cancel/update branches below skip it so the router's task rules can win.
     task_context = "task" in low
 
+    # "send an email / a mail" (or draft one) is an email action even when it is
+    # *about* a meeting ("email Bob about the client sync scheduled for today").
+    # The create/meet branches below key off weak calendar cues ("meet", a clock
+    # time) and would otherwise hijack such a message -- guard them, mirroring
+    # task_context, so the deterministic gmail_send_message rule can win instead.
+    email_context = bool(re.search(r"\b(?:e-?mails?|mails?)\b", low)) and bool(
+        re.search(r"\b(?:send|sent|sending|draft|drafts?|reply|replied|forward|compose|writ)\w*\b", low)
+        or re.match(r"\s*(?:e-?mail|mail)\b", low)
+    )
+
     if any(w in low for w in CANCEL_WORDS) and not task_context:
         if any(n in low for n in CALENDAR_NOUNS):
             return "calendar_cancel_event"
@@ -109,14 +119,14 @@ def classify_calendar_intent(message: str) -> str | None:
     if "which calendars" in low or "list calendars" in low or "my calendars" in low:
         return "calendar_list_calendars"
 
-    if is_meet_request(low):
+    if is_meet_request(low) and not email_context:
         return "meet_create_meeting"
 
     # A create verb decides the intent: "add"/"book"/"schedule" is a write, so as
     # long as there is any scheduling cue (a calendar noun, a meet/sync synonym, a
     # misspelled "calender", or a clock time) build the event -- never read it back.
     create_verb = any(w in low for w in CREATE_WORDS)
-    if create_verb and (
+    if create_verb and not email_context and (
         any(n in low for n in CALENDAR_NOUNS)
         or any(n in low for n in CALENDAR_NOUN_CUES)
         or _TIME_OF_DAY.search(low)

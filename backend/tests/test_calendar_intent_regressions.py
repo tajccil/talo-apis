@@ -41,6 +41,28 @@ def test_genuine_inbox_check_phrases_still_match_gmail():
         assert routed["suggestions"][0]["tool"] == "gmail_search_messages", phrase
 
 
+def test_send_email_about_a_meeting_is_not_calendar():
+    """A "send an email" sub-task that merely *mentions* a meeting must not be
+    hijacked by the create/meet calendar branches -- the words "meet" (a cue)
+    and "scheduled" (contains the create verb "schedule") used to route it to
+    calendar_create_event, so the email step failed asking for a start/end time
+    instead of the recipient's address."""
+    for phrase in (
+        "Send an email regarding the client meet scheduled for today, 2026-07-14",
+        "send a mail about the sync",
+        "email bob about the meeting",
+        "draft an email to the team regarding the 3pm call",
+    ):
+        assert calendar_flow.classify_calendar_intent(phrase) is None, phrase
+
+
+def test_send_email_about_a_meeting_routes_to_gmail():
+    routed = intent_router.route(
+        "Send an email regarding the client meet scheduled for today, 2026-07-14"
+    )
+    assert routed["suggestions"][0]["tool"] == "gmail_send_message"
+
+
 def test_unrelated_message_with_today_and_on_is_not_calendar():
     """The exact false positive the investigation found: no calendar noun,
     no create verb -- just "today" + the extremely common word "on"."""
