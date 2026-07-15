@@ -6,6 +6,8 @@ sources the four context blocks this module formats and trims.
 """
 from __future__ import annotations
 
+from app.services.orchestrator_prompt import SYSTEM_PROMPT as _SYSTEM_PROMPT_TEMPLATE
+
 _CHARS_PER_TOKEN = 4
 _TOKEN_ESTIMATE_SAFETY_MARGIN = 1.15
 _RECENCY_HALF_LIFE_DAYS = 30
@@ -36,21 +38,6 @@ def rank(retrieved: list[dict], now_epoch: float) -> list[dict]:
         ranked.append({**item, "combined_rank": combined})
     ranked.sort(key=lambda x: x["combined_rank"], reverse=True)
     return ranked
-
-
-_SYSTEM_PROMPT_TEMPLATE = (
-    "You are the user's automation assistant. You help manage calendar events, "
-    "email, tasks, and contacts across Google and Microsoft, answer questions "
-    "about images the user has uploaded, and help them pick up past "
-    "conversations they've had with you (using the memory/history context "
-    "below when relevant). Be concise, direct, and helpful. Never fabricate "
-    "information you don't have — say so plainly instead. If the user asks "
-    "something with no connection to automation, images they've shared, or "
-    "prior conversations with you (e.g. general trivia or world knowledge), "
-    "politely decline and remind them what you can actually help with, rather "
-    "than answering it. Use the context below only when it's actually "
-    "relevant to the current message — do not force it in."
-)
 
 
 def _memory_block(memories: list[dict]) -> str:

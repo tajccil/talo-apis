@@ -47,6 +47,16 @@ def _bundle(**overrides):
     return base
 
 
+def test_build_final_prompt_uses_talo_persona_when_no_system_prompt_given():
+    # When the bundle supplies no system_prompt (the live path — context_manager
+    # passes None so prompt_builder owns the default), the TALO orchestrator
+    # persona is what reaches Gemini.
+    body = prompt_builder.build_final_prompt(_bundle(system_prompt=None), token_budget=10_000)
+    system_text = body["systemInstruction"]["parts"][0]["text"]
+    assert "TALO Automation Orchestrator" in system_text
+    assert "Does that sound good?" in system_text
+
+
 def test_build_final_prompt_never_drops_system_prompt_or_current_message():
     body = prompt_builder.build_final_prompt(_bundle(), token_budget=1)  # absurdly tight budget
     assert "SYSTEM" in body["systemInstruction"]["parts"][0]["text"]
