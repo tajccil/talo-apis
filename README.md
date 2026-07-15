@@ -353,6 +353,18 @@ APIs, and restart Flask.
 This is expected. Write tools are intentionally two-step operations. Click
 `Preview action`, review the output, then click `Approve & run`.
 
+### Login succeeds but the dashboard bounces back to the login page
+
+OAuth completes, the browser reaches `/dashboard?signed_in=1`, then
+`GET /api/auth/me` returns **401** and the SPA redirects to login — for both
+Google and Microsoft. This is an **edge reverse-proxy** problem, not a backend
+or cookie bug: the proxy in front of the SPA is not forwarding `/api/auth/me`
+(and other post-login endpoints) to the backend, so it answers them itself with
+a 401. Confirm with `curl -sD - https://<your-domain>/api/auth/me | grep -i server`
+— if it shows `Apache`/the web server instead of `gunicorn`/`nginx`, the request
+never reached the app. Fix: forward the **entire** `/api/` path to the backend
+with one catch-all rule. See [docs/EDGE_PROXY.md](docs/EDGE_PROXY.md).
+
 ## API Overview
 
 Important endpoints:
