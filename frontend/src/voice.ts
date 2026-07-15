@@ -19,6 +19,24 @@ export const ttsSupported = typeof window !== "undefined" && "speechSynthesis" i
 
 export type DictationError = "not-allowed" | "no-speech" | "audio-capture" | "other";
 
+// Merge a freshly-seen transcript segment onto what we've built so far, so the
+// live text only ever GROWS and never drops earlier words. Handles the three
+// shapes browsers throw at us:
+//  - cumulative snapshot that extends the accumulator ("what do" → "what do i")
+//  - stale shorter re-emission (keep the longer text we already have)
+//  - a continuation that overlaps the tail ("what do i" + "i have" → "what do i have")
+//  - a genuinely new segment (append with a space)
+function mergeSegment(acc: string, seg: string): string {
+  if (!acc) return seg;
+  if (seg.startsWith(acc)) return seg; // cumulative snapshot extends the tail
+  if (acc.startsWith(seg)) return acc; // stale shorter snapshot — keep the longer
+  const max = Math.min(acc.length, seg.length);
+  for (let k = max; k > 0; k--) {
+    if (acc.slice(-k) === seg.slice(0, k)) return acc + seg.slice(k); // overlap
+  }
+  return acc + " " + seg; // genuinely new segment
+}
+
 /**
  * Dictation hook. Calls `onResult` with the (live, then final) transcript while
  * the user speaks; the caller decides what to do with it (e.g. fill the input).
@@ -85,34 +103,21 @@ export function useDictation(
 
     rec.onresult = (e: any) => {
       // Rebuild the ENTIRE transcript from scratch on every event, then show it.
-      // `e.results` always holds the whole session (all finalised results + the
-      // trailing interim), so we never carry accumulator state across events —
+      // `e.results` always holds the whole session (all finalised results plus the
+      // trailing interim ones), so we never carry accumulator state across events —
       // that persistence was what dropped/duplicated earlier words mid-sentence.
-      // Reset the silence countdown on every bit of speech.
       //
-      // Desktop Chrome emits each finalised phrase as a NEW, distinct segment, so
-      // we concatenate them in order. Android Chrome (continuous mode) instead
-      // re-emits CUMULATIVE snapshots ("start", "start at", "start at 9:00"…);
-      // appending those blindly gives the classic "startstart atstart at…"
-      // duplication. So per finalised segment: if it extends what we've built so
-      // far (prefix match) it's a cumulative snapshot → replace; if it's already
-      // contained it's stale → skip; otherwise it's genuinely new → append.
-      let finalText = "";
-      let interim = "";
+      // We merge EVERY result (final AND interim) in order via mergeSegment, so
+      // the live text only grows — earlier words never disappear while you keep
+      // talking. That was the bug: only the last interim chunk used to survive,
+      // so mid-sentence the box would blank out and just show the trailing words.
+      // Reset the silence countdown on every bit of speech.
+      let live = "";
       for (const r of Array.from(e.results) as any[]) {
         const t = (r[0]?.transcript ?? "").trim();
-        if (!t) continue;
-        if (r.isFinal) {
-          if (!finalText) finalText = t;
-          else if (t.startsWith(finalText)) finalText = t; // cumulative snapshot
-          else if (finalText.startsWith(t)) {
-            /* stale shorter snapshot — keep the longer text */
-          } else finalText = finalText + " " + t; // genuinely new segment
-        } else {
-          interim = t; // interim is itself cumulative → keep only the latest tail
-        }
+        if (t) live = mergeSegment(live, t);
       }
-      const live = (finalText + (interim ? " " + interim : "")).trim();
+      live = live.trim();
       if (live) {
         latest = live;
         resultCb.current(live);
