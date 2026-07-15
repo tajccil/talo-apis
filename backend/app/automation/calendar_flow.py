@@ -273,6 +273,37 @@ def _list_events_for_resolution(user, provider: str, collected: dict, now: datet
     return resp.get("events") or []
 
 
+def list_events_between(user, provider: str, start: datetime, end: datetime) -> list[dict]:
+    """All events between ``start``/``end``, normalized to Google's shape
+    (``summary``/``start``/``end``/``location``) regardless of provider.
+
+    Unlike ``search_events_for_resolution``, this is NOT title-filtered — it's
+    used by ``conflict_check`` to see everything already on the calendar
+    around a requested new event, not to resolve one specific event by name.
+    """
+    if provider == "microsoft":
+        from app.integrations.microsoft import registry as ms_registry
+        conn = ms_registry.get_connector("outlook_calendar", user)
+        resp = conn.execute_read_action("list_events", {
+            "start": start.isoformat(), "end": end.isoformat(),
+        })
+        return [
+            {
+                "id": e.get("id"),
+                "summary": e.get("title"),
+                "start": {"dateTime": e.get("start_time")} if e.get("start_time") else None,
+                "end": {"dateTime": e.get("end_time")} if e.get("end_time") else None,
+                "location": e.get("location"),
+            }
+            for e in (resp.get("events") or [])
+        ]
+    conn = google_registry.get_connector("calendar", user)
+    resp = conn.execute_read_action("list_events", {
+        "time_min": start.isoformat(), "time_max": end.isoformat(), "max_results": 50,
+    })
+    return resp.get("events") or []
+
+
 def search_events_for_resolution(user, provider: str, collected: dict, now: datetime) -> list[dict]:
     """Public: candidate events for the Event Resolution Engine's search step.
 

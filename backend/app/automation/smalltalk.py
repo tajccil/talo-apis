@@ -102,6 +102,22 @@ _HOWAREYOU_PHRASES = (
     "how are you", "how are u", "how r u", "how's it going", "hows it going",
     "how is it going", "how do you do", "how are things", "how you doing",
 )
+
+# A user naming their own state (overwhelmed, exhausted, forgetful) isn't a
+# tool request -- it's a moment to be supportive first, then offer to help
+# reorganise, not to just say "I couldn't match that."
+_STRESS_PHRASES = (
+    "overwhelmed", "too busy", "so busy", "swamped", "too many meetings",
+    "too much going on", "can't keep up", "cant keep up",
+)
+_STRESS_REPLY = (
+    "That sounds like a lot. I can help reorganise your day — would you like me "
+    "to look for meetings that could be moved or shortened?"
+)
+_TIRED_PHRASES = ("i'm tired", "im tired", "i am tired", "so tired", "exhausted", "burnt out", "burned out")
+_TIRED_REPLY = "You have a busy schedule today. Would you like me to find a place for a short break?"
+_FORGOT_PHRASES = ("i forgot", "i totally forgot", "forgot about", "slipped my mind")
+_FORGOT_REPLY = "No worries — I can help you organise the rest of your day. What's next on your mind?"
 _CAPABILITY_PHRASES = (
     "what can you do", "what can u do", "what do you do", "who are you",
     "what are you", "what is this", "what's this", "how do you work",
@@ -136,4 +152,10 @@ def reply(message: str) -> dict:
         return {"kind": "farewell", "message": _FAREWELL_REPLY}
     if has_phrase(_GREETING_PHRASES) or (tokens & _GREETING_WORDS):
         return {"kind": "greeting", "message": _GREETING_REPLY}
+    if has_phrase(_STRESS_PHRASES):
+        return {"kind": "stress", "message": _STRESS_REPLY}
+    if has_phrase(_TIRED_PHRASES):
+        return {"kind": "tired", "message": _TIRED_REPLY}
+    if has_phrase(_FORGOT_PHRASES):
+        return {"kind": "forgot", "message": _FORGOT_REPLY}
     return {"kind": "offtopic", "message": _OFFTOPIC_REPLY}

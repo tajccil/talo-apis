@@ -17,6 +17,7 @@ from app.automation import (
     attachment_qa,
     calendar_flow,
     chat_reply,
+    conflict_check,
     conversation_context,
     event_resolution,
     gmail_query,
@@ -44,6 +45,7 @@ _STREAM_SENTINEL = object()
 _PROSE_REPLY_KINDS = {
     "attachment_answer", "attachment_unreadable", "greeting", "thanks",
     "capabilities", "offtopic", "howareyou", "farewell",
+    "stress", "tired", "forgot", "conflict_cancelled",
 }
 
 
@@ -398,6 +400,22 @@ _TIME_VALIDATED_TOOLS = (
     "outlook_calendar_create_event", "outlook_calendar_create_meeting",
     "outlook_calendar_update_event",
 )
+
+# NEW events only (not update/cancel): the proactive conflict check looks at
+# what's already on the calendar and asks before creating something that
+# overlaps, is back-to-back, looks like a duplicate, or lands at an unusual
+# hour. Scoped to creates for now -- an update that only renames or reassigns
+# attendees (no time change) shouldn't get re-litigated against the calendar
+# every time, and a moved event would need to exclude itself from its own
+# conflict check, which is a separate piece of work.
+_CONFLICT_CHECKED_TOOLS = (
+    "calendar_create_event", "meet_create_meeting",
+    "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+)
+
+
+def _provider_for_tool(tool: str) -> str:
+    return "microsoft" if (tool or "").startswith("outlook_") else "google"
 
 
 # Intents whose action operates on an existing event, so a carried `event_id`
@@ -762,7 +780,17 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         and carried_schema.intent in _RESOLVE_INTENTS
         and carried_collected.get("event_id")
     )
-    mid_collection = bool(carried_schema and (not carried_complete or resuming_resolution))
+    # A create-event request TALO paused on a scheduling-conflict prompt (see
+    # conflict_check) is schema-complete already -- that's *why* it paused --
+    # so without this it would look like a brand-new message next turn and
+    # re-detect the tool instead of resolving as an answer to "schedule it
+    # anyway?" etc.
+    pending_conflict = calendar_context.get("pending_conflict")
+    resuming_conflict = bool(
+        carried_schema and pending_conflict
+        and carried_schema.intent == pending_conflict.get("intent")
+    )
+    mid_collection = bool(carried_schema and (not carried_complete or resuming_resolution or resuming_conflict))
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
@@ -781,6 +809,40 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
 
     if mid_collection:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
+        if resuming_conflict:
+            resolution = conflict_check.interpret_reply(message, pending_conflict)
+            action = resolution["action"]
+            if action == "cancel":
+                return {
+                    "matched": False, "reply": "conflict_cancelled",
+                    "message": "No problem — I won't schedule that. Let me know if you'd "
+                               "like to try a different time.",
+                    "referenced_attachment": referenced,
+                }
+            if action == "proceed":
+                collected["_conflict_ack"] = True
+                calendar_context.pop("pending_conflict", None)
+            elif action == "use_slot" and pending_conflict.get("suggested_start") and pending_conflict.get("suggested_end"):
+                slot_start = datetime.fromisoformat(pending_conflict["suggested_start"])
+                slot_end = datetime.fromisoformat(pending_conflict["suggested_end"])
+                collected.update(conflict_check.fields_for_window(slot_start, slot_end))
+                collected.pop("duration", None)
+                collected["_conflict_ack"] = True
+                calendar_context.pop("pending_conflict", None)
+            elif action == "add_buffer" and pending_conflict.get("requested_start") and pending_conflict.get("requested_end"):
+                req_start = datetime.fromisoformat(pending_conflict["requested_start"])
+                req_end = datetime.fromisoformat(pending_conflict["requested_end"])
+                shifted_start, shifted_end = conflict_check.shift_by_buffer(req_start, req_end)
+                collected.update(conflict_check.fields_for_window(shifted_start, shifted_end))
+                collected.pop("duration", None)
+                collected["_conflict_ack"] = True
+                calendar_context.pop("pending_conflict", None)
+            else:
+                # Not an answer to the prompt at all (e.g. "make it 6pm instead") --
+                # drop the stale prompt and let normal field extraction below pick
+                # up whatever new information the message actually contains; the
+                # conflict check re-runs naturally against the new proposed time.
+                calendar_context.pop("pending_conflict", None)
     else:
         tool = _detect_tool(config, message, history=history_text, now=now)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
@@ -946,6 +1008,38 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     now_tz_name = now_tzinfo.key if ZoneInfo is not None and isinstance(now_tzinfo, ZoneInfo) else None
     payload = schema.compile(collected, now, now_tz_name or config.get("DEFAULT_TIMEZONE"))
 
+    # TALO's job is to understand the existing schedule before creating
+    # something new, not to create blindly -- look at what's already on the
+    # calendar around this time and ask before committing to an overlap, a
+    # back-to-back gap, a likely duplicate, or an unusual hour. Skipped once
+    # the user has already answered this exact prompt (`_conflict_ack`, set
+    # by the `resuming_conflict` branch above) and when not connected (the
+    # check needs a live calendar read; an unconnected user already gets the
+    # separate "connect this" prompt once execution is attempted).
+    if (
+        schema.tool in _CONFLICT_CHECKED_TOOLS
+        and not collected.get("_conflict_ack")
+        and base["connected"]
+    ):
+        try:
+            conflict = conflict_check.check(user, _provider_for_tool(schema.tool), payload, now.tzinfo)
+        except Exception:  # noqa: BLE001 - a broken conflict check must never block scheduling
+            log.exception("collect: conflict check failed")
+            conflict = None
+        if conflict:
+            calendar_context["pending_conflict"] = {**conflict, "intent": schema.intent}
+            base.update({
+                "complete": False,
+                "missing_fields": [],
+                "questions": [],
+                "reply": "schedule_conflict",
+                "conflict": conflict,
+                "ask": conflict["message"],
+                "message": conflict["message"],
+                "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+            })
+            return base
+
     if schema.tool in _RESOLVE_TOOLS:
         outcome = _resolve_event_payload(
             user, schema.tool, collected, payload, now, calendar_context, message=message,
@@ -1008,6 +1102,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         if resolved:
             payload = resolved
 
+    collected.pop("_conflict_ack", None)
     base.update({
         "complete": True,
         "missing_fields": [],
