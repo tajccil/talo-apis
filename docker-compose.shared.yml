@@ -3,8 +3,10 @@
 # when starting a Google/Microsoft sign-in, and the backend redirects back
 # there after success as long as it's in GOOGLE_ALLOWED_ORIGINS (see
 # app/auth/client_redirect.py) — so this overlay only needs to keep
-# GOOGLE_ALLOWED_ORIGINS listing both origins; the OAuth redirect_uri/
-# FRONTEND_URL below are just this deployment's fixed defaults.
+# GOOGLE_ALLOWED_ORIGINS listing both origins. FRONTEND_URL_BY_HOST (base
+# docker-compose.yml) already maps this domain to itself as a fallback for
+# clients that don't send return_to; the OAuth redirect_uri/FRONTEND_URL below
+# are just this deployment's fixed defaults.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.shared.yml up --build

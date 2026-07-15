@@ -95,9 +95,27 @@ def infer_return_to() -> str | None:
 def resolve_return_to(explicit: str | None) -> str | None:
     """The ``return_to`` to persist in OAuth state: an explicit value (already
     validated by the caller) or, failing that, one inferred from request
-    headers. None means the callback falls back to the deployment's
-    ``FRONTEND_URL``."""
+    headers. None means the callback falls back to ``get_frontend_base_url``.
+    """
     return explicit or infer_return_to()
+
+
+def get_frontend_base_url() -> str:
+    """The frontend origin to redirect to when no return_to/Origin/Referer was
+    captured for this OAuth transaction -- e.g. a client that hasn't picked up
+    the return_to fix yet, a proxy stripping those headers, or an error that
+    happens before OAuth state is even decoded (invalid_state, missing_code).
+
+    This is the tier that stops those cases from ever resolving to a bare
+    ``FRONTEND_URL`` default: FRONTEND_URL_BY_HOST maps the backend Host THIS
+    request arrived on (e.g. apis.talo.cortexcraft.com, deterministic per
+    deployment since it's whatever the OAuth callback is registered as) to the
+    frontend origin that same deployment serves (e.g. https://talo.cortexcraft.com).
+    No domain name is hardcoded here -- the mapping lives in config, so the
+    same code runs unchanged in local dev, the shared dev domain, and prod.
+    """
+    mapping = current_app.config.get("FRONTEND_URL_BY_HOST") or {}
+    return mapping.get(request.host, current_app.config["FRONTEND_URL"])
 
 
 def redirect_to_client(return_to: str, **params):

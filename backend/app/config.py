@@ -27,6 +27,21 @@ def _csv(name: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _host_map(name: str) -> dict[str, str]:
+    """Parse 'host1=origin1,host2=origin2' into a dict. Used to map the backend
+    Host a request arrived on to the frontend origin that deployment serves,
+    without hardcoding any domain name in source (see client_redirect.py)."""
+    result: dict[str, str] = {}
+    for pair in _csv(name):
+        if "=" not in pair:
+            continue
+        host, origin = pair.split("=", 1)
+        host, origin = host.strip(), origin.strip()
+        if host and origin:
+            result[host] = origin
+    return result
+
+
 class Config:
     # --- Core Flask ---
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-change-me")
@@ -40,6 +55,13 @@ class Config:
     GOOGLE_APP_NAME = os.getenv("GOOGLE_APP_NAME", "Google Automation Hub")
     FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
     ALLOWED_ORIGINS = _csv("GOOGLE_ALLOWED_ORIGINS") or [FRONTEND_URL]
+    # Fallback used ONLY when no return_to/Origin/Referer was captured for a
+    # request (stale client, stripped headers, or an error before OAuth state
+    # is even decoded): maps the backend Host a request arrived on to the
+    # frontend origin that same deployment serves, e.g.
+    # "apis.talo.cortexcraft.com=https://talo.cortexcraft.com,localhost:8081=http://localhost:8081".
+    # Keeps per-deployment domains out of source (see client_redirect.py).
+    FRONTEND_URL_BY_HOST = _host_map("FRONTEND_URL_BY_HOST")
 
     # --- Google OAuth (server-side only; never exposed to the browser) ---
     GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")

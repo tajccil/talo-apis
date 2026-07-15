@@ -29,6 +29,61 @@ def test_callback_missing_code(client):
     assert "auth_error=missing_code_or_state" in r.headers["Location"]
 
 
+def test_callback_error_before_state_lands_on_the_right_host_not_a_stale_frontend_url(client, app):
+    """Root-cause regression: an error that happens BEFORE OAuth state is even
+    decoded (e.g. invalid_state) has no return_to to fall back on. Previously
+    that always collapsed to the static FRONTEND_URL default -- which is
+    exactly how a production callback could still land on a stale localhost.
+    FRONTEND_URL_BY_HOST maps this request's own Host to its real frontend, so
+    it must be used instead of FRONTEND_URL."""
+    app.config["FRONTEND_URL"] = "http://localhost:8081"
+    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
+
+    r = client.get(
+        "/api/google/oauth/callback?code=abc&state=not-a-valid-state",
+        base_url="https://apis.talo.cortexcraft.com",
+    )
+    assert r.status_code == 302
+    assert r.headers["Location"] == "https://talo.cortexcraft.com/?auth_error=invalid_state"
+
+
+def test_callback_error_falls_back_to_frontend_url_when_host_unmapped(client, app):
+    app.config["FRONTEND_URL"] = "http://localhost:8081"
+    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
+
+    r = client.get("/api/google/oauth/callback?code=abc&state=not-a-valid-state")
+    assert r.status_code == 302
+    assert r.headers["Location"].startswith("http://localhost:8081/")
+
+
+def test_signin_with_no_return_to_still_lands_on_the_requests_own_frontend(client, app, monkeypatch):
+    """A client that never sends return_to (stale build) and sends no
+    Origin/Referer either must still redirect to the frontend that matches the
+    Host it was reached on -- not a hardcoded default. This is the exact bug
+    reported: Google/Microsoft sign-in succeeding but landing on localhost when
+    accessed through a real production domain."""
+    app.config["FRONTEND_URL"] = "http://localhost:8081"
+    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "http://localhost:8081"]
+
+    state = gauth.create_state({"flow": "signin", "cv": "verifier"})  # no return_to
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-prod-sub", "email": "prod@example.com", "name": "Prod User",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(
+        f"/api/google/oauth/callback?code=abc&state={state}",
+        base_url="https://apis.talo.cortexcraft.com",
+    )
+    assert r.status_code == 302
+    assert r.headers["Location"] == "https://talo.cortexcraft.com/dashboard?signed_in=1"
+
+
 def test_login_google_reports_missing_oauth_config(client, app):
     app.config["GOOGLE_OAUTH_CLIENT_ID"] = ""
 

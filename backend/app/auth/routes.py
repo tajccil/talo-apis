@@ -11,6 +11,7 @@ from flask import Blueprint, current_app, g, jsonify, redirect, request
 from app.auth import apple_auth, password_service
 from app.auth.client_redirect import (
     backend_redirect_uri,
+    get_frontend_base_url,
     is_mobile_return,
     origin_allowed,
     redirect_to_client,
@@ -264,11 +265,14 @@ def me():
 
 def _frontend_redirect(path: str, base: str | None = None, **params):
     """Redirect the browser to a frontend page. ``base`` is the origin the flow
-    started from (a validated ``return_to``); when absent we fall back to the
-    deployment's configured FRONTEND_URL. This is what makes the post-login hop
-    land on whichever frontend the user actually came from -- talo in prod,
-    localhost in dev -- without hardcoding either."""
-    base = (base or current_app.config["FRONTEND_URL"]).rstrip("/")
+    started from (a validated ``return_to``); when absent we fall back to
+    get_frontend_base_url(), which maps THIS request's own Host to its
+    deployment's frontend (config-driven -- see client_redirect.py) rather than
+    collapsing straight to a single static FRONTEND_URL. This is what makes the
+    post-login hop land on whichever frontend the user actually came from --
+    talo in prod, localhost in dev -- even for early errors that happen before
+    OAuth state (and therefore return_to) is available."""
+    base = (base or get_frontend_base_url()).rstrip("/")
     query = f"?{urlencode(params)}" if params else ""
     return redirect(f"{base}{path}{query}")
 
@@ -278,7 +282,8 @@ def _web_return_base(state: dict | None) -> str | None:
     validated http/https ``return_to`` in state. Normalised to scheme://host so
     the dashboard path is appended cleanly even if return_to carried a path.
     Mobile deep-link schemes are handled separately (token-in-URL) and don't
-    count here; None means fall back to the deployment's FRONTEND_URL."""
+    count here; None means _frontend_redirect falls back to
+    get_frontend_base_url()."""
     return_to = (state or {}).get("return_to")
     if return_to and _origin_allowed(return_to) and not is_mobile_return(return_to):
         parsed = urlparse(return_to)

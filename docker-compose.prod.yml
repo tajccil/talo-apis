@@ -49,6 +49,14 @@ services:
     environment:
       MONGODB_URI: mongodb://${MONGO_USER:?set MONGO_USER}:${MONGO_PASSWORD:?set MONGO_PASSWORD}@db:27017/automation_hub?authSource=admin
       FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
+      # Maps THIS request's own Host (${DOMAIN}, where the OAuth callback lives)
+      # to the frontend origin to send users back to. Same-origin by default;
+      # for a split frontend/API domain, set FRONTEND_URL in the repo-root .env
+      # (see .env.example -> "External frontend access") and this follows it.
+      # This is the fallback of last resort — used only if a client doesn't send
+      # ?return_to and no Origin/Referer header validates — so the app never
+      # falls through to a stale localhost default in production.
+      FRONTEND_URL_BY_HOST: "${FRONTEND_URL_BY_HOST:-${DOMAIN}=${FRONTEND_URL:-https://${DOMAIN}}}"
       GOOGLE_ALLOWED_ORIGINS: "${GOOGLE_ALLOWED_ORIGINS:-https://${DOMAIN}}"
       GOOGLE_OAUTH_REDIRECT_URI: "${GOOGLE_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/google/oauth/callback}"
       MICROSOFT_OAUTH_REDIRECT_URI: "${MICROSOFT_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/microsoft/oauth/callback}"

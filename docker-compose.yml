@@ -31,14 +31,18 @@ services:
       #     whichever origin the browser reached the backend through — so it can
       #     never come out as a stale localhost when reached via a real domain.
       #   - final post-login redirect: the frontend's own origin, from the
-      #     ?return_to=<origin> it sends (falling back to the Origin/Referer
-      #     header, then FRONTEND_URL).
+      #     ?return_to=<origin> it sends, falling back to Origin/Referer, then
+      #     FRONTEND_URL_BY_HOST (this request's own Host mapped to its
+      #     deployment's frontend — the last line of defense against ever
+      #     landing on localhost when a client doesn't send return_to at all),
+      #     then finally FRONTEND_URL.
       # THE ALLOW-LIST IS THE ONLY THING THAT MUST BE RIGHT PER DEPLOYMENT: every
       # origin that serves the app must be in GOOGLE_ALLOWED_ORIGINS, else the
       # backend falls back to the *_REDIRECT_URI / FRONTEND_URL values below.
       # Whatever callback origins you enable here must also be registered as
       # Authorized redirect URIs in the Google OAuth client and the Azure app.
       FRONTEND_URL: http://localhost:8081
+      FRONTEND_URL_BY_HOST: "localhost:8081=http://localhost:8081,localhost:5000=http://localhost:8081,apis.talo.cortexcraft.com=https://talo.cortexcraft.com"
       GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com,https://talo.cortexcraft.com
       GOOGLE_OAUTH_REDIRECT_URI: http://localhost:8081/api/google/oauth/callback
       MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:8081/api/microsoft/oauth/callback
