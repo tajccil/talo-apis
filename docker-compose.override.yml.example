@@ -1,0 +1,37 @@
+# Template for a personal, local-only port override.
+#
+# docker-compose.yml hardcodes the frontend to host port 8080. If something
+# else on your machine already holds that port (another checkout of this repo,
+# a different project's dev server, a CI/deploy runner sharing the same host,
+# etc.), `docker compose up` fails with "port is already allocated" /
+# "address already in use".
+#
+# To fix it for YOUR machine only:
+#   1. cp docker-compose.override.yml.example docker-compose.override.yml
+#   2. Pick a free port and replace 18080 below with it everywhere (verify
+#      it's actually free first -- `docker ps`/`lsof -i :<port>` can miss
+#      non-Docker processes or stale state; a real bind test is the only
+#      thing that's certain, e.g.:
+#        python3 -c "import socket; s=socket.socket(); s.bind(('0.0.0.0',<port>))"
+#   3. docker compose up -d --force-recreate frontend
+#
+# docker-compose.override.yml is gitignored -- it's never committed and never
+# affects anyone else, any other checkout, or the CI/deploy pipeline. Delete
+# it any time to go back to the default port 8080.
+#
+# Caveat: Google/Microsoft sign-in via the browser OAuth flow will NOT work at
+# your chosen port unless http://localhost:<port>/api/google/oauth/callback
+# (and the Microsoft equivalent) is also registered as an Authorized redirect
+# URI on the actual Google/Azure app config -- only :8080 is registered today.
+# Every other flow (already-authenticated sessions, minted test JWTs, the
+# automation/chat API) is unaffected by the port change.
+services:
+  backend:
+    environment:
+      FRONTEND_URL: http://localhost:18080
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:18080
+      GOOGLE_OAUTH_REDIRECT_URI: http://localhost:18080/api/google/oauth/callback
+      MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:18080/api/microsoft/oauth/callback
+  frontend:
+    ports: !override
+      - "18080:80"

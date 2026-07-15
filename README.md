@@ -275,6 +275,17 @@ Ports:
 
 When using Docker, put the backend settings in `backend/.env`.
 
+### Port 8080 already in use?
+
+If `docker compose up` fails with `port is already allocated` / `address
+already in use`, something else on your machine already holds 8080 (another
+checkout of this repo, a different project's dev server, a CI/deploy runner
+on the same host, etc.). Copy `docker-compose.override.yml.example` to
+`docker-compose.override.yml` and set your own port there — it's gitignored,
+so it only affects your machine and never touches the shared config, other
+checkouts, or CI. See the comments in that file for the caveat around
+browser-based Google/Microsoft sign-in on a non-default port.
+
 ## How The Approval Flow Works
 
 Google OAuth permission and app approval are different.
