@@ -123,7 +123,8 @@ def _history_block(history: str | None) -> str:
 
 
 def phrase_question(config, intent: str, missing: list[dict], collected: dict,
-                    message: str, history: str | None = None) -> str | None:
+                    message: str, history: str | None = None,
+                    now: datetime | None = None) -> str | None:
     """Ask Gemini to phrase ONE natural follow-up question for the missing details.
 
     ``missing`` is the list of still-missing question descriptors (each with a
@@ -136,7 +137,7 @@ def phrase_question(config, intent: str, missing: list[dict], collected: dict,
     if not is_enabled(config) or not missing:
         return None
     prompt = (
-        f"{_now_context(config)}\n\n"
+        f"{_now_context(config, now)}\n\n"
         f"{_history_block(history)}"
         f"Intent: {intent}\n"
         f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
@@ -184,7 +185,8 @@ def _post_json(config, system: str, prompt: str) -> dict | None:
 
 
 def extract_fields(config, intent: str, fields: list[dict], collected: dict,
-                   asked: list[str], message: str, history: str | None = None) -> dict | None:
+                   asked: list[str], message: str, history: str | None = None,
+                   now: datetime | None = None) -> dict | None:
     """Extract any inferable fields from ``message`` for the given intent.
 
     ``fields`` is a list of ``{"name","question","input_type"}`` descriptors.
@@ -196,7 +198,7 @@ def extract_fields(config, intent: str, fields: list[dict], collected: dict,
         return None
     allowed = {f["name"] for f in fields}
     prompt = (
-        f"{_now_context(config)}\n\n"
+        f"{_now_context(config, now)}\n\n"
         f"{_history_block(history)}"
         f"Intent: {intent}\n"
         f"Fields (JSON): {json.dumps(fields, ensure_ascii=False)}\n"
@@ -291,20 +293,36 @@ def analyze_intents(config, message: str, history: str | None = None) -> list[di
     return out or None
 
 
-def _now_context(config) -> str:
+def _now_context(config, now: datetime | None = None) -> str:
+    """Render the "current date/time" prompt line.
+
+    Callers that already resolved ``now`` for THIS request (collect_service,
+    working off the client's real timezone — see ``collect_service._now``)
+    pass it in directly, so the LLM's idea of "today"/"now" can never drift
+    from the deterministic past-time check run on the same request. Falls
+    back to the server's ``DEFAULT_TIMEZONE`` only when no ``now`` is given
+    (callers with no per-request timezone, e.g. the orchestrator).
+    """
+    if now is not None:
+        tzinfo = getattr(now, "tzinfo", None)
+        tz_name = tzinfo.key if ZoneInfo is not None and isinstance(tzinfo, ZoneInfo) else "local"
+        return (
+            f"Current date/time: {now.strftime('%Y-%m-%d %H:%M')} "
+            f"({now.strftime('%A')}), timezone {tz_name}."
+        )
     tz_name = config.get("DEFAULT_TIMEZONE") or "UTC"
-    now = None
+    resolved = None
     if ZoneInfo is not None:
         try:
-            now = datetime.now(ZoneInfo(tz_name))
+            resolved = datetime.now(ZoneInfo(tz_name))
         except Exception:
-            now = None
-    if now is None:
-        now = datetime.now()
+            resolved = None
+    if resolved is None:
+        resolved = datetime.now()
         tz_name = "local"
     return (
-        f"Current date/time: {now.strftime('%Y-%m-%d %H:%M')} "
-        f"({now.strftime('%A')}), timezone {tz_name}."
+        f"Current date/time: {resolved.strftime('%Y-%m-%d %H:%M')} "
+        f"({resolved.strftime('%A')}), timezone {tz_name}."
     )
 
 
@@ -322,7 +340,8 @@ def _catalog_for_prompt(catalog) -> list[dict]:
     return items
 
 
-def route(config, instruction: str, catalog, history: str | None = None) -> dict | None:
+def route(config, instruction: str, catalog, history: str | None = None,
+          now: datetime | None = None) -> dict | None:
     """Ask Gemini to choose a tool and fill its parameters.
 
     ``history`` is the prior conversation transcript (optional) so the model can
@@ -339,7 +358,7 @@ def route(config, instruction: str, catalog, history: str | None = None) -> dict
     timeout = config.get("LLM_TIMEOUT_SECONDS") or 20
 
     prompt = (
-        f"{_now_context(config)}\n\n"
+        f"{_now_context(config, now)}\n\n"
         f"{_history_block(history)}"
         f"Available tools (JSON):\n{json.dumps(_catalog_for_prompt(catalog), ensure_ascii=False)}\n\n"
         f"User request: {instruction}"

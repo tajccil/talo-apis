@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from app.automation import gmail_query
+from app.automation import gmail_query, location
 
 # (keywords -> tool). First match wins per phrase; multiple suggestions returned.
 _RULES = [
@@ -140,20 +140,8 @@ _RULES = [
 ]
 
 
-# Trailing time-of-day phrases that are not part of a place name: "weather in
-# Paris right now" -> "Paris", "forecast for London today" -> "London".
-_LOCATION_TRAILING = re.compile(
-    r"\s*\b(?:right now|now|today|tonight|tomorrow|currently|at the moment|"
-    r"this (?:week|weekend|morning|afternoon|evening)|"
-    r"for (?:today|tomorrow|tonight|the week|this week))\b.*$",
-    re.I,
-)
-
-
 def _clean_location(raw: str) -> str | None:
-    t = (raw or "").strip(" ?.!,")
-    t = _LOCATION_TRAILING.sub("", t).strip(" ?.!,")
-    return t or None
+    return location.clean_place_text(raw)
 
 
 def _extract_params(tool: str, text: str) -> dict:

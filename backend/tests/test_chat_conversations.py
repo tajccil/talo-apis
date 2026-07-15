@@ -308,7 +308,7 @@ def test_collect_loads_conversation_history(app, make_user, monkeypatch):
     captured = {}
     monkeypatch.setattr(llm_extractor, "is_enabled", lambda config: True)
     monkeypatch.setattr(llm_extractor, "route",
-                        lambda config, msg, catalog, history=None: captured.update(history=history) or None)
+                        lambda config, msg, catalog, history=None, now=None: captured.update(history=history) or None)
     monkeypatch.setattr(llm_extractor, "extract_fields",
                         lambda *a, **k: None)
     monkeypatch.setattr(llm_extractor, "phrase_question", lambda *a, **k: None)

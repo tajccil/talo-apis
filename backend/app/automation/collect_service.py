@@ -47,8 +47,27 @@ _PROSE_REPLY_KINDS = {
 }
 
 
-def _now(config) -> datetime:
-    tz_name = config.get("DEFAULT_TIMEZONE") or "UTC"
+def _valid_tz_name(tz_name: str | None, config) -> str:
+    """Validate a client-supplied IANA timezone name; fall back to the server default.
+
+    The browser sends its own ``Intl.DateTimeFormat().resolvedOptions().timeZone``
+    on every turn (see the ``timezone`` field on ``/collect``) so "today"/"now" are
+    judged against the user's actual clock, not a single server-wide default —
+    without this, a user outside ``DEFAULT_TIMEZONE`` could see a time flagged as
+    "already past" (or accepted as future) that is wrong from where they actually are.
+    """
+    default = config.get("DEFAULT_TIMEZONE") or "UTC"
+    if not tz_name or ZoneInfo is None:
+        return default
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        return default
+    return tz_name
+
+
+def _now(config, tz_name: str | None = None) -> datetime:
+    tz_name = _valid_tz_name(tz_name, config)
     if ZoneInfo is not None:
         try:
             return datetime.now(ZoneInfo(tz_name))
@@ -140,9 +159,9 @@ def _route_by_connection(user, tool: str | None, message: str):
     return tool, False
 
 
-def current_time(config) -> datetime:
+def current_time(config, tz_name: str | None = None) -> datetime:
     """Public wrapper around ``_now`` — the orchestrator needs "now" too."""
-    return _now(config)
+    return _now(config, tz_name)
 
 
 def detect_tool_for_text(config, text: str, history: str | None = None) -> str | None:
@@ -227,7 +246,8 @@ def _demote_meet(tool: str | None, message: str) -> str | None:
     return tool
 
 
-def _detect_tool(config, message: str, history: str | None = None) -> str | None:
+def _detect_tool(config, message: str, history: str | None = None,
+                  now: datetime | None = None) -> str | None:
     """Pick the tool (or intent) for a brand-new request.
 
     Calendar rules run first, then the keyword router, then the LLM. May return
@@ -242,7 +262,7 @@ def _detect_tool(config, message: str, history: str | None = None) -> str | None
     tool = _demote_meet(tool, message)
 
     if llm_extractor.is_enabled(config):
-        llm = llm_extractor.route(config, message, tool_registry.catalog(), history=history)
+        llm = llm_extractor.route(config, message, tool_registry.catalog(), history=history, now=now)
         if llm and llm.get("tool") and tool_registry.get_spec(llm["tool"]):
             tool = llm["tool"]
 
@@ -333,13 +353,25 @@ def _extract(config, schema, collected, asked, message, now, history: str | None
         updates = dict(slot_filler.extract_generic(message, schema.public_fields(), collected, asked))
 
     llm = llm_extractor.extract_fields(
-        config, schema.intent, schema.public_fields(), collected, asked, message, history=history,
+        config, schema.intent, schema.public_fields(), collected, asked, message,
+        history=history, now=now,
     )
     if llm:
         for name, value in llm.items():
             coerced = _coerce(schema, name, value, now)
             if coerced not in (None, "", [], {}):
                 updates[name] = coerced
+    # The LLM extractor free-forms field values from prose and has no schema
+    # awareness of what a place looks like -- it can hallucinate a relative-time
+    # phrase ("tomorrow in the same time") into "location". Sanitize the same
+    # way the rule router already does, so a bad extraction leaves the field
+    # missing (re-asked) instead of reaching the geocoder as a bogus place name.
+    if schema.field("location") is not None and "location" in updates:
+        cleaned = location_mod.clean_place_text(updates["location"])
+        if cleaned:
+            updates["location"] = cleaned
+        else:
+            updates.pop("location", None)
     return updates
 
 
@@ -618,12 +650,65 @@ def _run_vision(config, images, message, history, on_chunk):
     return "".join(chunks).strip() or None
 
 
+# Free-form reply kinds that are themselves a direct question the user must
+# answer inline ("Google or Microsoft?", "allow location") — offering next-step
+# chips there would compete with the answer we're waiting on, so we skip them.
+_NO_SUGGEST_REPLIES = {"clarify_provider", "needs_location"}
+
+
 def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
             conversation_id: str | None = None, user_location: dict | None = None,
-            attachment_ids: list | None = None,
+            attachment_ids: list | None = None, timezone: str | None = None,
             on_chunk: Callable[[str], None] | None = None) -> dict:
+    """Route one chat turn, then attach contextual follow-up suggestions.
+
+    Tool-matched results already carry `suggestions` (see the `base` dict); this
+    wrapper fills the gap for free-form prose replies (vision/attachment answers,
+    memory-informed answers, smalltalk) so the chat always offers next steps.
+    """
+    result = _collect_impl(
+        user, config, message, state, now=now, conversation_id=conversation_id,
+        user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
+        on_chunk=on_chunk,
+    )
+    _attach_followups(user, config, message, conversation_id, result)
+    return result
+
+
+def _attach_followups(user, config, message: str, conversation_id, result) -> None:
+    """Best-effort: add up to 4 follow-up suggestions to a prose reply in place.
+
+    Only for unmatched (non-tool) replies that don't already have suggestions and
+    aren't themselves a pending question. Gated on the LLM assist being enabled —
+    without it there is nothing context-aware to offer for a schema-less reply.
+    Never raises; a failure just means no chips this turn.
+    """
+    if not isinstance(result, dict):
+        return
+    if result.get("matched") is not False or result.get("suggestions") is not None:
+        return
+    if result.get("reply") in _NO_SUGGEST_REPLIES:
+        return
+    if not llm_extractor.is_enabled(config):
+        return
+    try:
+        history_messages = conversation_context.load_recent_messages(user, conversation_id)
+        history_text = conversation_context.build_history_text(history_messages)
+        suggestions = conversation_context.follow_up_suggestions(
+            config, None, history_text, message,
+        )
+        if suggestions:
+            result["suggestions"] = suggestions
+    except Exception:  # noqa: BLE001 — suggestions are optional; never break the reply
+        log.exception("collect: follow-up suggestion generation failed")
+
+
+def _collect_impl(user, config, message: str, state: dict | None, now: datetime | None = None,
+                  conversation_id: str | None = None, user_location: dict | None = None,
+                  attachment_ids: list | None = None, timezone: str | None = None,
+                  on_chunk: Callable[[str], None] | None = None) -> dict:
     message = (message or "").strip()
-    now = now or _now(config)
+    now = now or _now(config, timezone)
     state = state or {}
     user_location = location_mod.normalize_user_location(user_location)
     calendar_context = calendar_flow.calendar_context_from_state(state)
@@ -697,7 +782,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     if mid_collection:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
     else:
-        tool = _detect_tool(config, message, history=history_text)
+        tool = _detect_tool(config, message, history=history_text, now=now)
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
         tool, ask_provider = _route_by_connection(user, tool, message)
         if ask_provider:
@@ -819,7 +904,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
         ask = llm_extractor.phrase_question(
-            config, schema.intent, questions, collected, message, history=history_text,
+            config, schema.intent, questions, collected, message, history=history_text, now=now,
         )
         base.update({
             "complete": False,
@@ -853,7 +938,13 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         })
         return base
 
-    payload = schema.compile(collected, now, config.get("DEFAULT_TIMEZONE"))
+    # Compile with the timezone THIS request's `now` was actually resolved in
+    # (the client's real zone, when it sent one — see `_now`/`_valid_tz_name`),
+    # not always the server's DEFAULT_TIMEZONE, so the event lands on the
+    # user's real calendar day/hour rather than the server's.
+    now_tzinfo = getattr(now, "tzinfo", None)
+    now_tz_name = now_tzinfo.key if ZoneInfo is not None and isinstance(now_tzinfo, ZoneInfo) else None
+    payload = schema.compile(collected, now, now_tz_name or config.get("DEFAULT_TIMEZONE"))
 
     if schema.tool in _RESOLVE_TOOLS:
         outcome = _resolve_event_payload(
@@ -947,8 +1038,11 @@ def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | No
         text = result.get("message") or result.get("ask") or ""
         kind = "collecting" if matched else "text"
         contents = [MessageContent(type=CONTENT_TEXT, text=text)] if text else []
-        retrieval_debug = {k: result[k] for k in ("retrieved_context", "memory_used") if k in result}
-        stored_result = result if matched else (retrieval_debug or None)
+        # Keep the retrieval-transparency debug AND the follow-up suggestions on
+        # the stored prose reply, so both the reference chips and the suggestion
+        # chips come back on reload rather than only appearing live.
+        extras = {k: result[k] for k in ("retrieved_context", "memory_used", "suggestions") if k in result}
+        stored_result = result if matched else (extras or None)
         message, _linked = chat_message_service.append_message(
             user, convo, ROLE_ASSISTANT, text=text, kind=kind,
             tool=(result.get("tool") if matched else None),
@@ -963,7 +1057,7 @@ def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | No
 
 def stream_reply(user, config, message: str, state: dict | None,
                   conversation_id: str | None = None, user_location: dict | None = None,
-                  attachment_ids: list | None = None):
+                  attachment_ids: list | None = None, timezone: str | None = None):
     """Generator of ``(event_name, payload)`` tuples for the streaming chat
     endpoint (``POST /api/automation/chat/stream``).
 
@@ -1002,7 +1096,8 @@ def stream_reply(user, config, message: str, state: dict | None,
         try:
             holder["result"] = collect(
                 user, config, message, state, conversation_id=conversation_id,
-                user_location=user_location, attachment_ids=attachment_ids, on_chunk=on_chunk,
+                user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
+                on_chunk=on_chunk,
             )
         except Exception as exc:  # noqa: BLE001 — never let a worker crash hang the stream
             log.exception("stream_reply: collect() failed")

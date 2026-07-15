@@ -98,6 +98,9 @@ interface CollectResponse {
   // Set on a memory/retrieval-informed reply (reply: "context_reply") — which
   // past conversations were actually pulled in as context for this answer.
   retrieved_context?: { conversation_id: string; title?: string; score?: number }[];
+  // Contextual follow-up prompts the user can tap to keep going (tool-matched
+  // turns and free-form prose replies both carry these; may be absent/empty).
+  suggestions?: string[];
 }
 
 // An uploaded file, as returned by POST /api/chat/attachments.
@@ -139,9 +142,10 @@ type ChatMessage =
   | {
       role: "assistant"; kind: "text"; text: string; tone?: "warn" | "err";
       retrievedContext?: { conversation_id: string; title?: string; score?: number }[];
+      suggestions?: string[];
     }
   | { role: "assistant"; kind: "collecting"; flow: CollectResponse }
-  | { role: "assistant"; kind: "result"; text: string; result?: unknown }
+  | { role: "assistant"; kind: "result"; text: string; result?: unknown; suggestions?: string[] }
   | { role: "assistant"; kind: "progress"; runId: string; run: OrchRun };
 
 // A message dict as returned by GET /api/chat/conversations/:id/messages.
@@ -197,12 +201,30 @@ function fromStored(m: StoredMessage): ChatMessage {
   // A context-aware reply's retrieval debug info is stored on `result` itself
   // (see collect_service._persist_assistant_turn) — restore it on reload so
   // the reference chip still shows after a refresh, not just live.
-  const retrievedContext = (m.result as { retrieved_context?: any[] } | undefined)?.retrieved_context;
-  return { role: "assistant", kind: "text", text: m.text || "", retrievedContext: retrievedContext?.length ? retrievedContext : undefined };
+  const stored = m.result as { retrieved_context?: any[]; suggestions?: string[] } | undefined;
+  const retrievedContext = stored?.retrieved_context;
+  const suggestions = stored?.suggestions;
+  return {
+    role: "assistant", kind: "text", text: m.text || "",
+    retrievedContext: retrievedContext?.length ? retrievedContext : undefined,
+    suggestions: suggestions?.length ? suggestions : undefined,
+  };
 }
 
 const prettyIntent = (intent?: string) =>
   (intent || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+// The browser's IANA zone, so the backend judges "today"/"10pm"/past-time
+// against the user's actual clock instead of a single server-wide default
+// (previously hardcoded, which could reject or accept a time wrongly for
+// anyone outside that one timezone).
+const browserTimeZone = (): string | undefined => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 // A Google Calendar event start/end is { dateTime, timeZone } or { date } (all-day).
 interface CalendarEvent {
@@ -248,6 +270,81 @@ const messagesFrom = (result: unknown): MailMessage[] | null => {
 const summaryFrom = (result: unknown): string | null => {
   const summary = (result as { summary?: unknown })?.summary;
   return typeof summary === "string" && summary.trim() ? summary : null;
+};
+
+// maps_search_places: { query, count, places: [{ place_id, name, address, rating }] }.
+interface MapPlace {
+  place_id?: string;
+  name?: string;
+  address?: string;
+  rating?: number;
+}
+
+const placesFrom = (result: unknown): MapPlace[] | null => {
+  const places = (result as { places?: unknown })?.places;
+  return Array.isArray(places) ? (places as MapPlace[]) : null;
+};
+
+// maps_get_directions: { origin, destination, distance_km, duration_text, static_map_path, stops? }.
+interface Directions {
+  origin?: string;
+  destination?: string;
+  distance_km?: number;
+  duration_text?: string;
+  traffic_aware?: boolean;
+  stops?: string[];
+  static_map_path?: string;
+}
+
+const directionsFrom = (result: unknown): Directions | null => {
+  const r = result as Directions | undefined;
+  if (!r || typeof r !== "object") return null;
+  return r.distance_km !== undefined || r.duration_text !== undefined ? r : null;
+};
+
+// maps_reverse_geocode: { location, address, place_id, found }. Modeled as its
+// own shape (not just a string) because `found: false` — a real, valid answer
+// ("nothing there") — has no address string, and must still render as a plain
+// sentence rather than falling through to a raw JSON dump.
+interface ReverseGeocode {
+  found: boolean;
+  address: string | null;
+}
+
+const reverseGeocodeFrom = (result: unknown): ReverseGeocode | null => {
+  const r = result as { address?: unknown; found?: unknown } | undefined;
+  if (!r || typeof r !== "object" || !("found" in r)) return null;
+  return { found: !!r.found, address: typeof r.address === "string" ? r.address : null };
+};
+
+// A one-line headline for map read results that carry no backend `summary`
+// string (unlike weather, the maps connectors return structured data only).
+const mapsHeadlineFrom = (result: unknown): string | null => {
+  const places = placesFrom(result);
+  if (places) {
+    const query = (result as { query?: unknown })?.query;
+    const q = typeof query === "string" && query.trim() ? ` for "${query}"` : "";
+    return places.length
+      ? `Found ${places.length} place${places.length === 1 ? "" : "s"}${q}.`
+      : `No places found${q}.`;
+  }
+  const directions = directionsFrom(result);
+  if (directions) {
+    const bits = [
+      directions.distance_km !== undefined ? `${directions.distance_km} km` : null,
+      directions.duration_text || null,
+    ].filter(Boolean);
+    const from = directions.origin || "origin";
+    const to = directions.destination || "destination";
+    return `${from} to ${to}${bits.length ? ` — ${bits.join(", ")}` : ""}.`;
+  }
+  const geocode = reverseGeocodeFrom(result);
+  if (geocode) {
+    return geocode.found && geocode.address
+      ? `You're near ${geocode.address}.`
+      : "I couldn't find an address for that location.";
+  }
+  return null;
 };
 
 // "Alice Doe <a@x.com>" -> "Alice Doe"; a bare address stays as-is.
@@ -661,6 +758,7 @@ export default function AutomationChat() {
     conversation_id?: string;
     attachment_ids?: string[];
     user_location?: { lat: number; lng: number; accuracy?: number };
+    timezone?: string;
   }): Promise<{ data: CollectResponse; streamed: boolean }> {
     let res: Response;
     try {
@@ -668,7 +766,7 @@ export default function AutomationChat() {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ timezone: browserTimeZone(), ...body }),
       });
     } catch {
       throw Object.assign(new Error("Backend is not reachable. Is Flask running on port 5000?"), {
@@ -814,12 +912,23 @@ export default function AutomationChat() {
       // event though, so patch it onto that already-rendered bubble (always
       // the last message — nothing else pushes while a turn is in flight).
       if (alreadyPersisted) {
-        if (data.retrieved_context?.length) {
+        // The chip data (retrieved-context references + follow-up suggestions)
+        // only arrives with the final `done` event, so patch it onto the bubble
+        // the `chunk` events already grew (always the last message).
+        if (data.retrieved_context?.length || data.suggestions?.length) {
           setMessages((prev) => {
             const lastIdx = prev.length - 1;
             const last = prev[lastIdx];
             if (last && last.role === "assistant" && last.kind === "text") {
-              return prev.map((m, i) => (i === lastIdx ? { ...m, retrievedContext: data.retrieved_context } : m));
+              return prev.map((m, i) =>
+                i === lastIdx
+                  ? {
+                      ...last,
+                      retrievedContext: data.retrieved_context?.length ? data.retrieved_context : last.retrievedContext,
+                      suggestions: data.suggestions?.length ? data.suggestions : last.suggestions,
+                    }
+                  : m,
+              );
             }
             return prev;
           });
@@ -841,6 +950,7 @@ export default function AutomationChat() {
       push({
         role: "assistant", kind: "text", text,
         retrievedContext: data.retrieved_context?.length ? data.retrieved_context : undefined,
+        suggestions: data.suggestions?.length ? data.suggestions : undefined,
       });
       if (cid) persistMessage(cid, "assistant", { kind: "text", text });
       return;
@@ -894,12 +1004,15 @@ export default function AutomationChat() {
     // as the spoken/headline line so the user never sees a raw JSON dump. For
     // writes, prefer the backend's own summary (shared with every other client,
     // e.g. the MCP server) and fall back to the local wording only if it's absent.
-    const readText = summaryFrom(outcome.result) || "Here's what I found.";
+    const readText = summaryFrom(outcome.result) || mapsHeadlineFrom(outcome.result) || "Here's what I found.";
     const resultText = isWrite ? outcome.summary || describeAction(data.intent, data.payload) : readText;
     // Writes show only the plain-language line; reads show their data.
     const resultData = isWrite ? undefined : outcome.result;
     commitResult(
-      { role: "assistant", kind: "result", text: resultText, result: resultData },
+      {
+        role: "assistant", kind: "result", text: resultText, result: resultData,
+        suggestions: data.suggestions?.length ? data.suggestions : undefined,
+      },
       refining,
     );
     if (cid) persistMessage(cid, "assistant", { kind: "result", text: resultText, tool: data.tool, result: resultData });
@@ -939,6 +1052,7 @@ export default function AutomationChat() {
         message: option.title,
         state: nextState,
         conversation_id: cid ?? conversationId ?? undefined,
+        timezone: browserTimeZone(),
       });
       await applyCollectResult(data, cid, prevFlow);
     } catch (e: any) {
@@ -1194,6 +1308,11 @@ export default function AutomationChat() {
                           ))}
                         </div>
                       )}
+                      {/* Contextual next-step suggestions, only under the latest
+                          reply so older bubbles don't clutter the transcript. */}
+                      {isLast && !busy && (
+                        <SuggestionChips items={m.suggestions} onPick={send} disabled={busy} />
+                      )}
                     </>
                   )}
 
@@ -1201,7 +1320,14 @@ export default function AutomationChat() {
                     <CollectingCard flow={m.flow} active={isLast && !busy} onPick={send} onPickEvent={pickEvent} />
                   )}
 
-                  {m.kind === "result" && <ResultCard text={m.text} result={m.result} />}
+                  {m.kind === "result" && (
+                    <>
+                      <ResultCard text={m.text} result={m.result} />
+                      {isLast && !busy && (
+                        <SuggestionChips items={m.suggestions} onPick={send} disabled={busy} />
+                      )}
+                    </>
+                  )}
 
                   {m.kind === "progress" && (
                     <StepsCard run={m.run} onConfirm={(taskId, approve) => confirmOrchTask(m.runId, taskId, approve)} />
@@ -1319,6 +1445,36 @@ export default function AutomationChat() {
   );
 }
 
+// Contextual next-step chips shown under the latest assistant reply (prose or a
+// completed action). Tapping one sends it as the next message. Renders nothing
+// when there's nothing to suggest, so callers can drop it in unconditionally.
+function SuggestionChips({
+  items,
+  onPick,
+  disabled,
+}: {
+  items?: string[];
+  onPick: (text: string) => void;
+  disabled?: boolean;
+}) {
+  if (!items || items.length === 0) return null;
+  return (
+    <div className="chip-row suggestion-row">
+      {items.map((s) => (
+        <button
+          key={s}
+          type="button"
+          className="chip suggestion-chip"
+          disabled={disabled}
+          onClick={() => onPick(s)}
+        >
+          {s}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function CollectingCard({
   flow,
   active,
@@ -1422,11 +1578,16 @@ function StepsCard({
 function ResultCard({ text, result }: { text: string; result?: unknown }) {
   const events = eventsFrom(result);
   const messages = messagesFrom(result);
+  const places = placesFrom(result);
+  const directions = directionsFrom(result);
+  const geocode = reverseGeocodeFrom(result);
   const summary = summaryFrom(result);
   // A sentence with no list under it — a completed write ("Added a Google Meet …")
-  // or a summarised read (weather) — reads as a normal reply. The green banner is
-  // only a heading for the calendar/email cards that follow it.
-  const sentenceOnly = !events && !messages && (result === undefined || !!summary);
+  // or a summarised read (weather, reverse geocode) — reads as a normal reply.
+  // The green banner is only a heading for the calendar/email/places/directions
+  // cards that follow it.
+  const sentenceOnly = !events && !messages && !places && !directions
+    && (result === undefined || !!summary || !!geocode);
   return (
     <div className="turn">
       {sentenceOnly ? (
@@ -1470,9 +1631,56 @@ function ResultCard({ text, result }: { text: string; result?: unknown }) {
             ))}
           </ul>
         )
-      ) : summary ? (
-        // The headline banner already shows this plain-English summary; just
-        // suppress the raw JSON dump for summarised reads (e.g. weather).
+      ) : places ? (
+        places.length === 0 ? (
+          <p className="muted small">No places found.</p>
+        ) : (
+          <ul className="place-list">
+            {places.map((p, i) => (
+              <li key={p.place_id || i} className="place-row">
+                <span className="place-name">{p.name || "Unnamed place"}</span>
+                {p.address && <span className="place-address">{p.address}</span>}
+                {typeof p.rating === "number" && <span className="place-rating">★ {p.rating.toFixed(1)}</span>}
+              </li>
+            ))}
+          </ul>
+        )
+      ) : directions ? (
+        <div className="directions-card">
+          <div className="directions-route">
+            <span>{directions.origin || "Origin"}</span>
+            <span aria-hidden="true"> → </span>
+            <span>{directions.destination || "Destination"}</span>
+          </div>
+          <div className="directions-meta muted small">
+            {[
+              directions.distance_km !== undefined ? `${directions.distance_km} km` : null,
+              directions.duration_text || null,
+              directions.traffic_aware ? "live traffic" : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+          {directions.stops && directions.stops.length > 0 && (
+            <div className="directions-stops muted small">Via {directions.stops.join(", ")}</div>
+          )}
+          {directions.static_map_path && (
+            // Enabling the Static Maps API is an external Google Cloud Console
+            // step; hide the broken-image icon gracefully until it's on.
+            <img
+              className="static-map"
+              src={directions.static_map_path}
+              alt="Route map"
+              loading="lazy"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = "none";
+              }}
+            />
+          )}
+        </div>
+      ) : geocode || summary ? (
+        // The headline banner already shows this plain-English summary/address;
+        // just suppress the raw JSON dump for summarised reads (weather, geocode).
         null
       ) : result !== undefined ? (
         <div className="preview"><pre className="json">{JSON.stringify(result, null, 2)}</pre></div>

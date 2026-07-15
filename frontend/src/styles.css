@@ -269,6 +269,12 @@ body {
 .retrieved-chip { padding: 4px 10px; font-size: 12px; background: #f3f4f8; }
 .retrieved-chip:hover { background: #e8f0fe; border-color: #d4e3fb; }
 
+/* Contextual follow-up suggestions under the latest assistant reply — tap one
+   to send it as the next message (see the suggestions field in AutomationChat). */
+.suggestion-row { margin-top: 10px; }
+.suggestion-chip { padding: 6px 12px; font-size: 12px; background: #f3f4f8; color: var(--brand); }
+.suggestion-chip:hover { background: #e8f0fe; border-color: #d4e3fb; }
+
 /* Tap-to-pick which real event to cancel/update. Stacked vertically since a
    title + date/time reads longer than a one-word suggestion chip. */
 .event-picker { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
@@ -324,6 +330,20 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
 .email-date { flex: 0 0 auto; color: var(--muted); font-size: 12.5px; }
 .email-subject { font-weight: 600; margin-top: 2px; }
 .email-snippet { color: var(--muted); font-size: 13px; margin-top: 3px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* Places (maps_search_places) and directions (maps_get_directions), rendered
+   readably instead of raw JSON. */
+.place-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.place-row { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; background: #f8f9fc; border: 1px solid var(--line); border-radius: 10px; flex-wrap: wrap; }
+.place-name { font-weight: 700; }
+.place-address { color: var(--muted); font-size: 13px; }
+.place-rating { margin-left: auto; font-weight: 700; color: var(--warn); }
+
+.directions-card { padding: 12px; background: #f8f9fc; border: 1px solid var(--line); border-radius: 10px; }
+.directions-route { font-weight: 700; }
+.directions-meta { margin-top: 4px; }
+.directions-stops { margin-top: 2px; }
+.static-map { display: block; width: 100%; max-width: 480px; margin-top: 10px; border-radius: 8px; border: 1px solid var(--line); }
 
 /* Chat topbar: keep the brand from pushing the actions off-screen. */
 .chat-topbar .brand { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

@@ -134,12 +134,17 @@ def collect():
     # Ephemeral: the browser sends the device position (with the user's
     # permission) only to resolve a "here"-style query. It is never stored.
     user_location = data.get("user_location")
+    # The browser's IANA zone (Intl.DateTimeFormat().resolvedOptions().timeZone),
+    # so "today"/"10pm"/past-time checks are judged against the user's actual
+    # clock rather than the server's DEFAULT_TIMEZONE. Never stored; validated
+    # server-side (see collect_service._valid_tz_name) before use.
+    timezone = data.get("timezone")
     if not str(message).strip():
         return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
     return jsonify(collect_service.collect(
         g.current_user, current_app.config, message, state,
         conversation_id=conversation_id, user_location=user_location,
-        attachment_ids=attachment_ids,
+        attachment_ids=attachment_ids, timezone=timezone,
     ))
 
 
@@ -165,6 +170,7 @@ def chat_stream():
     if not isinstance(attachment_ids, list):
         attachment_ids = None
     user_location = data.get("user_location")
+    timezone = data.get("timezone")
     if not str(message).strip():
         return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
 
@@ -174,7 +180,7 @@ def chat_stream():
     def gen():
         for event_name, payload in collect_service.stream_reply(
             user, config, message, state, conversation_id=conversation_id,
-            user_location=user_location, attachment_ids=attachment_ids,
+            user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
         ):
             yield f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
 

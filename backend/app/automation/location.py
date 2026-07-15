@@ -34,6 +34,35 @@ def message_implies_here(message: str) -> bool:
     return bool(_HERE_CUE_RE.search(message or ""))
 
 
+# Trailing time-of-day phrases that are not part of a place name: "weather in
+# Paris right now" -> "Paris", "forecast for London today" -> "London". Also
+# catches a bare relative-time phrase with nothing else worth keeping, e.g. a
+# hallucinated "location" of "tomorrow in the same time" -> "" (rejected below).
+_TRAILING_TIME_RE = re.compile(
+    r"\s*\b(?:right now|now|today|tonight|tomorrow|currently|at the moment|"
+    r"the same time|same time|this (?:week|weekend|morning|afternoon|evening)|"
+    r"for (?:today|tomorrow|tonight|the week|this week))\b.*$",
+    re.I,
+)
+
+
+def clean_place_text(raw: str) -> str | None:
+    """Strip trailing time-phrase noise from a candidate place name.
+
+    Returns ``None`` when nothing place-like survives (e.g. the whole value was
+    a relative-time phrase like "tomorrow in the same time"), so callers can
+    treat it as still-missing instead of handing it to a geocoder. A "here"
+    token (see ``is_here_token``) always passes through unchanged.
+    """
+    if not isinstance(raw, str):
+        return None
+    if is_here_token(raw):
+        return raw
+    t = raw.strip(" ?.!,")
+    t = _TRAILING_TIME_RE.sub("", t).strip(" ?.!,")
+    return t or None
+
+
 def normalize_user_location(raw) -> dict | None:
     """Validate an untrusted ``{lat, lng}`` (or ``{latitude, longitude}``) payload.
 

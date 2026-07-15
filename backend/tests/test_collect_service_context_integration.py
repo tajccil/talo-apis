@@ -55,11 +55,20 @@ def test_tool_routing_prompt_args_unchanged_by_memory_config(app, make_user, mon
 
     # args[0] is `config` itself, which the test deliberately varies
     # (MEMORY_RETRIEVAL_ENABLED) — everything ELSE extract_fields is called
-    # with (the actual prompt-shaping arguments) must be identical.
+    # with (the actual prompt-shaping arguments) must be identical. `now` is
+    # excluded from the strict check: it's a live wall-clock timestamp (see
+    # collect_service._now), so the two separate collect() calls resolve it a
+    # few microseconds apart — a real difference, not a memory-config leak.
+    # Same wall-clock second and timezone is enough to prove that.
     assert len(calls_off) == len(calls_on)
     for (args_off, kwargs_off), (args_on, kwargs_on) in zip(calls_off, calls_on):
         assert args_off[1:] == args_on[1:]
+        now_off = kwargs_off.pop("now", None)
+        now_on = kwargs_on.pop("now", None)
         assert kwargs_off == kwargs_on
+        assert now_off.tzinfo == now_on.tzinfo
+        assert now_off.replace(microsecond=0) == now_on.replace(microsecond=0) or \
+            abs((now_on - now_off).total_seconds()) < 2
 
 
 def test_offtopic_message_tries_context_aware_reply_before_static_refusal(app, make_user, monkeypatch):
