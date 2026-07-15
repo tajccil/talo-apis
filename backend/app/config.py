@@ -147,6 +147,15 @@ class Config:
     SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "gah_session")
     SESSION_COOKIE_SECURE = _bool("SESSION_COOKIE_SECURE", False)
     SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+    # Cookie Domain. Leave UNSET for a same-origin deployment (the cookie is then
+    # host-only, which is correct when the SPA and the API share one host). Set
+    # it to the shared PARENT domain when the SPA and the API live on different
+    # subdomains, e.g. SPA on talo.cortexcraft.com and API/OAuth callback on
+    # apis.talo.cortexcraft.com -> set SESSION_COOKIE_DOMAIN=talo.cortexcraft.com
+    # so the session issued by the API subdomain is presented to the SPA
+    # subdomain. Without this the cookie is scoped to the API host alone, the
+    # SPA's /api/auth/me comes back 401, and the app bounces /dashboard -> /.
+    SESSION_COOKIE_DOMAIN = os.getenv("SESSION_COOKIE_DOMAIN") or None
 
     # --- OAuth transaction security ---
     OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "600"))

@@ -84,6 +84,63 @@ def test_signin_with_no_return_to_still_lands_on_the_requests_own_frontend(clien
     assert r.headers["Location"] == "https://talo.cortexcraft.com/dashboard?signed_in=1"
 
 
+def _session_cookie_header(response):
+    for header in response.headers.getlist("Set-Cookie"):
+        if header.startswith("gah_session="):
+            return header
+    return None
+
+
+def test_split_origin_signin_scopes_cookie_to_shared_parent_domain(client, app, monkeypatch):
+    """Split-origin prod regression: the SPA (talo.cortexcraft.com) and the API/
+    OAuth callback (apis.talo.cortexcraft.com) live on different subdomains. The
+    session cookie the callback writes MUST carry Domain=<shared parent> so the
+    SPA can present it to /api/auth/me — without it the cookie is host-only on
+    the API subdomain, /me returns 401, and the app bounces /dashboard -> /."""
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "https://apis.talo.cortexcraft.com"]
+    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
+    app.config["SESSION_COOKIE_DOMAIN"] = "talo.cortexcraft.com"
+    return_to = "https://talo.cortexcraft.com"
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-split-sub", "email": "split@example.com", "name": "Split User",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(
+        f"/api/google/oauth/callback?code=abc&state={state}",
+        base_url="https://apis.talo.cortexcraft.com",
+    )
+    assert r.status_code == 302
+    assert r.headers["Location"] == "https://talo.cortexcraft.com/dashboard?signed_in=1"
+    cookie = _session_cookie_header(r)
+    assert cookie and "Domain=talo.cortexcraft.com" in cookie, cookie
+
+
+def test_same_origin_signin_leaves_cookie_host_only(client, app, monkeypatch):
+    """When SESSION_COOKIE_DOMAIN is unset (same-origin deployment), the cookie
+    stays host-only — no Domain attribute — which is the correct default."""
+    app.config["SESSION_COOKIE_DOMAIN"] = None
+    state = gauth.create_state({"flow": "signin", "cv": "verifier"})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-hostonly-sub", "email": "hostonly@example.com", "name": "H",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    cookie = _session_cookie_header(r)
+    assert cookie and "Domain=" not in cookie, cookie
+
+
 def test_login_google_reports_missing_oauth_config(client, app):
     app.config["GOOGLE_OAUTH_CLIENT_ID"] = ""
 

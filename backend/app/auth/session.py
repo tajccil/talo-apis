@@ -84,11 +84,21 @@ def set_session_cookie(response, token: str):
         httponly=True,
         secure=bool(current_app.config["SESSION_COOKIE_SECURE"]),
         samesite=current_app.config["SESSION_COOKIE_SAMESITE"],
+        # Scope the cookie to the shared parent domain when the SPA and the API
+        # sit on different subdomains (split-origin prod), else host-only. See
+        # Config.SESSION_COOKIE_DOMAIN.
+        domain=current_app.config.get("SESSION_COOKIE_DOMAIN"),
         path="/",
     )
     return response
 
 
 def clear_session_cookie(response):
-    response.delete_cookie(current_app.config["SESSION_COOKIE_NAME"], path="/")
+    # Must delete with the SAME domain the cookie was set with, or the browser
+    # keeps the (differently-scoped) session cookie and logout doesn't stick.
+    response.delete_cookie(
+        current_app.config["SESSION_COOKIE_NAME"],
+        domain=current_app.config.get("SESSION_COOKIE_DOMAIN"),
+        path="/",
+    )
     return response

@@ -62,6 +62,12 @@ services:
       MICROSOFT_OAUTH_REDIRECT_URI: "${MICROSOFT_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/microsoft/oauth/callback}"
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
       SESSION_COOKIE_SAMESITE: "${SESSION_COOKIE_SAMESITE:-Lax}"
+      # Unset by default (same-origin: the cookie is host-only on ${DOMAIN},
+      # which is correct). Set SESSION_COOKIE_DOMAIN in the repo-root .env ONLY
+      # when the SPA and this API answer on different subdomains of one parent
+      # (e.g. app + api subdomains) — give it the shared parent so the session
+      # is shared across both. See .env.example -> "External frontend access".
+      SESSION_COOKIE_DOMAIN: "${SESSION_COOKIE_DOMAIN:-}"
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
       # Long-term memory / semantic retrieval. Points at the in-network Qdrant
       # below; the default (localhost) only works outside Docker, so without
