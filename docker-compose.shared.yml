@@ -18,6 +18,6 @@ services:
   backend:
     environment:
       FRONTEND_URL: http://apis.talo.cortexcraft.com
-      GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com,https://talo.cortexcraft.com
       GOOGLE_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/google/oauth/callback
       MICROSOFT_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/microsoft/oauth/callback

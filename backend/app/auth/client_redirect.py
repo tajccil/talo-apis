@@ -1,15 +1,28 @@
-"""Origin/redirect manager shared by the Google and Microsoft OAuth flows.
+"""Shared OAuth redirect/origin manager used by BOTH the Google and Microsoft
+flows, so the two providers behave identically and no logic is duplicated.
 
-The OAuth callback URIs registered with Google/Microsoft are fixed per
-deployment (config.py's GOOGLE_OAUTH_REDIRECT_URI / MICROSOFT_OAUTH_REDIRECT_URI)
-and never change per-request. What *is* dynamic is where we send the browser
-back to once sign-in succeeds: the same backend serves local dev, the shared
-dev domain, and production, each with a different frontend origin, so that
-final hop can't be a single hardcoded FRONTEND_URL. Instead we capture which
-frontend origin started the flow, validate it against an allow-list
-(ALLOWED_ORIGINS), and carry it through the encrypted OAuth `state` -- by the
-time the callback lands, the browser is talking to the backend's own domain,
-not the frontend's, so there's no other reliable way to recover it.
+The same backend image runs unchanged across local dev, the shared dev domain
+and production, so nothing about the OAuth URLs can be hardcoded per env. Two
+different URLs get resolved here, both derived from the live request rather
+than from a single static config value:
+
+1. ``redirect_uri`` -- the callback we hand Google/Microsoft. It must be the
+   fixed ``/api/<provider>/oauth/callback`` path on the origin the browser
+   actually reached us through (so the provider bounces back to a reachable
+   host, never a stale ``localhost`` baked into an env var). Derived from the
+   request Host + forwarded scheme, validated against the allow-list, and
+   stored in the encrypted OAuth ``state`` so the code-exchange step reuses the
+   byte-identical value (Google/Microsoft reject a mismatch).
+
+2. ``return_to`` -- the frontend to send the browser back to once sign-in
+   succeeds. Captured from an explicit ``return_to`` param, else the ``Origin``
+   header, else ``Referer`` -- each validated against the allow-list. By the
+   time the callback lands, the browser is on the backend's domain, so this has
+   to be captured up front and carried through ``state``.
+
+Everything is validated against ``ALLOWED_ORIGINS`` before use: we never build
+a redirect from an unvalidated Host/Origin/Referer/param, so there is no open
+redirect and no Host-header-injection path to a stolen auth code.
 """
 from __future__ import annotations
 
@@ -21,23 +34,52 @@ from flask import current_app, redirect, request
 _MOBILE_RETURN_SCHEMES = frozenset({"talofrontend"})
 
 
+def _allowed_origins() -> set[str]:
+    return {item.rstrip("/") for item in current_app.config["ALLOWED_ORIGINS"]}
+
+
 def origin_allowed(url: str) -> bool:
+    """True if ``url`` belongs to an allow-listed origin (or a mobile scheme)."""
     parsed = urlparse(url)
     if parsed.scheme in _MOBILE_RETURN_SCHEMES:
         return True
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
-    allowed = {item.rstrip("/") for item in current_app.config["ALLOWED_ORIGINS"]}
-    return origin in allowed
+    return origin in _allowed_origins()
+
+
+def is_mobile_return(url: str | None) -> bool:
+    """A native deep link (talofrontend://...) cannot carry a cookie, so those
+    flows get the session token in the URL instead."""
+    return bool(url) and urlparse(url).scheme in _MOBILE_RETURN_SCHEMES
+
+
+def request_origin() -> str:
+    """The origin the browser used to reach this backend, honoring the scheme a
+    TLS-terminating reverse proxy forwards (X-Forwarded-Proto) so we don't emit
+    ``http`` behind an HTTPS edge."""
+    scheme = request.headers.get("X-Forwarded-Proto", request.scheme).split(",")[0].strip()
+    return f"{scheme}://{request.host}"
+
+
+def backend_redirect_uri(callback_path: str, fallback: str) -> str:
+    """The OAuth ``redirect_uri`` to hand the provider: ``callback_path`` on
+    whichever backend origin the browser reached us through, but only if that
+    origin is allow-listed. Falls back to the configured value otherwise (tests,
+    server-to-server, or an origin we don't recognise) -- never trusts an
+    unvalidated Host header, which would let an attacker capture the auth code.
+    """
+    origin = request_origin()
+    if origin in _allowed_origins():
+        return f"{origin}{callback_path}"
+    return fallback
 
 
 def infer_return_to() -> str | None:
-    """Best-effort frontend origin for callers that don't pass ``return_to``
-    explicitly: the browser-set ``Origin`` header, then ``Referer``, each
-    checked against ALLOWED_ORIGINS. Never trusted blindly -- only returned if
-    it validates, same bar as an explicit return_to.
-    """
+    """Best-effort frontend origin when the caller passes no explicit
+    ``return_to``: the browser-set ``Origin`` header, then ``Referer``, each
+    validated against the allow-list. Returns None if neither validates."""
     origin = request.headers.get("Origin")
     if origin and origin_allowed(origin):
         return origin.rstrip("/")
@@ -51,11 +93,10 @@ def infer_return_to() -> str | None:
 
 
 def resolve_return_to(explicit: str | None) -> str | None:
-    """The return_to to persist in OAuth state: an explicit value (already
-    validated by the caller) or, failing that, whatever we can infer from
-    request headers. Returns None if nothing validates -- callers then fall
-    back to the deployment's default FRONTEND_URL.
-    """
+    """The ``return_to`` to persist in OAuth state: an explicit value (already
+    validated by the caller) or, failing that, one inferred from request
+    headers. None means the callback falls back to the deployment's
+    ``FRONTEND_URL``."""
     return explicit or infer_return_to()
 
 

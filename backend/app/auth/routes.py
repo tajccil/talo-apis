@@ -4,12 +4,18 @@ callback (used for both sign-in and per-service connection).
 from __future__ import annotations
 
 import logging
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
 from app.auth import apple_auth, password_service
-from app.auth.client_redirect import origin_allowed, redirect_to_client, resolve_return_to
+from app.auth.client_redirect import (
+    backend_redirect_uri,
+    is_mobile_return,
+    origin_allowed,
+    redirect_to_client,
+    resolve_return_to,
+)
 from app.auth.session import (
     clear_session_cookie,
     get_current_user,
@@ -205,6 +211,21 @@ def _redirect_to_client(return_to: str, **params):
     return redirect_to_client(return_to, **params)
 
 
+def _google_redirect_uri() -> str:
+    """The Google callback on the origin this request arrived through (see
+    client_redirect.backend_redirect_uri), so the provider never bounces the
+    browser to a stale localhost from a misconfigured env var."""
+    return backend_redirect_uri(
+        "/api/google/oauth/callback", current_app.config["GOOGLE_OAUTH_REDIRECT_URI"]
+    )
+
+
+def _microsoft_redirect_uri() -> str:
+    return backend_redirect_uri(
+        "/api/microsoft/oauth/callback", current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"]
+    )
+
+
 @auth_bp.get("/login/google")
 @limiter.limit(_oauth_limit)
 def login_google():
@@ -224,6 +245,7 @@ def login_google():
         flow=gauth.FLOW_SIGNIN,
         scopes=scope_registry.SIGNIN_SCOPES,
         return_to=resolve_return_to(return_to),
+        redirect_uri=_google_redirect_uri(),
     )
     return jsonify({"authorization_url": url})
 
@@ -240,10 +262,28 @@ def me():
     return jsonify({"user": g.current_user.to_public_dict()})
 
 
-def _frontend_redirect(path: str, **params):
-    base = current_app.config["FRONTEND_URL"].rstrip("/")
+def _frontend_redirect(path: str, base: str | None = None, **params):
+    """Redirect the browser to a frontend page. ``base`` is the origin the flow
+    started from (a validated ``return_to``); when absent we fall back to the
+    deployment's configured FRONTEND_URL. This is what makes the post-login hop
+    land on whichever frontend the user actually came from -- talo in prod,
+    localhost in dev -- without hardcoding either."""
+    base = (base or current_app.config["FRONTEND_URL"]).rstrip("/")
     query = f"?{urlencode(params)}" if params else ""
     return redirect(f"{base}{path}{query}")
+
+
+def _web_return_base(state: dict | None) -> str | None:
+    """The frontend ORIGIN to send a web (cookie) sign-in back to, taken from a
+    validated http/https ``return_to`` in state. Normalised to scheme://host so
+    the dashboard path is appended cleanly even if return_to carried a path.
+    Mobile deep-link schemes are handled separately (token-in-URL) and don't
+    count here; None means fall back to the deployment's FRONTEND_URL."""
+    return_to = (state or {}).get("return_to")
+    if return_to and _origin_allowed(return_to) and not is_mobile_return(return_to):
+        parsed = urlparse(return_to)
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return None
 
 
 @google_oauth_bp.get("/oauth/callback")
@@ -266,7 +306,7 @@ def oauth_callback():
     try:
         tokens = gauth.exchange_code(code, state["cv"], redirect_uri=state.get("redirect_uri"))
     except Exception:
-        return _frontend_redirect("/", auth_error="token_exchange_failed")
+        return _frontend_redirect("/", base=_web_return_base(state), auth_error="token_exchange_failed")
 
     granted = gauth.granted_scope_list(tokens)
 
@@ -433,6 +473,7 @@ def login_microsoft():
         flow=msauth.FLOW_CONNECT,
         user_id=str(g.current_user.id),
         return_to=resolve_return_to(return_to),
+        redirect_uri=_microsoft_redirect_uri(),
     )
     return jsonify({"authorization_url": url})
 
@@ -457,6 +498,7 @@ def signin_microsoft():
     url, _ = msauth.build_authorization_url(
         flow=msauth.FLOW_SIGNIN,
         return_to=resolve_return_to(return_to),
+        redirect_uri=_microsoft_redirect_uri(),
     )
     return jsonify({"authorization_url": url})
 
@@ -501,12 +543,13 @@ def _upsert_user_from_microsoft_claims(sub: str, email: str | None, name: str | 
 def _handle_microsoft_signin(state: dict, tokens: dict):
     """Turn a Microsoft id_token into an app session."""
     return_to = state.get("return_to")
-    client_return = return_to if return_to and _origin_allowed(return_to) else None
+    mobile_return = return_to if is_mobile_return(return_to) and _origin_allowed(return_to) else None
+    web_base = _web_return_base(state)
 
     def fail(slug: str):
-        if client_return:
-            return _redirect_to_client(client_return, auth_error=slug)
-        return _frontend_redirect("/", auth_error=slug)
+        if mobile_return:
+            return _redirect_to_client(mobile_return, auth_error=slug)
+        return _frontend_redirect("/", base=web_base, auth_error=slug)
 
     # The id_token came straight from Microsoft's token endpoint over TLS in
     # exchange for our client secret, so its claims are trusted unverified.
@@ -522,10 +565,10 @@ def _handle_microsoft_signin(state: dict, tokens: dict):
         return fail("invalid_id_token")
 
     token = issue_session_token(user)
-    if client_return:
-        return _redirect_to_client(client_return, token=token)
+    if mobile_return:
+        return _redirect_to_client(mobile_return, token=token)
 
-    resp = _frontend_redirect("/dashboard", signed_in="1")
+    resp = _frontend_redirect("/dashboard", base=web_base, signed_in="1")
     return set_session_cookie(resp, token)
 
 
@@ -559,7 +602,9 @@ def microsoft_oauth_callback():
             code, state["cv"], scopes=scopes, redirect_uri=state.get("redirect_uri")
         )
     except Exception:
-        return _frontend_redirect("/", **{error_key: "token_exchange_failed"})
+        return _frontend_redirect(
+            "/", base=_web_return_base(state), **{error_key: "token_exchange_failed"}
+        )
 
     if is_signin:
         return _handle_microsoft_signin(state, tokens)
@@ -567,7 +612,7 @@ def microsoft_oauth_callback():
     # Connect: the encrypted state is unforgeable, so trusting its user_id is safe.
     user = User.objects(id=state.get("user_id")).first() if state.get("user_id") else None
     if user is None:
-        return _frontend_redirect("/", connect_error="session_mismatch")
+        return _frontend_redirect("/", base=_web_return_base(state), connect_error="session_mismatch")
 
     account_id, email = msauth.account_identity(tokens)
     token_manager.save_connection(
@@ -581,21 +626,28 @@ def microsoft_oauth_callback():
     )
 
     return_to = state.get("return_to")
-    if return_to and _origin_allowed(return_to):
+    if is_mobile_return(return_to) and _origin_allowed(return_to):
         return redirect_to_client(return_to, connected="microsoft")
-    return _frontend_redirect("/dashboard", connected="microsoft")
+    return _frontend_redirect("/dashboard", base=_web_return_base(state), connected="microsoft")
 
 
 def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):
     state = state or {}
     return_to = state.get("return_to")
-    client_return = return_to if return_to and _origin_allowed(return_to) else None
+    # A native app (talofrontend://) can't receive a cookie, so it gets the
+    # token in the URL. A web frontend keeps the httpOnly-cookie flow and is
+    # sent back to its own origin (return_to) rather than a fixed FRONTEND_URL.
+    mobile_return = return_to if is_mobile_return(return_to) and _origin_allowed(return_to) else None
+    web_base = _web_return_base(state)
+
+    def fail(slug: str):
+        if mobile_return:
+            return _redirect_to_client(mobile_return, auth_error=slug)
+        return _frontend_redirect("/", base=web_base, auth_error=slug)
 
     id_token = tokens.get("id_token")
     if not id_token:
-        if client_return:
-            return _redirect_to_client(client_return, auth_error="no_id_token")
-        return _frontend_redirect("/", auth_error="no_id_token")
+        return fail("no_id_token")
     # The frontend only ever sees "invalid_id_token", so log which of the two
     # very different failures actually happened: a rejected Google token (bad
     # audience, clock skew, cert fetch) vs. a DB error persisting the user (e.g.
@@ -604,40 +656,38 @@ def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):
         claims = gauth.verify_id_token(id_token)
     except Exception:
         log.warning("google sign-in: id_token verification failed", exc_info=True)
-        if client_return:
-            return _redirect_to_client(client_return, auth_error="invalid_id_token")
-        return _frontend_redirect("/", auth_error="invalid_id_token")
+        return fail("invalid_id_token")
     try:
         user, _created = _upsert_user_from_google_claims(claims)
     except Exception:
         log.exception("google sign-in: could not persist user from verified claims")
-        if client_return:
-            return _redirect_to_client(client_return, auth_error="invalid_id_token")
-        return _frontend_redirect("/", auth_error="invalid_id_token")
+        return fail("invalid_id_token")
 
     token = issue_session_token(user)
-    if client_return:
-        return _redirect_to_client(client_return, token=token)
+    if mobile_return:
+        return _redirect_to_client(mobile_return, token=token)
 
-    resp = _frontend_redirect("/dashboard", signed_in="1")
+    resp = _frontend_redirect("/dashboard", base=web_base, signed_in="1")
     return set_session_cookie(resp, token)
 
 
 def _handle_connect(state: dict, tokens: dict, granted: list[str]):
     return_to = state.get("return_to")
-    client_return = return_to if return_to and origin_allowed(return_to) else None
-
-    user = get_current_user()
+    mobile_return = return_to if is_mobile_return(return_to) and origin_allowed(return_to) else None
+    web_base = _web_return_base(state)
     state_user_id = state.get("user_id")
 
-    if client_return:
+    if mobile_return:
+        # Native app: no session cookie, so trust the unforgeable state's user_id.
         if not state_user_id:
-            return redirect_to_client(client_return, connect_error="session_mismatch")
+            return redirect_to_client(mobile_return, connect_error="session_mismatch")
         user = User.objects(id=state_user_id).first()
         if user is None:
-            return redirect_to_client(client_return, connect_error="session_mismatch")
-    elif user is None or str(user.id) != str(state_user_id):
-        return _frontend_redirect("/dashboard", connect_error="session_mismatch")
+            return redirect_to_client(mobile_return, connect_error="session_mismatch")
+    else:
+        user = get_current_user()
+        if user is None or str(user.id) != str(state_user_id):
+            return _frontend_redirect("/dashboard", base=web_base, connect_error="session_mismatch")
 
     sub = None
     if tokens.get("id_token"):
@@ -657,10 +707,10 @@ def _handle_connect(state: dict, tokens: dict, granted: list[str]):
     )
 
     service = state.get("service") or "google"
-    if client_return:
+    if mobile_return:
         return redirect_to_client(
-            client_return,
+            mobile_return,
             connected=service,
             token=issue_session_token(user),
         )
-    return _frontend_redirect("/dashboard", connected=service)
+    return _frontend_redirect("/dashboard", base=web_base, connected=service)

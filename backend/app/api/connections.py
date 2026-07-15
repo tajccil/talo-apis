@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from flask import Blueprint, current_app, g, jsonify, request
 
-from app.auth.client_redirect import origin_allowed, resolve_return_to
+from app.auth.client_redirect import backend_redirect_uri, origin_allowed, resolve_return_to
 from app.auth.session import login_required
 from app.extensions import limiter
 from app.integrations.core import permission_policy as pp
@@ -84,6 +84,10 @@ def connect(service: str):
             user_id=str(g.current_user.id),
             connect_scopes=svc.scopes,
             return_to=resolve_return_to(return_to),
+            redirect_uri=backend_redirect_uri(
+                "/api/microsoft/oauth/callback",
+                current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
+            ),
         )
         return jsonify({"requires_oauth": True, "authorization_url": url})
 
@@ -99,6 +103,9 @@ def connect(service: str):
         service=service,
         login_hint=g.current_user.email,
         return_to=resolve_return_to(return_to),
+        redirect_uri=backend_redirect_uri(
+            "/api/google/oauth/callback", current_app.config["GOOGLE_OAUTH_REDIRECT_URI"]
+        ),
     )
     return jsonify({"requires_oauth": True, "authorization_url": url})
 

@@ -88,6 +88,56 @@ def _state_return_to(app, authorization_url: str) -> str | None:
         return gauth.read_state(query["state"]).get("return_to")
 
 
+def _authz_redirect_uri(authorization_url: str) -> str:
+    """The redirect_uri the backend told the provider to use."""
+    return dict(parse_qsl(urlparse(authorization_url).query))["redirect_uri"]
+
+
+def test_login_google_redirect_uri_follows_the_request_origin(client, app):
+    """The core fix: the redirect_uri handed to Google is the callback on the
+    origin the browser actually reached us through (allow-listed), NOT the
+    localhost baked into GOOGLE_OAUTH_REDIRECT_URI. This is what stops the
+    provider bouncing back to localhost on a real deployment."""
+    app.config["ALLOWED_ORIGINS"] = ["https://apis.talo.cortexcraft.com"]
+    app.config["GOOGLE_OAUTH_REDIRECT_URI"] = "http://localhost:8081/api/google/oauth/callback"
+
+    r = client.get("/api/auth/login/google", base_url="https://apis.talo.cortexcraft.com")
+
+    authorization_url = r.get_json()["authorization_url"]
+    assert _authz_redirect_uri(authorization_url) == (
+        "https://apis.talo.cortexcraft.com/api/google/oauth/callback"
+    )
+
+
+def test_login_google_redirect_uri_falls_back_when_origin_not_allowlisted(client, app):
+    """A request from an origin we don't recognise (or a forged Host header)
+    must NOT become the redirect_uri -- that would hand the auth code to an
+    attacker. We fall back to the configured value instead."""
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com"]
+    app.config["GOOGLE_OAUTH_REDIRECT_URI"] = "http://localhost:5000/api/google/oauth/callback"
+
+    r = client.get("/api/auth/login/google", base_url="https://attacker.example")
+
+    authorization_url = r.get_json()["authorization_url"]
+    assert _authz_redirect_uri(authorization_url) == (
+        "http://localhost:5000/api/google/oauth/callback"
+    )
+
+
+def test_signin_microsoft_redirect_uri_follows_the_request_origin(client, app):
+    app.config["MICROSOFT_OAUTH_CLIENT_ID"] = "ms-id"
+    app.config["MICROSOFT_OAUTH_CLIENT_SECRET"] = "ms-secret"
+    app.config["ALLOWED_ORIGINS"] = ["https://apis.talo.cortexcraft.com"]
+    app.config["MICROSOFT_OAUTH_REDIRECT_URI"] = "http://localhost:8081/api/microsoft/oauth/callback"
+
+    r = client.get("/api/auth/signin/microsoft", base_url="https://apis.talo.cortexcraft.com")
+
+    authorization_url = r.get_json()["authorization_url"]
+    assert _authz_redirect_uri(authorization_url) == (
+        "https://apis.talo.cortexcraft.com/api/microsoft/oauth/callback"
+    )
+
+
 def test_login_google_infers_return_to_from_origin_header(client, app):
     """No explicit return_to, but the frontend's Origin header is allow-listed --
     the shared client_redirect manager should capture it into the OAuth state so
@@ -133,9 +183,14 @@ def test_login_google_explicit_return_to_wins_over_origin_header(client, app):
     assert _state_return_to(app, authorization_url) == "http://localhost:8081"
 
 
-def test_web_signin_redirects_to_return_to_with_token(client, app, monkeypatch):
-    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
-    return_to = "http://127.0.0.1:8081/auth/callback"
+def test_web_signin_returns_to_its_own_origin_with_a_cookie(client, app, monkeypatch):
+    """A web frontend that started the flow from its own origin is sent back to
+    <that origin>/dashboard?signed_in=1 with the session cookie -- NOT to the
+    deployment's default FRONTEND_URL and NOT with a token in the URL (that's
+    reserved for native deep-link clients)."""
+    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081", "https://talo.example.com"]
+    app.config["FRONTEND_URL"] = "http://127.0.0.1:8081"
+    return_to = "https://talo.example.com"
     state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
     monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
@@ -149,14 +204,37 @@ def test_web_signin_redirects_to_return_to_with_token(client, app, monkeypatch):
     r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
     assert r.status_code == 302
     location = r.headers["Location"]
-    assert location.startswith(return_to)
-    assert "token=" in location
+    # Back to the frontend the user actually started from, not FRONTEND_URL.
+    assert location == "https://talo.example.com/dashboard?signed_in=1"
+    assert "token=" not in location
+    assert _session_cookie_value(r), "web sign-in must set the session cookie"
     assert User.objects(google_subject_id="google-web-sub").first() is not None
+
+
+def test_web_signin_deep_link_client_gets_token_in_url(client, app, monkeypatch):
+    """A native app (talofrontend://) can't hold a cookie, so it still receives
+    the session token in the return URL."""
+    return_to = "talofrontend://auth/callback"
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-mobile-web-sub", "email": "m@example.com", "name": "M",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    location = r.headers["Location"]
+    assert location.startswith("talofrontend://auth/callback")
+    assert "token=" in location
 
     token = location.split("token=", 1)[1].split("&", 1)[0]
     me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me.status_code == 200
-    assert me.get_json()["user"]["email"] == "web@example.com"
+    assert me.get_json()["user"]["email"] == "m@example.com"
 
 
 def test_signin_creates_user_and_session(client, app, monkeypatch):
@@ -210,10 +288,11 @@ def test_connect_saves_encrypted_token(client, app, make_user, auth_headers, mon
     assert crypto.decrypt(account.encrypted_refresh_token) == "rt-secret-xyz"
 
 
-def test_connect_with_return_to_redirects_mobile_client(client, app, make_user, monkeypatch):
-    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
+def test_connect_with_deep_link_return_to_redirects_mobile_client(client, app, make_user, monkeypatch):
+    """A native app connecting a service (no cookie) is bounced back to its
+    deep link with the connected service and a fresh session token."""
     user = make_user()
-    return_to = "http://127.0.0.1:8081/connect-apps"
+    return_to = "talofrontend://auth/callback"
     scopes = scope_registry.scopes_for("calendar")
     state = gauth.create_state({
         "flow": "connect",
@@ -234,6 +313,33 @@ def test_connect_with_return_to_redirects_mobile_client(client, app, make_user, 
     assert "connected=calendar" in location
     assert "token=" in location
     assert ConnectedAccount.objects(user_id=str(user.id)).first() is not None
+
+
+def test_connect_with_web_return_to_redirects_to_that_origin_dashboard(client, app, make_user, auth_headers, monkeypatch):
+    """A web frontend connecting a service is returned to its OWN origin's
+    dashboard (cookie session), not the deployment default FRONTEND_URL."""
+    app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081", "https://talo.example.com"]
+    app.config["FRONTEND_URL"] = "http://127.0.0.1:8081"
+    user = make_user()
+    scopes = scope_registry.scopes_for("calendar")
+    state = gauth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "calendar",
+        "cv": "v",
+        "return_to": "https://talo.example.com",
+    })
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "refresh_token": "rt-secret-xyz",
+        "expires_in": 3600, "scope": " ".join(scopes),
+    })
+
+    r = client.get(
+        f"/api/google/oauth/callback?code=abc&state={state}",
+        headers=auth_headers(user),
+    )
+    assert r.status_code == 302
+    assert r.headers["Location"] == "https://talo.example.com/dashboard?connected=calendar"
 
 
 # --- Hardening / verification pass (US-E1-API-2) --------------------------

@@ -190,17 +190,35 @@ def test_failed_token_exchange_reports_auth_error_not_connect_error(client, app,
     assert "connect_error" not in response.headers["Location"]
 
 
-def test_signin_honours_an_allowed_return_to_and_passes_the_token(client, app, monkeypatch):
+def test_signin_returns_web_frontend_to_its_own_origin_with_cookie(client, app, monkeypatch):
+    """A web frontend is sent back to <its origin>/dashboard?signed_in=1 with a
+    cookie -- honoring where the flow started, not the default FRONTEND_URL."""
     _configure_ms(app)
-    allowed = app.config["ALLOWED_ORIGINS"][0]
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.example.com"]
+    app.config["FRONTEND_URL"] = "http://localhost:5173"
     monkeypatch.setattr(ms_auth, "exchange_code",
                         lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-4", email="f@outlook.com"))
 
-    state = _signin_state(app, return_to=f"{allowed}/done")
+    state = _signin_state(app, return_to="https://talo.example.com")
+    response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
+
+    assert response.headers["Location"] == "https://talo.example.com/dashboard?signed_in=1"
+    cookie_name = app.config["SESSION_COOKIE_NAME"]
+    assert any(cookie_name in h for h in response.headers.getlist("Set-Cookie"))
+
+
+def test_signin_honours_a_deep_link_return_to_and_passes_the_token(client, app, monkeypatch):
+    """A native app (talofrontend://) can't hold a cookie, so it gets the token."""
+    _configure_ms(app)
+    return_to = "talofrontend://auth/callback"
+    monkeypatch.setattr(ms_auth, "exchange_code",
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-4", email="f@outlook.com"))
+
+    state = _signin_state(app, return_to=return_to)
     response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
 
     location = response.headers["Location"]
-    assert location.startswith(f"{allowed}/done")
+    assert location.startswith(return_to)
     assert parse_qs(urlparse(location).query)["token"][0]
 
 
