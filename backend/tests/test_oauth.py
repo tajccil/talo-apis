@@ -91,17 +91,22 @@ def _session_cookie_header(response):
     return None
 
 
+def _configure_split_origin(app):
+    """Prod topology: SPA on talo.cortexcraft.com, API/OAuth callback on the
+    apis. subdomain, session cookie scoped to their shared parent."""
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "https://apis.talo.cortexcraft.com"]
+    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
+    app.config["SESSION_COOKIE_DOMAIN"] = "talo.cortexcraft.com"
+
+
 def test_split_origin_signin_scopes_cookie_to_shared_parent_domain(client, app, monkeypatch):
     """Split-origin prod regression: the SPA (talo.cortexcraft.com) and the API/
     OAuth callback (apis.talo.cortexcraft.com) live on different subdomains. The
     session cookie the callback writes MUST carry Domain=<shared parent> so the
     SPA can present it to /api/auth/me — without it the cookie is host-only on
     the API subdomain, /me returns 401, and the app bounces /dashboard -> /."""
-    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "https://apis.talo.cortexcraft.com"]
-    app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
-    app.config["SESSION_COOKIE_DOMAIN"] = "talo.cortexcraft.com"
-    return_to = "https://talo.cortexcraft.com"
-    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
+    _configure_split_origin(app)
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": "https://talo.cortexcraft.com"})
     monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
         "expires_in": 3600, "scope": "openid email profile",
@@ -119,6 +124,60 @@ def test_split_origin_signin_scopes_cookie_to_shared_parent_domain(client, app, 
     assert r.headers["Location"] == "https://talo.cortexcraft.com/dashboard?signed_in=1"
     cookie = _session_cookie_header(r)
     assert cookie and "Domain=talo.cortexcraft.com" in cookie, cookie
+
+
+def test_split_origin_full_roundtrip_me_returns_200_on_spa_origin(client, app, monkeypatch):
+    """End-to-end objective: OAuth success -> cookie stored -> the SPA's very
+    next GET /api/auth/me (on its OWN origin, a different subdomain than the
+    callback) returns 200. The shared test client keeps a real cookie jar and
+    does domain-matching like Chrome, so this reproduces the deployed flow: a
+    host-only cookie would make this /me 401 (see the negative control below)."""
+    _configure_split_origin(app)
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": "https://talo.cortexcraft.com"})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-rt-sub", "email": "rt@example.com", "name": "RT",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    # Callback lands on the API subdomain and sets the session cookie.
+    cb = client.get(
+        f"/api/google/oauth/callback?code=abc&state={state}",
+        base_url="https://apis.talo.cortexcraft.com",
+    )
+    assert cb.status_code == 302
+    # The SPA then asks "who am I?" from its OWN origin.
+    me = client.get("/api/auth/me", base_url="https://talo.cortexcraft.com")
+    assert me.status_code == 200
+    assert me.get_json()["user"]["email"] == "rt@example.com"
+
+
+def test_split_origin_host_only_cookie_would_401_on_spa_origin(client, app, monkeypatch):
+    """Negative control pinning the actual bug: with the cookie left host-only
+    (no shared-parent Domain), the SPA's /api/auth/me on talo.cortexcraft.com
+    never receives the cookie set on apis.talo.cortexcraft.com and returns 401 —
+    which is what made the dashboard bounce back to the landing page."""
+    _configure_split_origin(app)
+    app.config["SESSION_COOKIE_DOMAIN"] = None  # regress to host-only
+    state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": "https://talo.cortexcraft.com"})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
+        "expires_in": 3600, "scope": "openid email profile",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "google-hostonly-sub2", "email": "ho@example.com", "name": "HO",
+        "picture": "http://img/x.png", "iss": "https://accounts.google.com",
+    })
+
+    client.get(
+        f"/api/google/oauth/callback?code=abc&state={state}",
+        base_url="https://apis.talo.cortexcraft.com",
+    )
+    me = client.get("/api/auth/me", base_url="https://talo.cortexcraft.com")
+    assert me.status_code == 401
 
 
 def test_same_origin_signin_leaves_cookie_host_only(client, app, monkeypatch):
