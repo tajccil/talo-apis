@@ -209,13 +209,15 @@ def test_signin_returns_web_frontend_to_its_own_origin_with_cookie(client, app, 
 
 def test_split_origin_full_roundtrip_me_returns_200_on_spa_origin(client, app, monkeypatch):
     """Same objective as the Google path, for Microsoft: OAuth success -> cookie
-    stored -> the SPA's GET /api/auth/me on its own subdomain returns 200. The
-    cookie must be scoped to the shared parent so the apis. callback's cookie is
-    presented to the talo. SPA; host-only would 401 and bounce to login."""
+    stored -> the SPA's GET /api/auth/me on its own subdomain returns 200. With
+    NO cookie-domain config, the cookie domain is AUTO-derived to the shared
+    parent so the apis. callback's cookie is presented to the talo. SPA; a
+    host-only cookie would 401 and bounce to login. This is the exact Microsoft
+    bug (Google worked, Microsoft did not) fixed uniformly for both providers."""
     _configure_ms(app)
     app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "https://apis.talo.cortexcraft.com"]
     app.config["FRONTEND_URL_BY_HOST"] = {"apis.talo.cortexcraft.com": "https://talo.cortexcraft.com"}
-    app.config["SESSION_COOKIE_DOMAIN"] = "talo.cortexcraft.com"
+    app.config["SESSION_COOKIE_DOMAIN"] = None  # exercise auto-derivation (prod default)
     monkeypatch.setattr(ms_auth, "exchange_code",
                         lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-rt-oid", email="msrt@outlook.com"))
 

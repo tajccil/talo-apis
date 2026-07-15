@@ -23,9 +23,8 @@ services:
       GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com,https://talo.cortexcraft.com
       GOOGLE_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/google/oauth/callback
       MICROSOFT_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/microsoft/oauth/callback
-      # The SPA (talo.cortexcraft.com) and the API/OAuth callback
-      # (apis.talo.cortexcraft.com) are different subdomains, so the session
-      # cookie must be scoped to their shared parent — otherwise it's host-only
-      # on the API subdomain, the SPA's /api/auth/me is 401, and the app bounces
-      # /dashboard -> /. (See app/auth/session.py / Config.SESSION_COOKIE_DOMAIN.)
-      SESSION_COOKIE_DOMAIN: talo.cortexcraft.com
+      # No SESSION_COOKIE_DOMAIN needed: the SPA (talo.cortexcraft.com) and the
+      # API/OAuth callback (apis.talo.cortexcraft.com) are different subdomains,
+      # and app/auth/session.py auto-derives the shared-parent cookie domain
+      # (talo.cortexcraft.com) from the request. Set SESSION_COOKIE_DOMAIN only
+      # to force a specific value.

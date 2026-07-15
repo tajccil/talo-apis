@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from functools import wraps
+from urllib.parse import urlparse
 
 import jwt
 from flask import current_app, g, jsonify, request
@@ -76,6 +77,74 @@ def login_required(fn):
     return wrapper
 
 
+def _host_only(hostport: str | None) -> str | None:
+    """Bare lowercase hostname, port stripped (cookies are port-agnostic)."""
+    if not hostport:
+        return None
+    return hostport.split(":", 1)[0].strip().lower() or None
+
+
+def _shared_parent_domain(backend_host: str | None, frontend_host: str | None) -> str | None:
+    """The Domain a cookie must carry to be valid on BOTH hosts: their longest
+    common dot-delimited suffix.
+
+    Returns None (host-only cookie) when there is no safe shared parent:
+    - same host (a same-origin deployment needs no Domain),
+    - an IP address or a dotless host such as ``localhost``,
+    - two hosts that share only a single label (e.g. a public suffix like
+      ``com``) -- those are genuinely different sites and must not share a cookie.
+
+    Examples: (apis.talo.cortexcraft.com, talo.cortexcraft.com) ->
+    talo.cortexcraft.com; (app.example.com, api.example.com) -> example.com;
+    (localhost:8081, localhost:5000) -> None.
+    """
+    if not backend_host or not frontend_host or backend_host == frontend_host:
+        return None
+    if backend_host.replace(".", "").isdigit() or "." not in backend_host:
+        return None
+    common: list[str] = []
+    for b_label, f_label in zip(reversed(backend_host.split(".")), reversed(frontend_host.split("."))):
+        if b_label != f_label:
+            break
+        common.insert(0, b_label)
+    # < 2 labels means the only thing in common is a TLD/public suffix -> the
+    # browser would reject it (and it wouldn't be the same site anyway).
+    if len(common) < 2:
+        return None
+    return ".".join(common)
+
+
+def _resolve_cookie_domain(response) -> str | None:
+    """Cookie Domain to use for this session cookie.
+
+    An explicit ``SESSION_COOKIE_DOMAIN`` always wins (operator override for
+    exotic topologies). Otherwise it is derived from the live request so the
+    SAME image works unchanged across localhost, same-origin prod and a
+    split-origin prod where the API (which emits this response, e.g.
+    apis.talo.cortexcraft.com) and the SPA (the redirect target / calling
+    origin, e.g. talo.cortexcraft.com) are different subdomains. Without a shared
+    Domain the session cookie is scoped to the API host alone and the SPA's
+    /api/auth/me comes back 401 -- the exact bug behind the /dashboard -> /
+    bounce. Mirrors how redirect_uri/return_to are derived from the request (see
+    client_redirect.py): nothing per-deployment is hardcoded.
+    """
+    explicit = current_app.config.get("SESSION_COOKIE_DOMAIN")
+    if explicit:
+        return explicit
+    try:
+        backend_host = _host_only(request.host)
+        # OAuth sign-in redirects the browser to the frontend origin (Location);
+        # password login/register/logout are same-scope XHRs carrying an Origin.
+        location = response.headers.get("Location")
+        frontend_host = _host_only(urlparse(location).hostname) if location else None
+        if not frontend_host:
+            frontend_host = _host_only(urlparse(request.headers.get("Origin", "")).hostname)
+        return _shared_parent_domain(backend_host, frontend_host)
+    except Exception:
+        # Cookie scoping must never break sign-in; fall back to host-only.
+        return None
+
+
 def set_session_cookie(response, token: str):
     response.set_cookie(
         current_app.config["SESSION_COOKIE_NAME"],
@@ -84,10 +153,10 @@ def set_session_cookie(response, token: str):
         httponly=True,
         secure=bool(current_app.config["SESSION_COOKIE_SECURE"]),
         samesite=current_app.config["SESSION_COOKIE_SAMESITE"],
-        # Scope the cookie to the shared parent domain when the SPA and the API
-        # sit on different subdomains (split-origin prod), else host-only. See
-        # Config.SESSION_COOKIE_DOMAIN.
-        domain=current_app.config.get("SESSION_COOKIE_DOMAIN"),
+        # Scope to the shared parent domain when the SPA and the API sit on
+        # different subdomains (split-origin prod), else host-only. Derived from
+        # the request so no domain is hardcoded -- see _resolve_cookie_domain.
+        domain=_resolve_cookie_domain(response),
         path="/",
     )
     return response
@@ -98,7 +167,7 @@ def clear_session_cookie(response):
     # keeps the (differently-scoped) session cookie and logout doesn't stick.
     response.delete_cookie(
         current_app.config["SESSION_COOKIE_NAME"],
-        domain=current_app.config.get("SESSION_COOKIE_DOMAIN"),
+        domain=_resolve_cookie_domain(response),
         path="/",
     )
     return response
