@@ -1,6 +1,6 @@
 # Full local stack for the Google Automation Hub.
 #   docker compose up --build
-# Backend on :5000, frontend on :8080, MongoDB on :27019.
+# Backend on :5000, frontend on :8081, MongoDB on :27019.
 # Put your Google credentials in backend/.env first (see backend/.env.example).
 services:
   db:
@@ -23,17 +23,17 @@ services:
       - ./backend/.env
     environment:
       MONGODB_URI: mongodb://db:27017/automation_hub
-      # LOCAL DEV ONLY — everything stays on http://localhost:8080. The frontend
+      # LOCAL DEV ONLY — everything stays on http://localhost:8081. The frontend
       # container (nginx) proxies /api/* to this backend, so the browser, the
-      # OAuth callback and the post-login redirect are all same-origin on :8080
+      # OAuth callback and the post-login redirect are all same-origin on :8081
       # and never touch production. Production URLs live in docker-compose.prod.yml
       # (driven by ${DOMAIN}); do not point this file at a real domain.
-      FRONTEND_URL: http://localhost:8080
-      GOOGLE_ALLOWED_ORIGINS: http://localhost:8080
+      FRONTEND_URL: http://localhost:8081
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:8081
       # Register this exact URI as an Authorized redirect URI on the Google OAuth
       # client (adding it alongside the prod one is safe — it does not affect prod).
-      GOOGLE_OAUTH_REDIRECT_URI: http://localhost:8080/api/google/oauth/callback
-      MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:8080/api/microsoft/oauth/callback
+      GOOGLE_OAUTH_REDIRECT_URI: http://localhost:8081/api/google/oauth/callback
+      MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:8081/api/microsoft/oauth/callback
       # http://localhost is served over plain HTTP, so a Secure cookie would be
       # dropped by the browser and the session would never stick. Prod keeps true.
       SESSION_COOKIE_SECURE: "false"
@@ -66,7 +66,7 @@ services:
     build: ./frontend
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "8081:80"
     depends_on:
       - backend
 

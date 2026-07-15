@@ -270,15 +270,15 @@ docker compose up --build
 Ports:
 
 - Backend: `http://localhost:5000`
-- Frontend: `http://localhost:8080`
+- Frontend: `http://localhost:8081`
 - MongoDB: `localhost:27017`
 
 When using Docker, put the backend settings in `backend/.env`.
 
-### Port 8080 already in use?
+### Port 8081 already in use?
 
 If `docker compose up` fails with `port is already allocated` / `address
-already in use`, something else on your machine already holds 8080 (another
+already in use`, something else on your machine already holds 8081 (another
 checkout of this repo, a different project's dev server, a CI/deploy runner
 on the same host, etc.). Copy `docker-compose.override.yml.example` to
 `docker-compose.override.yml` and set your own port there — it's gitignored,

@@ -1,6 +1,6 @@
 # Template for a personal, local-only port override.
 #
-# docker-compose.yml hardcodes the frontend to host port 8080. If something
+# docker-compose.yml hardcodes the frontend to host port 8081. If something
 # else on your machine already holds that port (another checkout of this repo,
 # a different project's dev server, a CI/deploy runner sharing the same host,
 # etc.), `docker compose up` fails with "port is already allocated" /
@@ -17,12 +17,12 @@
 #
 # docker-compose.override.yml is gitignored -- it's never committed and never
 # affects anyone else, any other checkout, or the CI/deploy pipeline. Delete
-# it any time to go back to the default port 8080.
+# it any time to go back to the default port 8081.
 #
 # Caveat: Google/Microsoft sign-in via the browser OAuth flow will NOT work at
 # your chosen port unless http://localhost:<port>/api/google/oauth/callback
 # (and the Microsoft equivalent) is also registered as an Authorized redirect
-# URI on the actual Google/Azure app config -- only :8080 is registered today.
+# URI on the actual Google/Azure app config -- only :8081 is registered today.
 # Every other flow (already-authenticated sessions, minted test JWTs, the
 # automation/chat API) is unaffected by the port change.
 services:
