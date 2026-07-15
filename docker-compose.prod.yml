@@ -11,7 +11,10 @@
 #   3. Fill the production variables in the repo-root .env  (see .env.example, "Production deployment" section).
 #   4. Fill secrets in backend/.env  (see backend/.env.example).
 #   5. Register https://${DOMAIN}/api/google/oauth/callback as an Authorized
-#      redirect URI in the Google Cloud OAuth client.
+#      redirect URI in the Google Cloud OAuth client, AND
+#      https://${DOMAIN}/api/microsoft/oauth/callback in the Azure App
+#      Registration (Authentication tab) — both must match verbatim or the
+#      provider rejects the sign-in.
 services:
   caddy:
     image: caddy:2-alpine
@@ -48,6 +51,7 @@ services:
       FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
       GOOGLE_ALLOWED_ORIGINS: "${GOOGLE_ALLOWED_ORIGINS:-https://${DOMAIN}}"
       GOOGLE_OAUTH_REDIRECT_URI: "${GOOGLE_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/google/oauth/callback}"
+      MICROSOFT_OAUTH_REDIRECT_URI: "${MICROSOFT_OAUTH_REDIRECT_URI:-https://${DOMAIN}/api/microsoft/oauth/callback}"
       SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
       SESSION_COOKIE_SAMESITE: "${SESSION_COOKIE_SAMESITE:-Lax}"
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
