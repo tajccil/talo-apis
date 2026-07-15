@@ -1,0 +1,19 @@
+# Shared/remote access overlay — lets teammates reach this stack over the
+# domain name instead of localhost, so the browser-facing OAuth redirect and
+# the CORS allow-list match how they're actually connecting.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.shared.yml up --build
+#
+# Requires these EXACT redirect URIs to also be registered as Authorized
+# redirect URIs on the Google OAuth client (Google Cloud Console) and the
+# Microsoft app registration (Azure Portal -> Authentication):
+#   http://apis.talo.cortexcraft.com/api/google/oauth/callback
+#   http://apis.talo.cortexcraft.com/api/microsoft/oauth/callback
+services:
+  backend:
+    environment:
+      FRONTEND_URL: http://apis.talo.cortexcraft.com
+      GOOGLE_ALLOWED_ORIGINS: http://apis.talo.cortexcraft.com
+      GOOGLE_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/google/oauth/callback
+      MICROSOFT_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/microsoft/oauth/callback
