@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { api, ApiError } from "../api/client";
 import { useAuth } from "../auth/useAuth";
 
@@ -229,6 +230,11 @@ export default function Landing() {
             service at any time, which deletes the stored authorization.
           </p>
         </div>
+
+        <p className="muted" style={{ marginTop: 24 }}>
+          Developer? Open the <Link className="linklike" to="/explorer">API Explorer</Link> to see
+          and call every backend endpoint.
+        </p>
       </div>
     </div>
   );

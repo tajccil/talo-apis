@@ -3,7 +3,7 @@
 > **Epic:** [E1 — Auth and Calendar Foundation](E1-00-epic-auth-and-calendar-foundation.md) · Priority **P0** · Due **2026-07-11**  
 > **Milestone:** Phase 2 — W1 Foundation · GitLab [#13](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/13)  
 > **Branch:** `feature/E1-auth-and-calendar-foundation`  
-> **Status:** ⬜ Todo
+> **Status:** ✅ Done
 
 #### User story
 **AS A** new user
@@ -32,8 +32,10 @@ First non-OAuth identity path for TALO, and the only W1 auth story with no exter
 - `app/config.py` has `OAUTH_RATE_LIMIT` consumed via `Flask-Limiter`'s `limiter.limit(callable)` pattern (`auth/routes.py::_oauth_limit`) — add `AUTH_PASSWORD_RATE_LIMIT` the same way.
 
 #### Scope
-- In: register, login, forgot/reset password, Argon2id hashing, HIBP rejection, lockout, rate limit.
-- Out: real email delivery (stub/log only — no provider exists, flag as follow-up), MFA, email verification on signup, touching the Google OAuth routes.
+- In: register, login, forgot/reset password, Argon2id hashing, HIBP rejection, lockout, rate limit, SMTP email delivery for the reset link.
+- Out: MFA, email verification on signup, touching the Google OAuth routes.
+
+_Update:_ real email delivery landed — `send_password_reset_email` now sends over SMTP (`backend/app/auth/password_service.py`, config in `SMTP_*` env vars) when `SMTP_HOST` is set, and falls back to logging the link (fail-open, same pattern as the HIBP check) when it isn't configured or the relay is unreachable.
 
 #### Technical approach
 - New `backend/app/auth/password_service.py` (logic only, no Flask context, mirrors `*_service.py` split used elsewhere): `hash_password`/`verify_password` (`argon2.PasswordHasher`, Argon2id default); `is_password_breached(raw)` — SHA1 k-anonymity check against `https://api.pwnedpasswords.com/range/{prefix}` via `requests`, `timeout=10`, **fail-open** on HIBP error (log + allow, don't block signup on a 3rd-party outage); `MIN_PASSWORD_LENGTH = 12`; `register_lockout_failure`/`is_locked`/`reset_lockout` (5 fails in 15min → `locked_until = now+15min`); `create_reset_token`/`consume_reset_token` (`secrets.token_urlsafe(32)`, SHA-256 hash + 30min expiry stored, single-use); `send_password_reset_email(user, link)` — logs the link via `current_app.logger.info` since no email provider exists, flagged as a follow-up.
@@ -63,10 +65,10 @@ curl -X POST localhost:5000/api/auth/login -H 'Content-Type: application/json' \
 ```
 
 #### Definition of done
-- [ ] All acceptance criteria pass (automated tests green)
-- [ ] `API_DOCUMENTATION.md` updated with new endpoints + error codes
-- [ ] `argon2-cffi` pinned in `requirements.txt`; email-delivery gap flagged as a follow-up
-- [ ] No P0/P1 bugs open
+- [x] All acceptance criteria pass (automated tests green — 17/17 in `test_password_auth_api.py`)
+- [x] `API_DOCUMENTATION.md` updated with new endpoints + error codes
+- [x] `argon2-cffi` pinned in `requirements.txt`; SMTP email delivery implemented (see Scope update above)
+- [x] No P0/P1 bugs open
 - [ ] MR targets `stage`, branch `feature/13-email-password-auth`
 
 #### Details

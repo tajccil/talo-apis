@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import smtplib
 from datetime import timedelta, timezone
+from email.message import EmailMessage
 
 import requests
 from argon2 import PasswordHasher
@@ -150,8 +152,37 @@ def consume_reset_token(raw_token: str):
 
 
 def send_password_reset_email(user, reset_link: str) -> None:
-    """No email provider exists yet (US-E1-API-1 follow-up): log the link.
+    """Email the reset link over SMTP; falls back to logging it when no SMTP
+    relay is configured (local dev) so the flow stays usable without setup.
 
-    Replace this with a real transactional-email send once a provider is wired.
+    Fail-open like the HIBP check: a broken/unreachable SMTP relay must never
+    surface as an error to the caller (forgot-password always returns 200 to
+    avoid user enumeration) -- log the link as a fallback instead.
     """
-    current_app.logger.info("Password reset link for %s: %s", user.email, reset_link)
+    host = current_app.config.get("SMTP_HOST")
+    if not host:
+        current_app.logger.info("Password reset link for %s: %s", user.email, reset_link)
+        return
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your TALO password"
+    message["From"] = current_app.config["SMTP_FROM_EMAIL"]
+    message["To"] = user.email
+    message.set_content(
+        "We received a request to reset your TALO password.\n\n"
+        f"Reset it here (expires in 30 minutes): {reset_link}\n\n"
+        "If you didn't request this, you can safely ignore this email."
+    )
+
+    try:
+        with smtplib.SMTP(host, current_app.config["SMTP_PORT"], timeout=10) as smtp:
+            if current_app.config.get("SMTP_USE_TLS", True):
+                smtp.starttls()
+            username = current_app.config.get("SMTP_USERNAME")
+            password = current_app.config.get("SMTP_PASSWORD")
+            if username and password:
+                smtp.login(username, password)
+            smtp.send_message(message)
+    except (smtplib.SMTPException, OSError):
+        current_app.logger.exception("Failed to send password reset email to %s", user.email)
+        current_app.logger.info("Password reset link for %s: %s", user.email, reset_link)

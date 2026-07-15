@@ -39,7 +39,7 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 ### E1 — Auth and Calendar Foundation  ·  `feature/E1-auth-and-calendar-foundation`
 
 - ⬜ **[Epic E1](epics/E1-00-epic-auth-and-calendar-foundation.md)** [#2](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/2) · P0 · due 2026-07-25
-- ⬜ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) [#13](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/13) · P0 · W1 · due 2026-07-11
+- ✅ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) [#13](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/13) · P0 · W1 · due 2026-07-11
 - ⬜ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) [#14](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/14) · P0 · W1 · due 2026-07-11
 - ⬜ [US-E1-API-3 Microsoft OAuth and Graph calendar read](epics/E1-03-microsoft-oauth-and-graph-calendar-read.md) [#15](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/15) · P0 · W2 · due 2026-07-18
 - ⬜ [US-E1-API-4 Apple Sign-In token exchange](epics/E1-04-apple-sign-in-token-exchange.md) [#16](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/16) · P0 · W3 · due 2026-07-25
@@ -102,7 +102,7 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 ### Phase 2 — W1 Foundation  (4 stories)
 
 - ✅ [US-E0-API-1 Extend automation routing for weather maps calendar](epics/E0-01-extend-automation-routing-for-weather-maps-calendar.md) · P0
-- ⬜ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) · P0
+- ✅ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) · P0
 - ⬜ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) · P0
 - ⬜ [US-E3-API-1 Brief service events-only MVP](epics/E3-01-brief-service-events-only-mvp.md) · P0
 

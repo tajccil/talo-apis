@@ -1,6 +1,10 @@
 # Shared/remote access overlay — lets teammates reach this stack over the
-# domain name instead of localhost, so the browser-facing OAuth redirect and
-# the CORS allow-list match how they're actually connecting.
+# domain name instead of localhost. The frontend sends ?return_to=<its origin>
+# when starting a Google/Microsoft sign-in, and the backend redirects back
+# there after success as long as it's in GOOGLE_ALLOWED_ORIGINS (see
+# app/auth/client_redirect.py) — so this overlay only needs to keep
+# GOOGLE_ALLOWED_ORIGINS listing both origins; the OAuth redirect_uri/
+# FRONTEND_URL below are just this deployment's fixed defaults.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.shared.yml up --build
@@ -14,6 +18,6 @@ services:
   backend:
     environment:
       FRONTEND_URL: http://apis.talo.cortexcraft.com
-      GOOGLE_ALLOWED_ORIGINS: http://apis.talo.cortexcraft.com
+      GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com
       GOOGLE_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/google/oauth/callback
       MICROSOFT_OAUTH_REDIRECT_URI: http://apis.talo.cortexcraft.com/api/microsoft/oauth/callback

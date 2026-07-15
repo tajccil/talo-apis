@@ -50,6 +50,7 @@ from app.models.connected_account import (
     ConnectedAccount,
 )
 from app.models.user import User
+from app.models.user_location import UserLocation
 from app.models.user_memory import (
     SOURCE_EXTRACTED,
     SOURCE_MANUAL,
@@ -60,6 +61,7 @@ from app.models.user_memory import (
 
 __all__ = [
     "User",
+    "UserLocation",
     "ConnectedAccount",
     "ChatAttachment",
     "ATTACHMENT_QUEUED",

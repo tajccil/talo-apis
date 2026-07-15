@@ -12,6 +12,7 @@ from app.integrations.google.gmail_connector import GmailConnector
 from app.integrations.google.maps_connector import MapsConnector
 from app.integrations.google.meet_connector import MeetConnector
 from app.integrations.google.tasks_connector import TasksConnector
+from app.integrations.google.travel_connector import TravelConnector
 from app.integrations.google.weather_connector import WeatherConnector
 
 CONNECTOR_CLASSES = {
@@ -22,6 +23,7 @@ CONNECTOR_CLASSES = {
     "meet": MeetConnector,
     "maps": MapsConnector,
     "weather": WeatherConnector,
+    "travel": TravelConnector,
 }
 
 

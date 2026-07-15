@@ -531,11 +531,12 @@ _LOCATION_FIELDS = {
     "maps_reverse_geocode": ("location",),
     "weather_current": ("location",),
     "weather_forecast": ("location",),
+    "travel_plan_trip": ("origin", "destination"),
 }
 
 # Tools where an EMPTY primary field means "here": the query is inherently about
-# the user's own position ("where am I").
-_HERE_WHEN_BLANK = {"maps_reverse_geocode"}
+# the user's own position ("where am I", "take me to X" starts from here).
+_HERE_WHEN_BLANK = {"maps_reverse_geocode", "travel_plan_trip"}
 
 
 def _resolve_here(schema, collected: dict, message: str, user_location: dict | None):
@@ -729,6 +730,17 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     now = now or _now(config, timezone)
     state = state or {}
     user_location = location_mod.normalize_user_location(user_location)
+    # Fall back to the last live location the device pinged so we never ask
+    # "where are you?" when we already know. Best-effort: a lookup failure just
+    # leaves us with no location (the caller still prompts for permission).
+    if user_location is None:
+        try:
+            from app.services import location_service
+            stored = location_service.get_latest(user)
+            if stored is not None:
+                user_location = {"lat": stored.lat, "lng": stored.lng}
+        except Exception:  # noqa: BLE001 - location fallback must never break a turn
+            pass
     calendar_context = calendar_flow.calendar_context_from_state(state)
 
     # Per-conversation context (empty when no conversation_id / no history).

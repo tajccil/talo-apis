@@ -81,11 +81,63 @@ def test_login_google_rejects_unknown_return_to(client, app):
     assert r.get_json()["error"] == "invalid_return_to"
 
 
+def _state_return_to(app, authorization_url: str) -> str | None:
+    """Decode the `state` param of a built authorization_url back to its return_to."""
+    query = dict(parse_qsl(urlparse(authorization_url).query))
+    with app.test_request_context():
+        return gauth.read_state(query["state"]).get("return_to")
+
+
+def test_login_google_infers_return_to_from_origin_header(client, app):
+    """No explicit return_to, but the frontend's Origin header is allow-listed --
+    the shared client_redirect manager should capture it into the OAuth state so
+    the callback can send the browser back to the right deployment (e.g. the
+    shared dev domain or a split-domain production frontend), never a hardcoded
+    FRONTEND_URL."""
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com"]
+    r = client.get("/api/auth/login/google", headers={"Origin": "https://talo.cortexcraft.com"})
+    assert r.status_code == 200
+    authorization_url = r.get_json()["authorization_url"]
+    assert _state_return_to(app, authorization_url) == "https://talo.cortexcraft.com"
+
+
+def test_login_google_infers_return_to_from_referer_when_no_origin_header(client, app):
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com"]
+    r = client.get(
+        "/api/auth/login/google",
+        headers={"Referer": "https://talo.cortexcraft.com/login?x=1"},
+    )
+    assert r.status_code == 200
+    authorization_url = r.get_json()["authorization_url"]
+    assert _state_return_to(app, authorization_url) == "https://talo.cortexcraft.com"
+
+
+def test_login_google_ignores_disallowed_origin_header(client, app):
+    """An Origin/Referer that isn't allow-listed must never leak into state --
+    that would be an open redirect. Falls back to no return_to (FRONTEND_URL)."""
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com"]
+    r = client.get("/api/auth/login/google", headers={"Origin": "https://evil.example"})
+    assert r.status_code == 200
+    authorization_url = r.get_json()["authorization_url"]
+    assert _state_return_to(app, authorization_url) is None
+
+
+def test_login_google_explicit_return_to_wins_over_origin_header(client, app):
+    app.config["ALLOWED_ORIGINS"] = ["https://talo.cortexcraft.com", "http://localhost:8081"]
+    r = client.get(
+        "/api/auth/login/google?return_to=http://localhost:8081",
+        headers={"Origin": "https://talo.cortexcraft.com"},
+    )
+    assert r.status_code == 200
+    authorization_url = r.get_json()["authorization_url"]
+    assert _state_return_to(app, authorization_url) == "http://localhost:8081"
+
+
 def test_web_signin_redirects_to_return_to_with_token(client, app, monkeypatch):
     app.config["ALLOWED_ORIGINS"] = ["http://127.0.0.1:8081"]
     return_to = "http://127.0.0.1:8081/auth/callback"
     state = gauth.create_state({"flow": "signin", "cv": "verifier", "return_to": return_to})
-    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
         "expires_in": 3600, "scope": "openid email profile",
     })
@@ -109,7 +161,7 @@ def test_web_signin_redirects_to_return_to_with_token(client, app, monkeypatch):
 
 def test_signin_creates_user_and_session(client, app, monkeypatch):
     state = gauth.create_state({"flow": "signin", "cv": "verifier"})
-    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "id_token": "idtok", "refresh_token": "rt",
         "expires_in": 3600, "scope": "openid email profile",
     })
@@ -137,7 +189,7 @@ def test_connect_saves_encrypted_token(client, app, make_user, auth_headers, mon
     state = gauth.create_state({
         "flow": "connect", "user_id": str(user.id), "service": "calendar", "cv": "v",
     })
-    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "refresh_token": "rt-secret-xyz",
         "expires_in": 3600, "scope": " ".join(scopes),
     })
@@ -170,7 +222,7 @@ def test_connect_with_return_to_redirects_mobile_client(client, app, make_user, 
         "cv": "v",
         "return_to": return_to,
     })
-    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
         "access_token": "at", "refresh_token": "rt-secret-xyz",
         "expires_in": 3600, "scope": " ".join(scopes),
     })
@@ -248,7 +300,7 @@ def test_connect_rejects_session_mismatch(client, app, make_user, auth_headers, 
     state = gauth.create_state({
         "flow": "connect", "user_id": str(owner.id), "service": "calendar", "cv": "v",
     })
-    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv: {"access_token": "at", "scope": ""})
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {"access_token": "at", "scope": ""})
 
     # Attacker's session does not match the state's user_id.
     r = client.get(

@@ -96,6 +96,7 @@ def build_authorization_url(
     user_id: str | None = None,
     connect_scopes: list[str] | None = None,
     return_to: str | None = None,
+    redirect_uri: str | None = None,
 ) -> tuple[str, str]:
     """Return (authorization_url, state) for a sign-in or connect flow (PKCE S256).
 
@@ -109,6 +110,7 @@ def build_authorization_url(
         raise ValueError("A connect flow requires the user_id to attach the account to.")
 
     verifier, challenge = _pkce_pair()
+    redirect_uri = redirect_uri or current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"]
     if flow == FLOW_SIGNIN:
         scopes = list(SIGNIN_SCOPES)
     elif connect_scopes:
@@ -122,11 +124,12 @@ def build_authorization_url(
         "scopes": scopes,
         "cv": verifier,
         "return_to": return_to,
+        "redirect_uri": redirect_uri,
     })
     params = {
         "client_id": current_app.config["MICROSOFT_OAUTH_CLIENT_ID"],
         "response_type": "code",
-        "redirect_uri": current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
+        "redirect_uri": redirect_uri,
         "response_mode": "query",
         "scope": " ".join(scopes),
         "state": state,
@@ -136,7 +139,12 @@ def build_authorization_url(
     return f"{_AUTH_URI_TMPL.format(tenant=_tenant())}?{urlencode(params)}", state
 
 
-def exchange_code(code: str, code_verifier: str, scopes: list[str] | None = None) -> dict:
+def exchange_code(
+    code: str,
+    code_verifier: str,
+    scopes: list[str] | None = None,
+    redirect_uri: str | None = None,
+) -> dict:
     """Redeem an authorization code.
 
     ``scopes`` must be the scopes the code was actually issued for -- they are
@@ -151,7 +159,8 @@ def exchange_code(code: str, code_verifier: str, scopes: list[str] | None = None
             "code": code,
             "code_verifier": code_verifier,
             "grant_type": "authorization_code",
-            "redirect_uri": current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
+            # Microsoft requires the exact redirect_uri used to obtain the code.
+            "redirect_uri": redirect_uri or current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
             "scope": " ".join(scopes or _scopes()),
         },
         timeout=20,

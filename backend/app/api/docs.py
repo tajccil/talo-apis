@@ -27,7 +27,7 @@ _PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
 # Kept in step with their sources by test_openapi_docs.py, which imports the
 # real registries and fails if these drift.
 SERVICES = [
-    "gmail", "contacts", "calendar", "tasks", "meet", "maps", "weather",
+    "gmail", "contacts", "calendar", "tasks", "meet", "maps", "weather", "travel",
     "outlook_calendar", "outlook_mail", "outlook_contacts", "microsoft_todo",
     "onenote", "microsoft_teams",
 ]
@@ -59,7 +59,8 @@ _TAG_DESCRIPTIONS = {
     "connections": "Connect and revoke third-party accounts.",
     "docs": "This documentation and its OpenAPI spec.",
     "google_oauth": "Google OAuth redirect endpoints.",
-    "maps": "Directions, places search, and static maps.",
+    "location": "Live device-location tracking: the latest fix per user, powering travel planning.",
+    "maps": "Directions, places search, geocoding, nearby search, and static maps.",
     "memory": "Long-term user memory: stable facts the assistant remembers across conversations.",
     "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
     "system": "Health and diagnostics.",
@@ -456,6 +457,22 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "responses": {
             "200": {"description": "PNG image.", "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
             "502": {"description": "`static_map_failed` — upstream Google error."},
+        },
+    },
+    ("/api/location/ping", "post"): {
+        "requestBody": _body(
+            {
+                "lat": {"type": "number", "minimum": -90, "maximum": 90},
+                "lng": {"type": "number", "minimum": -180, "maximum": 180},
+                "accuracy": {"type": "number", "description": "GPS accuracy radius in metres."},
+                "timezone": {"type": "string", "description": "IANA tz, e.g. `Europe/London`."},
+                "captured_at": {"type": "string", "description": "ISO 8601 time the device took the fix."},
+            },
+            ["lat", "lng"],
+        ),
+        "responses": {
+            "200": {"description": "Location stored; returns the latest fix."},
+            "400": {"description": "`invalid_location` — coordinates missing or out of range."},
         },
     },
 }

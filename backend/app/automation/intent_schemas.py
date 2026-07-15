@@ -1009,6 +1009,22 @@ _SCHEMAS: list[IntentSchema] = [
         fields=[Field("location", "Which city or place should I forecast?", "text", "Bengaluru")],
         requirements=[Requirement("location", ("location",), "Which city or place should I forecast?", "text", "Bengaluru")],
     ),
+    IntentSchema(
+        # A composite trip plan. No hard requirements: the destination falls back
+        # to the user's next calendar event with a location, and the origin to
+        # their live location (resolve_here), so "when should I leave?" runs
+        # straight away. The connector surfaces a friendly ask if it truly can't
+        # find a destination or an origin.
+        intent="plan_trip", tool="travel_plan_trip", mode="read",
+        fields=[
+            Field("destination", "Where would you like to go?", "text", "the office"),
+            Field("origin", "Where are you starting from?", "text", "here"),
+            Field("arrive_by", "By when do you need to arrive?", "text", "3:00 PM"),
+            Field("travel_mode", "How are you travelling?", "text", "DRIVE"),
+            Field("timezone", "Timezone", "text", ""),
+        ],
+        requirements=[],
+    ),
 ]
 
 # Microsoft twins of the Google intents. The intent/slots are identical to the

@@ -8,6 +8,7 @@ We never access a user's private Maps history or location/timeline data.
 """
 from __future__ import annotations
 
+import math
 from urllib.parse import urlencode
 
 import requests
@@ -51,6 +52,17 @@ def _humanize_duration(value) -> str | None:
 _TRAFFIC_MODES = {"DRIVE", "TWO_WHEELER"}
 
 
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in km — a cheap 'as the crow flies' estimate for
+    ranking/displaying nearby results without a second Routes call."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return round(r * 2 * math.asin(math.sqrt(a)), 2)
+
+
 class MapsConnector(GoogleConnector):
     key = "maps"
     label = "Google Maps / Places / Routes"
@@ -78,6 +90,21 @@ class MapsConnector(GoogleConnector):
          "description": "Turn coordinates into a readable street address / place name. Use "
                         "this to answer 'where am I' from the user's current location.",
          "params": {"location": "'lat,lng'"}},
+        {"name": "geocode", "mode": READ,
+         "description": "Turn an address or place name into coordinates ('lat,lng'). The "
+                        "forward of reverse_geocode; use it to pin a destination before "
+                        "routing or fetching weather for it.",
+         "params": {"address": "address or place name"}},
+        {"name": "nearby", "mode": READ,
+         "description": "Find places of a given kind near a location, nearest first "
+                        "(e.g. 'hospital', 'coffee', 'fuel', 'parking'). Each result carries "
+                        "distance, rating and whether it is open now. Use this for "
+                        "'find nearby X' / 'X near me'.",
+         "params": {"query": "what to find, e.g. 'hospital'",
+                    "location": "'lat,lng' to search around",
+                    "radius": "optional int metres (default 5000)",
+                    "open_now": "optional bool - only places open right now",
+                    "max_results": "int <= 10"}},
     ]
 
     # Maps does not use OAuth -- override the OAuth-based behaviors.
@@ -142,7 +169,15 @@ class MapsConnector(GoogleConnector):
             "location": p.get("location"),
             "rating": p.get("rating"),
         } for p in resp.json().get("places", [])]
-        return {"query": query, "places": places, "count": len(places)}
+        if places:
+            top = places[0]
+            summary = (f"I found {len(places)} place{'s' if len(places) != 1 else ''} for "
+                       f"'{query}'. The top result is {top['name']}"
+                       f"{f' ({top['address']})' if top.get('address') else ''}.")
+        else:
+            summary = (f"I couldn't find any places for '{query}'. "
+                       "Make sure the Places API is enabled for the server's Google Maps key.")
+        return {"query": query, "places": places, "count": len(places), "summary": summary}
 
     def read_place_details(self, params: dict) -> dict:
         place_id = params.get("place_id")
@@ -205,7 +240,11 @@ class MapsConnector(GoogleConnector):
         routes = resp.json().get("routes", [])
         if not routes:
             return {"origin": origin, "destination": destination,
-                    "intermediates": intermediates, "routes": [], "count": 0}
+                    "intermediates": intermediates, "routes": [], "count": 0,
+                    "found": False,
+                    "summary": f"I couldn't find a route to {destination}. "
+                               "Double-check the place name — and make sure the Routes and "
+                               "Geocoding APIs are enabled for the server's Google Maps key."}
         route = routes[0]
         polyline = (route.get("polyline") or {}).get("encodedPolyline")
         meters = route.get("distanceMeters")
@@ -228,6 +267,18 @@ class MapsConnector(GoogleConnector):
         # A server-proxied static map URL (no key exposed to the browser).
         if polyline:
             result["static_map_path"] = "/api/maps/static-map?" + urlencode({"polyline": polyline})
+        result["found"] = True
+        # A ready-to-display sentence so any client shows plain English, not JSON.
+        dur = result["duration_text"]
+        km = result["distance_km"]
+        pieces = []
+        if dur:
+            pieces.append(f"about {dur}")
+        if km:
+            pieces.append(f"{km} km")
+        detail = " (" + ", ".join(pieces) + ")" if pieces else ""
+        traffic = " with current traffic" if traffic_aware else ""
+        result["summary"] = f"{destination} is {dur or 'a short trip'} away{detail}{traffic}."
         return result
 
     def read_reverse_geocode(self, params: dict) -> dict:
@@ -254,14 +305,129 @@ class MapsConnector(GoogleConnector):
             )
         results = data.get("results", [])
         if not results:
-            return {"location": location, "address": None, "found": False}
+            return {"location": location, "address": None, "found": False,
+                    "summary": "I couldn't find an address for that location."}
         best = results[0]
+        address = best.get("formatted_address")
         return {
             "location": location,
-            "address": best.get("formatted_address"),
+            "address": address,
             "place_id": best.get("place_id"),
             "found": True,
+            "summary": f"You're near {address}." if address else "I found your location.",
         }
+
+    def read_geocode(self, params: dict) -> dict:
+        address = params.get("address") or params.get("query")
+        if not address:
+            raise IntegrationError("'address' is required.")
+        resp = requests.get(
+            GEOCODE_URL,
+            params={"address": address, "key": self._api_key()},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        # Geocoding returns HTTP 200 even on failure; the real outcome is in
+        # ``status`` (same gotcha as reverse_geocode).
+        status = data.get("status")
+        if status not in ("OK", "ZERO_RESULTS"):
+            raise UpstreamServiceError(
+                f"Geocoding failed ({status}): "
+                f"{data.get('error_message') or 'see Google Cloud Console.'}",
+                provider=self.provider, service=self.service_key,
+            )
+        results = data.get("results", [])
+        if not results:
+            return {"query": address, "found": False, "location": None}
+        best = results[0]
+        loc = (best.get("geometry") or {}).get("location") or {}
+        lat, lng = loc.get("lat"), loc.get("lng")
+        return {
+            "query": address,
+            "found": True,
+            "formatted_address": best.get("formatted_address"),
+            "place_id": best.get("place_id"),
+            "lat": lat,
+            "lng": lng,
+            "location": f"{lat},{lng}" if lat is not None and lng is not None else None,
+        }
+
+    def read_nearby(self, params: dict) -> dict:
+        query = params.get("query") or params.get("keyword") or params.get("type")
+        location = params.get("location")
+        if not query:
+            raise IntegrationError("'query' is required (what to look for, e.g. 'hospital').")
+        if not location:
+            raise IntegrationError("'location' ('lat,lng') is required.")
+        try:
+            lat_s, lng_s = str(location).split(",")
+            lat, lng = float(lat_s), float(lng_s)
+        except (ValueError, AttributeError):
+            raise IntegrationError("'location' must be 'lat,lng'.")
+
+        radius = float(params.get("radius") or 5000)
+        max_results = min(int(params.get("max_results", 5) or 5), 10)
+        open_now = bool(params.get("open_now"))
+
+        body: dict = {
+            "textQuery": query,
+            "maxResultCount": max_results,
+            # Nearest-first is what "nearby" means; DISTANCE ranking needs a bias.
+            "rankPreference": "DISTANCE",
+            "locationBias": {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": radius}},
+        }
+        if open_now:
+            body["openNow"] = True
+
+        resp = requests.post(
+            PLACES_SEARCH_URL,
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": self._api_key(),
+                "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,"
+                                    "places.location,places.rating,places.userRatingCount,"
+                                    "places.regularOpeningHours.openNow",
+            },
+            json=body,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        places = []
+        for p in resp.json().get("places", []):
+            ploc = p.get("location") or {}
+            plat, plng = ploc.get("latitude"), ploc.get("longitude")
+            distance_km = (
+                _haversine_km(lat, lng, plat, plng)
+                if plat is not None and plng is not None else None
+            )
+            places.append({
+                "place_id": p.get("id"),
+                "name": (p.get("displayName") or {}).get("text"),
+                "address": p.get("formattedAddress"),
+                "location": ploc,
+                "rating": p.get("rating"),
+                "rating_count": p.get("userRatingCount"),
+                "open_now": (p.get("regularOpeningHours") or {}).get("openNow"),
+                "distance_km": distance_km,
+            })
+        # Google already ranks by distance, but sort defensively so the nearest
+        # is always first even if a result lacked coordinates.
+        places.sort(key=lambda x: (x["distance_km"] is None, x["distance_km"] or 0))
+        if places:
+            top = places[0]
+            dist = f" ({top['distance_km']} km away)" if top.get("distance_km") is not None else ""
+            openness = ""
+            if top.get("open_now") is True:
+                openness = ", open now"
+            elif top.get("open_now") is False:
+                openness = ", currently closed"
+            summary = (f"I found {len(places)} {query} nearby. "
+                       f"The closest is {top['name']}{dist}{openness}.")
+        else:
+            summary = f"I couldn't find any {query} near you."
+        return {"query": query, "location": location, "places": places,
+                "count": len(places), "summary": summary}
 
     def read_distance_matrix(self, params: dict) -> dict:
         origins = params.get("origins") or []
@@ -298,4 +464,13 @@ class MapsConnector(GoogleConnector):
                 "duration_text": _humanize_duration(cell.get("duration")),
                 "condition": cell.get("condition"),
             })
-        return {"origins": origins, "destinations": destinations, "cells": cells, "count": len(cells)}
+        summary = None
+        if cells:
+            first = cells[0]
+            if first.get("duration_text") or first.get("distance_km") is not None:
+                bits = [b for b in (first.get("duration_text"),
+                                    f"{first['distance_km']} km" if first.get("distance_km") is not None else None) if b]
+                summary = (f"{first.get('origin')} → {first.get('destination')}: "
+                           + ", ".join(bits) + ".") if bits else None
+        return {"origins": origins, "destinations": destinations, "cells": cells,
+                "count": len(cells), "summary": summary}

@@ -107,6 +107,19 @@ SERVICES: dict[str, ServiceDefinition] = {
         notes="Reuses the same GOOGLE_MAPS_API_KEY; enable the Weather API in the Cloud project.",
         api_key_env="GOOGLE_MAPS_API_KEY",
     ),
+    "travel": ServiceDefinition(
+        key="travel",
+        label="Travel planner",
+        provider=GOOGLE,
+        description="Calendar-aware travel planning: live location + route + traffic + weather "
+                    "into a 'leave by' recommendation. Read-only; uses a server API key.",
+        requires_oauth=False,
+        scopes=[],
+        google_apis=["Routes API", "Places API (New)", "Geocoding API", "Weather API"],
+        notes="Composite of Maps + Weather + Calendar; reuses GOOGLE_MAPS_API_KEY. "
+              "Calendar anchoring works when Google/Outlook Calendar is connected.",
+        api_key_env="GOOGLE_MAPS_API_KEY",
+    ),
     "outlook_calendar": ServiceDefinition(
         key="outlook_calendar",
         label="Outlook Calendar",

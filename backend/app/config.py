@@ -144,6 +144,17 @@ class Config:
     # HIBP breach check on signup/reset; disabled in tests for determinism.
     PASSWORD_BREACH_CHECK_ENABLED = _bool("PASSWORD_BREACH_CHECK_ENABLED", True)
 
+    # --- Transactional email (password reset) ---
+    # Any standard SMTP relay works (SES, SendGrid, Mailgun, Gmail SMTP, ...).
+    # Leave SMTP_HOST unset to keep the local-dev fallback: the reset link is
+    # just logged instead of emailed.
+    SMTP_HOST = os.getenv("SMTP_HOST", "")
+    SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
+    SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "no-reply@talo.app")
+    SMTP_USE_TLS = _bool("SMTP_USE_TLS", True)
+
     # --- Rate limiting ---
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
     # Auth endpoints: 5 req/min/IP per NFR (US-E1-API-2). Env-overridable if the

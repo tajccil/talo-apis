@@ -42,14 +42,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function loginWithGoogle() {
-    const data = await api.get<{ authorization_url: string }>("/api/auth/login/google");
+    const returnTo = encodeURIComponent(window.location.origin);
+    const data = await api.get<{ authorization_url: string }>(
+      `/api/auth/login/google?return_to=${returnTo}`
+    );
     return data.authorization_url;
   }
 
   // Note the path: /api/auth/login/microsoft *connects a calendar* to an existing
   // session. Signing in is /api/auth/signin/microsoft.
   async function loginWithMicrosoft() {
-    const data = await api.get<{ authorization_url: string }>("/api/auth/signin/microsoft");
+    const returnTo = encodeURIComponent(window.location.origin);
+    const data = await api.get<{ authorization_url: string }>(
+      `/api/auth/signin/microsoft?return_to=${returnTo}`
+    );
     return data.authorization_url;
   }
 

@@ -92,11 +92,13 @@ def test_daily_brief_response_envelope_has_null_placeholders(client, make_user, 
                         lambda user, start, end: [])
     r = client.get("/api/brief/daily", headers=auth_headers(make_user()))
     body = r.get_json()
-    # The stable contract native builds against before US-E3-API-2/-3 land.
+    # The stable envelope native builds against.
     assert set(body) == {"date", "events", "weather", "travel", "greeting", "suggestions"}
+    # With no live location and no calendar, weather/travel can't be computed and
+    # stay null — but the greeting is always present for today's brief.
     assert body["weather"] is None
     assert body["travel"] is None
-    assert body["greeting"] is None
+    assert isinstance(body["greeting"], str) and body["greeting"]
     assert body["suggestions"] == []
 
 
@@ -158,3 +160,45 @@ def test_service_is_pure_and_context_free(app, make_user, monkeypatch):
     out = brief_service.get_daily_brief(make_user(), date="2026-07-11", tz_name="UTC")
     assert out["date"] == "2026-07-11"
     assert out["events"] == []
+
+
+# --- Phase 3: enrichment (weather + travel + greeting) ----------------------
+def test_brief_enriches_today_with_weather_and_travel(app, make_user, auth_headers, client, monkeypatch):
+    """When it's today and the user has a live location + an event with a venue,
+    the brief fills weather, travel (leave-by) and suggestions."""
+    from datetime import datetime, timezone
+    from app.services import location_service
+    from app.integrations.google.weather_connector import WeatherConnector
+    from app.travel import travel_planner
+
+    app.config["DEFAULT_TIMEZONE"] = "UTC"
+    user = make_user()
+
+    # A stored live location (origin for the plan). Skip reverse-geocode HTTP.
+    monkeypatch.setattr("app.integrations.google.maps_connector.MapsConnector.execute_read_action",
+                        lambda self, a, p: {"status": "ok"})
+    location_service.save_location(user, {"lat": 19.0, "lng": 72.8})
+
+    # An event later TODAY with a location.
+    now = datetime.now(timezone.utc)
+    later = now.replace(microsecond=0) + timedelta(hours=3)
+    monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
+                        lambda u, start, end: [_event("Board meeting", _iso(later), location="HQ Tower")])
+
+    # Mock weather + the composed plan so no real HTTP happens.
+    monkeypatch.setattr(WeatherConnector, "execute_read_action",
+                        lambda self, a, p: {"condition": "Light rain",
+                                            "precipitation_chance_percent": 65, "summary": "Rainy."})
+    monkeypatch.setattr(travel_planner, "plan_travel",
+                        lambda u, params, now=None, tzinfo=None: {
+                            "destination": "HQ Tower", "leave_by": later.isoformat(),
+                            "summary": "Leave by 2:10 PM to arrive comfortably.",
+                            "suggestions": ["Traffic is heavier than usual on this route right now."]})
+
+    r = client.get("/api/brief/daily", headers=auth_headers(user))
+    body = r.get_json()
+    assert body["greeting"] and isinstance(body["greeting"], str)
+    assert body["weather"]["condition"] == "Light rain"
+    assert body["travel"]["destination"] == "HQ Tower"
+    assert any("Leave by 2:10 PM" in s for s in body["suggestions"])
+    assert any("Traffic" in s for s in body["suggestions"])

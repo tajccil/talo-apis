@@ -25,7 +25,8 @@ export default function ConnectionCard({ conn, onChange }: { conn: Connection; o
     setBusy(true);
     try {
       const data = await api.post<{ requires_oauth: boolean; authorization_url?: string }>(
-        `/api/connections/${conn.service}/connect`
+        `/api/connections/${conn.service}/connect`,
+        { return_to: window.location.origin }
       );
       if (data.authorization_url) {
         window.location.href = data.authorization_url; // incremental consent

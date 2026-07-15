@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth/useAuth";
 import ConnectionCard, { Connection } from "../components/ConnectionCard";
+import LiveLocationBadge from "../components/LiveLocationBadge";
 
 export default function Dashboard() {
   const { user, logout } = useAuth();
@@ -33,6 +34,8 @@ export default function Dashboard() {
         <div className="wrap row spread">
           <div className="brand">Google Automation Hub</div>
           <div className="row">
+            <LiveLocationBadge />
+            <Link className="navlink" to="/explorer">API Explorer</Link>
             <Link className="navlink" to="/automation">Automation</Link>
             {user?.avatar_url && <img className="avatar" src={user.avatar_url} alt="" />}
             <span className="muted email hide-sm">{user?.email}</span>

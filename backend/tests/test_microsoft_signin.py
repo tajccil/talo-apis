@@ -90,7 +90,7 @@ def test_callback_creates_a_user_and_issues_a_session(client, app, monkeypatch):
     _configure_ms(app)
     monkeypatch.setattr(
         ms_auth, "exchange_code",
-        lambda code, cv, scopes=None: _tokens(oid="ms-oid-1", email="new@outlook.com", name="Ada"),
+        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-1", email="new@outlook.com", name="Ada"),
     )
 
     response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
@@ -107,7 +107,7 @@ def test_callback_creates_a_user_and_issues_a_session(client, app, monkeypatch):
 def test_signin_sets_the_session_cookie(client, app, monkeypatch):
     _configure_ms(app)
     monkeypatch.setattr(ms_auth, "exchange_code",
-                        lambda code, cv, scopes=None: _tokens(oid="ms-oid-1", email="c@outlook.com"))
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-1", email="c@outlook.com"))
 
     response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
     cookie_name = app.config["SESSION_COOKIE_NAME"]
@@ -118,7 +118,7 @@ def test_signin_does_not_create_a_connected_account(client, app, monkeypatch):
     """Sign-in grants no calendar access, so nothing should be stored to call Graph with."""
     _configure_ms(app)
     monkeypatch.setattr(ms_auth, "exchange_code",
-                        lambda code, cv, scopes=None: _tokens(oid="ms-oid-1", email="d@outlook.com"))
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-1", email="d@outlook.com"))
 
     client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
     assert ConnectedAccount.objects(provider="microsoft").count() == 0
@@ -127,7 +127,7 @@ def test_signin_does_not_create_a_connected_account(client, app, monkeypatch):
 def test_signing_in_twice_reuses_the_same_user(client, app, monkeypatch):
     _configure_ms(app)
     monkeypatch.setattr(ms_auth, "exchange_code",
-                        lambda code, cv, scopes=None: _tokens(oid="ms-oid-1", email="e@outlook.com"))
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-1", email="e@outlook.com"))
 
     for _ in range(2):
         client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
@@ -139,7 +139,7 @@ def test_signin_links_to_an_existing_account_with_the_same_email(client, app, mo
     existing = User(google_subject_id="g-sub", email="same@example.com", display_name="Ada").save()
     _configure_ms(app)
     monkeypatch.setattr(ms_auth, "exchange_code",
-                        lambda code, cv, scopes=None: _tokens(oid="ms-oid-9", email="same@example.com"))
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-9", email="same@example.com"))
 
     client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
 
@@ -153,7 +153,7 @@ def test_signin_falls_back_to_preferred_username_for_work_accounts(client, app, 
     _configure_ms(app)
     monkeypatch.setattr(
         ms_auth, "exchange_code",
-        lambda code, cv, scopes=None: _tokens(oid="ms-oid-2", preferred_username="ada@corp.com"),
+        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-2", preferred_username="ada@corp.com"),
     )
     client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
     assert User.objects(microsoft_subject_id="ms-oid-2").first().email == "ada@corp.com"
@@ -162,14 +162,14 @@ def test_signin_falls_back_to_preferred_username_for_work_accounts(client, app, 
 def test_signin_synthesises_an_email_when_microsoft_sends_none(client, app, monkeypatch):
     """`email` is required and unique; a missing one must not break the save."""
     _configure_ms(app)
-    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None: _tokens(oid="ms-oid-3"))
+    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-3"))
     client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
     assert User.objects(microsoft_subject_id="ms-oid-3").first().email == "ms-oid-3@microsoft.local"
 
 
 def test_signin_without_an_id_token_fails_cleanly(client, app, monkeypatch):
     _configure_ms(app)
-    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None: {"access_token": "at"})
+    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: {"access_token": "at"})
 
     response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={_signin_state(app)}")
     assert response.status_code == 302
@@ -181,7 +181,7 @@ def test_failed_token_exchange_reports_auth_error_not_connect_error(client, app,
     """The error param must match the flow the user actually started."""
     _configure_ms(app)
 
-    def boom(code, cv, scopes=None):
+    def boom(code, cv, scopes=None, redirect_uri=None):
         raise RuntimeError("upstream down")
 
     monkeypatch.setattr(ms_auth, "exchange_code", boom)
@@ -194,7 +194,7 @@ def test_signin_honours_an_allowed_return_to_and_passes_the_token(client, app, m
     _configure_ms(app)
     allowed = app.config["ALLOWED_ORIGINS"][0]
     monkeypatch.setattr(ms_auth, "exchange_code",
-                        lambda code, cv, scopes=None: _tokens(oid="ms-oid-4", email="f@outlook.com"))
+                        lambda code, cv, scopes=None, redirect_uri=None: _tokens(oid="ms-oid-4", email="f@outlook.com"))
 
     state = _signin_state(app, return_to=f"{allowed}/done")
     response = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
@@ -220,7 +220,7 @@ def test_signin_redeems_the_code_with_only_the_scopes_it_consented_to(client, ap
     _configure_ms(app)
     seen = {}
 
-    def capture(code, cv, scopes=None):
+    def capture(code, cv, scopes=None, redirect_uri=None):
         seen["scopes"] = scopes
         return _tokens(oid="ms-oid-5", email="g@outlook.com")
 
@@ -237,7 +237,7 @@ def test_connect_redeems_the_code_with_the_calendar_scopes(client, app, make_use
     user = make_user()
     seen = {}
 
-    def capture(code, cv, scopes=None):
+    def capture(code, cv, scopes=None, redirect_uri=None):
         seen["scopes"] = scopes
         return _tokens(oid="ms-oid-6", email="h@outlook.com")
 
@@ -259,7 +259,7 @@ def test_signin_state_without_scopes_falls_back_to_signin_scopes(client, app, mo
     _configure_ms(app)
     seen = {}
 
-    def capture(code, cv, scopes=None):
+    def capture(code, cv, scopes=None, redirect_uri=None):
         seen["scopes"] = scopes
         return _tokens(oid="ms-oid-7", email="i@outlook.com")
 

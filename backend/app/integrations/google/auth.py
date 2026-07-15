@@ -76,8 +76,10 @@ def build_authorization_url(
     service: str | None = None,
     login_hint: str | None = None,
     return_to: str | None = None,
+    redirect_uri: str | None = None,
 ) -> tuple[str, str]:
     verifier, challenge = _pkce_pair()
+    redirect_uri = redirect_uri or current_app.config["GOOGLE_OAUTH_REDIRECT_URI"]
     state = create_state({
         "flow": flow,
         "scopes": scopes,
@@ -85,10 +87,11 @@ def build_authorization_url(
         "service": service,
         "cv": verifier,
         "return_to": return_to,
+        "redirect_uri": redirect_uri,
     })
     params = {
         "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
-        "redirect_uri": current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
+        "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": " ".join(scopes),
         "state": state,
@@ -103,7 +106,7 @@ def build_authorization_url(
     return f"{AUTH_URI}?{urlencode(params)}", state
 
 
-def exchange_code(code: str, code_verifier: str) -> dict:
+def exchange_code(code: str, code_verifier: str, redirect_uri: str | None = None) -> dict:
     resp = requests.post(
         TOKEN_URI,
         data={
@@ -112,7 +115,8 @@ def exchange_code(code: str, code_verifier: str) -> dict:
             "code": code,
             "code_verifier": code_verifier,
             "grant_type": "authorization_code",
-            "redirect_uri": current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
+            # Google requires the exact redirect_uri used to obtain the code.
+            "redirect_uri": redirect_uri or current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
         },
         timeout=20,
     )

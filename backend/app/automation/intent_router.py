@@ -55,8 +55,13 @@ _RULES = [
     (("which", "calendars"), "calendar_list_calendars"),
     (("list", "calendars"), "calendar_list_calendars"),
     (("schedule", "meeting"), "meet_create_meeting"),
-    (("meeting",), "meet_create_meeting"),
-    (("meet",), "meet_create_meeting"),
+    # "meeting"/"meet" create a meeting — UNLESS the message is about travelling
+    # to one ("leave for my meeting", "reach before the meeting", "commute").
+    # Those trip cues let it fall through to the travel_plan_trip rules below.
+    (("meeting",), "meet_create_meeting",
+     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long")),
+    (("meet",), "meet_create_meeting",
+     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long")),
     (("create", "event"), "calendar_create_event"),
     (("add", "event"), "calendar_create_event"),
     (("new", "event"), "calendar_create_event"),
@@ -122,6 +127,25 @@ _RULES = [
     (("forecast",), "weather_forecast"),
     (("weather",), "weather_current"),
     (("temperature",), "weather_current"),
+    # Trip planning (route + traffic + weather + leave-by) must beat the plain
+    # directions/place-search rules below: "take me to the office" is a plan,
+    # not a bare A→B distance lookup. Kept to specific trip phrasings so it
+    # doesn't steal "directions from A to B" or "how far is X".
+    (("take", "me", "to"), "travel_plan_trip"),
+    (("navigate",), "travel_plan_trip"),
+    (("commute",), "travel_plan_trip"),
+    (("should", "i", "leave"), "travel_plan_trip"),
+    (("when", "to", "leave"), "travel_plan_trip"),
+    (("time", "to", "leave"), "travel_plan_trip"),
+    (("leave", "for"), "travel_plan_trip"),
+    (("plan", "travel"), "travel_plan_trip"),
+    (("plan", "my", "trip"), "travel_plan_trip"),
+    (("plan", "my", "day"), "travel_plan_trip"),
+    (("reach", "before"), "travel_plan_trip"),
+    (("reach", "on", "time"), "travel_plan_trip"),
+    (("can", "i", "reach"), "travel_plan_trip"),
+    (("get", "there"), "travel_plan_trip"),
+    (("how", "long", "to"), "travel_plan_trip"),
     (("nearby",), "maps_search_places"),
     (("near", "me"), "maps_search_places"),
     (("places",), "maps_search_places"),
@@ -158,6 +182,19 @@ def _extract_params(tool: str, text: str) -> dict:
         if m:
             params["origin"] = m.group(1).strip()
             params["destination"] = m.group(2).strip()
+    elif tool == "travel_plan_trip":
+        # Pull the destination out of "take me to X" / "navigate to X" /
+        # "leave for X" / "how long to X". Origin defaults to the user's live
+        # location downstream, so we only extract the destination here.
+        m = re.search(
+            r"(?:take me to|navigate to|navigate|go to|drive to|get to|"
+            r"leave for|directions to|how long to|way to)\s+(.+)",
+            text, re.I,
+        )
+        if m:
+            dest = _clean_location(m.group(1))
+            if dest:
+                params["destination"] = dest
     elif tool in ("weather_current", "weather_forecast"):
         m = re.search(r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)", text, re.I)
         if m:

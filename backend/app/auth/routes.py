@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from flask import Blueprint, current_app, g, jsonify, redirect, request
 
 from app.auth import apple_auth, password_service
-from app.auth.client_redirect import origin_allowed, redirect_to_client
+from app.auth.client_redirect import origin_allowed, redirect_to_client, resolve_return_to
 from app.auth.session import (
     clear_session_cookie,
     get_current_user,
@@ -223,7 +223,7 @@ def login_google():
     url, _ = gauth.build_authorization_url(
         flow=gauth.FLOW_SIGNIN,
         scopes=scope_registry.SIGNIN_SCOPES,
-        return_to=return_to,
+        return_to=resolve_return_to(return_to),
     )
     return jsonify({"authorization_url": url})
 
@@ -264,7 +264,7 @@ def oauth_callback():
         return _frontend_redirect("/", auth_error="invalid_state")
 
     try:
-        tokens = gauth.exchange_code(code, state["cv"])
+        tokens = gauth.exchange_code(code, state["cv"], redirect_uri=state.get("redirect_uri"))
     except Exception:
         return _frontend_redirect("/", auth_error="token_exchange_failed")
 
@@ -432,7 +432,7 @@ def login_microsoft():
     url, _ = msauth.build_authorization_url(
         flow=msauth.FLOW_CONNECT,
         user_id=str(g.current_user.id),
-        return_to=return_to,
+        return_to=resolve_return_to(return_to),
     )
     return jsonify({"authorization_url": url})
 
@@ -454,7 +454,10 @@ def signin_microsoft():
         return jsonify({"error": "invalid_return_to",
                         "message": "return_to origin is not allowed."}), 400
 
-    url, _ = msauth.build_authorization_url(flow=msauth.FLOW_SIGNIN, return_to=return_to)
+    url, _ = msauth.build_authorization_url(
+        flow=msauth.FLOW_SIGNIN,
+        return_to=resolve_return_to(return_to),
+    )
     return jsonify({"authorization_url": url})
 
 
@@ -552,7 +555,9 @@ def microsoft_oauth_callback():
     # minted before scopes were recorded fall back on the flow, not on _scopes().
     scopes = state.get("scopes") or (msauth.SIGNIN_SCOPES if is_signin else None)
     try:
-        tokens = msauth.exchange_code(code, state["cv"], scopes=scopes)
+        tokens = msauth.exchange_code(
+            code, state["cv"], scopes=scopes, redirect_uri=state.get("redirect_uri")
+        )
     except Exception:
         return _frontend_redirect("/", **{error_key: "token_exchange_failed"})
 

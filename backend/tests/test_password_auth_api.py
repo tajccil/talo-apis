@@ -1,4 +1,5 @@
 """Email/password registration, login, lockout, and reset (US-E1-API-1)."""
+import smtplib
 from datetime import timedelta
 
 from app.auth import password_service
@@ -139,6 +140,165 @@ def test_forgot_password_always_ok_no_enumeration(client):
     assert r_known.get_json()["ok"] is True and r_unknown.get_json()["ok"] is True
     # A reset token was minted only for the real account.
     assert User.objects(email="known@example.com").first().password_reset_token_hash is not None
+
+
+def test_send_password_reset_email_logs_when_smtp_not_configured(app, make_user, caplog):
+    """Local-dev fallback: no SMTP_HOST configured -> link is logged, not emailed."""
+    user = make_user(email="nosmtp@example.com")
+    with caplog.at_level("INFO"):
+        password_service.send_password_reset_email(user, "http://localhost/reset?token=abc")
+    assert any("Password reset link for nosmtp@example.com" in r.message for r in caplog.records)
+
+
+def test_send_password_reset_email_sends_via_smtp_when_configured(app, make_user, monkeypatch):
+    user = make_user(email="smtp@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=10):
+            sent["host"], sent["port"] = host, port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def starttls(self):
+            sent["starttls"] = True
+
+        def login(self, username, password):
+            sent["login"] = (username, password)
+
+        def send_message(self, message):
+            sent["message"] = message
+
+    monkeypatch.setattr(password_service.smtplib, "SMTP", FakeSMTP)
+    password_service.send_password_reset_email(user, "http://localhost/reset?token=xyz")
+
+    assert sent["host"] == "smtp.example.test"
+    assert sent["message"]["To"] == "smtp@example.com"
+    assert "xyz" in sent["message"].get_content()
+
+
+def test_send_password_reset_email_falls_back_on_smtp_failure(app, make_user, monkeypatch, caplog):
+    """A dead/unreachable SMTP relay must fail open, same as the HIBP check."""
+    user = make_user(email="brokensmtp@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+
+    class FailingSMTP:
+        def __init__(self, *a, **kw):
+            raise OSError("connection refused")
+
+    monkeypatch.setattr(password_service.smtplib, "SMTP", FailingSMTP)
+    with caplog.at_level("INFO"):
+        password_service.send_password_reset_email(user, "http://localhost/reset?token=fallback")
+    assert any("Password reset link for brokensmtp@example.com" in r.message for r in caplog.records)
+
+
+class _RecordingSMTP:
+    """Shared fake for the SMTP edge-case tests below; records every call made on it."""
+
+    calls = None  # class-level dict the test assigns before use
+
+    def __init__(self, host, port, timeout=10):
+        self.calls["host"], self.calls["port"] = host, port
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def starttls(self):
+        self.calls["starttls"] = True
+
+    def login(self, username, password):
+        self.calls["login"] = (username, password)
+
+    def send_message(self, message):
+        self.calls["message"] = message
+
+
+def test_send_password_reset_email_skips_starttls_when_tls_disabled(app, make_user, monkeypatch):
+    user = make_user(email="notls@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+    app.config["SMTP_USE_TLS"] = False
+    calls = {}
+    _RecordingSMTP.calls = calls
+    monkeypatch.setattr(password_service.smtplib, "SMTP", _RecordingSMTP)
+
+    password_service.send_password_reset_email(user, "http://localhost/reset?token=notls")
+
+    assert "starttls" not in calls
+    assert calls["message"]["To"] == "notls@example.com"
+
+
+def test_send_password_reset_email_logs_in_with_credentials_when_configured(app, make_user, monkeypatch):
+    user = make_user(email="withcreds@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+    app.config["SMTP_USERNAME"] = "smtp-user"
+    app.config["SMTP_PASSWORD"] = "smtp-pass"
+    calls = {}
+    _RecordingSMTP.calls = calls
+    monkeypatch.setattr(password_service.smtplib, "SMTP", _RecordingSMTP)
+
+    password_service.send_password_reset_email(user, "http://localhost/reset?token=creds")
+
+    assert calls["login"] == ("smtp-user", "smtp-pass")
+
+
+def test_send_password_reset_email_skips_login_without_credentials(app, make_user, monkeypatch):
+    """Default config has no SMTP_USERNAME/PASSWORD -- login must not be attempted."""
+    user = make_user(email="nocreds@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+    assert not app.config.get("SMTP_USERNAME")
+    assert not app.config.get("SMTP_PASSWORD")
+    calls = {}
+    _RecordingSMTP.calls = calls
+    monkeypatch.setattr(password_service.smtplib, "SMTP", _RecordingSMTP)
+
+    password_service.send_password_reset_email(user, "http://localhost/reset?token=nocreds")
+
+    assert "login" not in calls
+    assert "message" in calls  # send still happens
+
+
+def test_send_password_reset_email_falls_back_when_send_fails(app, make_user, monkeypatch, caplog):
+    """Connection succeeds but the actual send rejects (e.g. bad recipient) -- must still fail open."""
+    user = make_user(email="sendfails@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+
+    class SendFailsSMTP(_RecordingSMTP):
+        def send_message(self, message):
+            raise smtplib.SMTPRecipientsRefused({user.email: (550, b"mailbox unavailable")})
+
+    _RecordingSMTP.calls = {}
+    monkeypatch.setattr(password_service.smtplib, "SMTP", SendFailsSMTP)
+
+    with caplog.at_level("INFO"):
+        password_service.send_password_reset_email(user, "http://localhost/reset?token=sendfail")
+    assert any("Password reset link for sendfails@example.com" in r.message for r in caplog.records)
+
+
+def test_send_password_reset_email_falls_back_on_auth_failure(app, make_user, monkeypatch, caplog):
+    """Wrong SMTP credentials -- SMTPAuthenticationError must also fail open."""
+    user = make_user(email="badauth@example.com")
+    app.config["SMTP_HOST"] = "smtp.example.test"
+    app.config["SMTP_USERNAME"] = "smtp-user"
+    app.config["SMTP_PASSWORD"] = "wrong-pass"
+
+    class BadAuthSMTP(_RecordingSMTP):
+        def login(self, username, password):
+            raise smtplib.SMTPAuthenticationError(535, b"authentication failed")
+
+    _RecordingSMTP.calls = {}
+    monkeypatch.setattr(password_service.smtplib, "SMTP", BadAuthSMTP)
+
+    with caplog.at_level("INFO"):
+        password_service.send_password_reset_email(user, "http://localhost/reset?token=badauth")
+    assert any("Password reset link for badauth@example.com" in r.message for r in caplog.records)
 
 
 def test_password_auth_rate_limited():

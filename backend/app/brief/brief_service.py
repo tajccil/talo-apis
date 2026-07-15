@@ -84,14 +84,93 @@ def get_daily_brief(user, date=None, tz_name: str | None = None) -> dict:
     # ("events sorted by start_time") holds regardless of the source.
     todays.sort(key=lambda e: e.get("start_time") or "")
 
-    return {
+    brief = {
         "date": target.isoformat(),
         "events": todays,
-        # Additive placeholders — locked now so native builds against the final
-        # shape. US-E3-API-2 fills weather/travel; US-E3-API-3 fills greeting;
-        # US-E4-API-2 fills suggestions.
         "weather": None,
         "travel": None,
         "greeting": None,
         "suggestions": [],
     }
+    # Fill weather/travel/greeting/suggestions for the live day. Every leg is
+    # best-effort: a missing location or an upstream error just leaves that field
+    # null — the brief must never fail because an enrichment did.
+    _enrich(brief, user, todays, tz, target)
+    return brief
+
+
+def _greeting(local_now: datetime) -> str:
+    hour = local_now.hour
+    if hour < 12:
+        return "Good morning."
+    if hour < 17:
+        return "Good afternoon."
+    return "Good evening."
+
+
+def _current_weather(user) -> dict | None:
+    from app.integrations.google.weather_connector import WeatherConnector
+    from app.services import location_service
+
+    coords = location_service.coords_str_for(user)
+    if not coords:
+        return None
+    try:
+        return WeatherConnector(user).execute_read_action("current", {"location": coords})
+    except Exception:  # noqa: BLE001 - weather is advisory
+        return None
+
+
+def _next_travel(user, events: list[dict], now_utc: datetime, tz) -> dict | None:
+    """A leave-by plan for the next upcoming event today that has a location."""
+    from app.travel import travel_planner
+
+    target_ev = None
+    for e in events:
+        loc = (e.get("location") or "").strip()
+        starts = travel_planner._parse_dt(e.get("start_time"))
+        if loc and starts and starts >= now_utc:
+            target_ev = e
+            break
+    if not target_ev:
+        return None
+    try:
+        return travel_planner.plan_travel(
+            user,
+            {"destination": target_ev["location"], "arrive_by": target_ev["start_time"]},
+            now=now_utc, tzinfo=tz,
+        )
+    except Exception:  # noqa: BLE001 - no origin / upstream error → no travel card
+        return None
+
+
+def _enrich(brief: dict, user, events: list[dict], tz, target: date) -> None:
+    now_utc = datetime.now(timezone.utc)
+    # Weather/travel/greeting only make sense for the day the user is living now;
+    # a brief for a past or future date stays events-only.
+    if target != now_utc.astimezone(tz).date():
+        return
+
+    from app.travel import travel_planner
+
+    brief["greeting"] = _greeting(now_utc.astimezone(tz))
+    suggestions: list[str] = []
+
+    weather = _current_weather(user)
+    if weather:
+        brief["weather"] = weather
+        if travel_planner._weather_is_wet(weather):
+            suggestions.append("Rain is likely today — keep an umbrella handy and allow extra travel time.")
+
+    travel = _next_travel(user, events, now_utc, tz)
+    if travel:
+        brief["travel"] = travel
+        # The plan already phrases the leave-by advice; surface it as the lead
+        # suggestion, then its own tactical notes (traffic/airport/rest stop).
+        if travel.get("summary"):
+            suggestions.append(travel["summary"])
+        for s in travel.get("suggestions") or []:
+            if s not in suggestions:
+                suggestions.append(s)
+
+    brief["suggestions"] = suggestions

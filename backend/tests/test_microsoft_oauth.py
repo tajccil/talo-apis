@@ -76,7 +76,7 @@ def test_microsoft_callback_validates_state_and_stores_connected_account(
     user = make_user()
     state = ms_auth.create_state({"flow": "connect", "user_id": str(user.id), "cv": "verifier"})
 
-    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None: {
+    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: {
         "access_token": "ms-access", "refresh_token": "ms-refresh-secret",
         "expires_in": 3600, "scope": "openid https://graph.microsoft.com/Calendars.Read",
         "id_token": "header.payload.sig",
