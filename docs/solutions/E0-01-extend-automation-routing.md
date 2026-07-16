@@ -105,3 +105,30 @@ real bugs and one infra/config issue, on top of what shipped 2026-07-07:
    No code fix possible; needs Weather API added to the key's allow-list.
 
 Full suite as of this update: **804 passed** (802 + 2 new location tests).
+
+## Update — 2026-07-17 (bare weather query → current location)
+
+"what is the weather now" (no place named) was asking *"which city?"* even when the
+user's location was known — it should default to the current location like every
+weather assistant. Fixed in `collect_service._resolve_here`: added a
+`_DEFAULT_TO_HERE_IF_AVAILABLE = {"weather_current", "weather_forecast"}` set so a
+bare weather query resolves to the user's location **only when one is actually
+available** (fresh device fix / per-request coords). With NO location it falls
+through to the normal "which city?" question rather than a permission dead-end —
+so we infer when we can and ask when we can't, never guessing a place (honours the
+no-hallucination rule). A named place (`"weather in Bengaluru"`) is untouched.
+
+Tests (`backend/tests/test_location.py`):
+`test_bare_weather_defaults_to_current_location_when_available`,
+`test_bare_weather_uses_fresh_stored_location`,
+`test_bare_weather_without_any_location_asks_for_a_city`; the existing
+`test_collect_weather_asks_for_location_if_missing` still passes.
+
+Also fixed a **pre-existing time-of-day-flaky test**
+(`test_brief_api.py::test_brief_enriches_today_with_weather_and_travel`): its event
+was set to `now + 3h`, which rolls into *tomorrow* when the suite runs within 3h of
+UTC midnight, so the brief correctly filtered it out of "today's events" and the
+travel card was empty. Clamped the event to end-of-day (UTC). Unrelated to the
+weather change (it failed on a pristine tree too).
+
+Full suite as of this update: **844 passed**.
