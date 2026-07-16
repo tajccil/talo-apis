@@ -77,3 +77,31 @@ $ venv/bin/python -m pytest -p no:warnings   (in backend/)
   returns a friendly "not set up" message (covered by a test) rather than erroring.
 - The broken `stash changes` commit still needs proper conflict resolution when we
   start **E1** (it carries the auth/oauth work).
+
+## Update — 2026-07-16 (live QA + two follow-on fixes)
+
+Live-testing this ticket's chat flow at `localhost:8081/automation` surfaced two
+real bugs and one infra/config issue, on top of what shipped 2026-07-07:
+
+1. **Fixed — stale location silently reused as "here."** `collect_service.py`'s
+   fallback to the last-pinged `UserLocation` (for "where am i" / "distance from
+   here") never checked how old that fix was, so a location from hours/days ago
+   could be presented as current. `location_service.py` already computed an
+   `is_fresh` flag (≤15 min) that nothing consumed. Extracted it as a reusable
+   `is_fresh()` helper and gated the fallback on it — a stale fix now falls back
+   to `needs_location` (asks again) instead of guessing.
+   Commit `fcb546f`. Tests: `test_where_am_i_with_fresh_stored_fix_uses_it_silently`,
+   `test_where_am_i_with_stale_stored_fix_still_prompts` (`backend/tests/test_location.py`).
+2. **Confirmed working, not a regression** — the zero-route `maps_get_directions`
+   case (`found`/`summary` fields added in an earlier maps fix) renders as a plain
+   sentence in the chat, not a raw JSON dump; verified live by replaying the exact
+   failing query against the running backend.
+3. **Open — Weather API blocked at the Google Cloud Console level**, not code.
+   `weather_current`/`weather_forecast` return `502 upstream_service_error` /
+   `403 ... requests to this API weather.googleapis.com ... are blocked`. The
+   `GOOGLE_MAPS_API_KEY` was rotated (`backend/.env`, see comment there for why/when)
+   and Maps/Places/Routes/Geocoding all now work live with the new key — only the
+   Weather API is still missing from that key's API restrictions in Cloud Console.
+   No code fix possible; needs Weather API added to the key's allow-list.
+
+Full suite as of this update: **804 passed** (802 + 2 new location tests).

@@ -289,3 +289,67 @@ Note the absence of `"executed": true` — nothing was written. Show the `previe
 - ✅ Write intent + no approval → no mutation (preview-then-approve; `execution_policy.py` gate).
 
 Full suite: **388 passed** (`cd backend && venv/bin/python -m pytest -p no:warnings`), as of 2026-07-11. The weather/maps routing this ticket introduced was later extended (US location work) with "here"/"near me" resolution, reverse-geocode ("where am I"), and multi-stop traffic-aware directions — all riding the same `/interpret → collect → execute` pipeline, with the acceptance tests above still green.
+
+---
+
+## 6. Frontend integration — how a frontend calls maps/weather (2026-07-16)
+
+**The frontend never sees `GOOGLE_MAPS_API_KEY` — it lives only in `backend/.env`
+and is read server-side (`app/config.py`), never sent in any API response.** The
+browser/native client always talks to the backend's own routes; the backend adds
+the key itself when it calls Google. This is the same pattern the static-map
+proxy uses (`GET /api/maps/static-map` — see `docs/epics` §Maps — builds the
+Google Static Maps URL server-side and streams back the image, so the key never
+appears in an `<img src>` either).
+
+This repo's own web app (`frontend/src/pages/AutomationChat.tsx`) drives weather
+and maps purely through the chat pipeline from §1–§3 above — there's no
+maps-specific fetch call. The one function that runs every read tool (weather,
+maps, calendar, everything) looks like this:
+
+```ts
+// frontend/src/pages/AutomationChat.tsx — after /collect returns complete:true
+const path = isWrite ? "/api/automation/approve" : "/api/automation/execute";
+const outcome = await api.post<{ result?: unknown; summary?: string }>(path, {
+  tool: data.tool,       // e.g. "weather_current" or "maps_get_directions"
+  intent: data.intent,
+  params: data.payload,  // e.g. {"location": "Bengaluru"}
+  state: data.state,
+});
+// Prefer the backend's own plain-English `summary` so the UI never has to
+// know the shape of a weather vs. directions result:
+const readText = summaryFrom(outcome.result) || mapsHeadlineFrom(outcome.result) || "Here's what I found.";
+```
+
+`api.post` (`frontend/src/api/client.ts`) is a thin `fetch` wrapper that always
+sends `credentials: "include"` — the httpOnly session cookie authenticates the
+call; no token or key is ever held in JavaScript.
+
+**For a different/external frontend** (not this repo's React app) that wants
+maps/weather without building the full chat loop, two options:
+
+1. **Direct maps REST endpoints** (simpler, maps-only, still no key exposed):
+   `POST /api/maps/search`, `POST /api/maps/directions`, `POST /api/maps/distance-matrix`,
+   `GET /api/maps/static-map` — same auth (cookie or `Authorization: Bearer`), plain
+   JSON in/out, documented in `frontend/src/lib/apiCatalog.ts` ("Maps" group).
+   There is **no equivalent direct REST endpoint for weather** — weather is only
+   reachable through `/api/automation/execute` with `tool: "weather_current"` or
+   `"weather_forecast"` (§2–§3 above), since it was built as a chat tool, not a
+   standalone feature.
+2. **The automation pipeline** (§1–§4 above) for both maps and weather uniformly —
+   `interpret`/`collect` → `execute` — the same one path that also covers
+   calendar/mail/tasks, so a client that already implements the chat loop for
+   those gets maps/weather for free by calling `/execute` with the right `tool`.
+
+**Operational note:** whichever path is used, all of it depends on one shared
+`GOOGLE_MAPS_API_KEY` (`app/config.py:91`) — `maps_connector.py` (search/directions/
+distance-matrix/geocode/reverse-geocode/static-map) **and** `weather_connector.py`
+(current/forecast) both read this single key; there's no separate weather key.
+If a request 502s with an upstream error, check two things in Google Cloud
+Console before assuming a code bug: (a) the relevant API (Maps/Places/Routes/
+Geocoding/**Weather**) is enabled for the project, and (b) that API is included
+in the key's own "API restrictions" allow-list — a key can work for some of
+these APIs and be blocked on others simultaneously (this happened live on
+2026-07-16: Geocoding was fixed by rotating the key, but Weather stayed blocked
+because the new key's restrictions list didn't include it either — see
+`docs/solutions/E0-01-extend-automation-routing.md`'s 2026-07-16 update).

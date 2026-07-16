@@ -110,12 +110,18 @@ export const API_CATALOG: EndpointGroup[] = [
         summary: "Exchange a native Google id_token for an app session.",
         bodyExample: JSON.stringify({ id_token: "google-id-token" }, null, 2),
       },
-      {
-        method: "POST",
-        path: "/api/auth/apple/mobile",
-        summary: "Exchange a native Apple identity token for an app session.",
-        bodyExample: JSON.stringify({ identity_token: "apple-identity-token" }, null, 2),
-      },
+      // Apple Sign-In (POST /api/auth/apple/mobile) is hidden here until real
+      // Apple Developer credentials (APPLE_CLIENT_ID) are configured -- the
+      // backend route exists and is fully implemented/tested, but always
+      // returns 503 apple_not_configured without them, so listing it here
+      // would just be a dead entry. Restore this block once APPLE_CLIENT_ID
+      // is set in backend/.env:
+      //   {
+      //     method: "POST",
+      //     path: "/api/auth/apple/mobile",
+      //     summary: "Exchange a native Apple identity token for an app session.",
+      //     bodyExample: JSON.stringify({ identity_token: "apple-identity-token" }, null, 2),
+      //   },
       {
         method: "GET",
         path: "/api/auth/me",
