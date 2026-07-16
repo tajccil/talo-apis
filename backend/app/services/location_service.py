@@ -93,6 +93,29 @@ def coords_str_for(user) -> str | None:
     return f"{doc.lat},{doc.lng}" if doc else None
 
 
+_FRESH_WINDOW_SECONDS = 15 * 60
+
+
+def _age_seconds(doc: UserLocation) -> int | None:
+    if not doc.updated_at:
+        return None
+    ref = doc.updated_at if doc.updated_at.tzinfo else doc.updated_at.replace(tzinfo=timezone.utc)
+    return int((datetime.now(timezone.utc) - ref).total_seconds())
+
+
+def is_fresh(doc: UserLocation | None) -> bool:
+    """Whether a stored fix is recent enough to stand in for a live GPS read.
+
+    Used to gate any "use the last known location" fallback (e.g. answering
+    "where am I" / "here" without a fresh browser position) so a fix from
+    hours or days ago is never silently presented as the user's current spot.
+    """
+    if doc is None:
+        return False
+    age_seconds = _age_seconds(doc)
+    return age_seconds is not None and age_seconds <= _FRESH_WINDOW_SECONDS
+
+
 def current_context(user) -> dict:
     """A compact 'live user context' the assistant can reason over.
 
@@ -103,11 +126,7 @@ def current_context(user) -> dict:
     if doc is None:
         return {"available": False}
 
-    age_seconds = None
-    if doc.updated_at:
-        ref = doc.updated_at if doc.updated_at.tzinfo else doc.updated_at.replace(tzinfo=timezone.utc)
-        age_seconds = int((datetime.now(timezone.utc) - ref).total_seconds())
-
+    age_seconds = _age_seconds(doc)
     city, country = _split_locality(doc.address)
     return {
         "available": True,
@@ -120,7 +139,7 @@ def current_context(user) -> dict:
         "country": country,
         "timezone": doc.timezone,
         "age_seconds": age_seconds,
-        "is_fresh": age_seconds is not None and age_seconds <= 15 * 60,
+        "is_fresh": is_fresh(doc),
         "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
     }
 

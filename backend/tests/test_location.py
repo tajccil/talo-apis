@@ -103,6 +103,31 @@ def test_where_am_i_with_location_reverse_geocodes(app, user):
     assert r["complete"] is True
 
 
+def test_where_am_i_with_fresh_stored_fix_uses_it_silently(app, user):
+    """A fix pinged moments ago may stand in for a live GPS read."""
+    from app.models.user_location import UserLocation
+
+    UserLocation(user_id=str(user.id), lat=MUMBAI["lat"], lng=MUMBAI["lng"]).save()
+    r = _collect(user, app, "where am i")
+    assert r.get("reply") != "needs_location"
+    assert r["collected"]["location"] == "19.076,72.8777"
+
+
+def test_where_am_i_with_stale_stored_fix_still_prompts(app, user):
+    """A fix from hours ago must never be silently presented as "here" --
+    the assistant should ask for a fresh position instead of answering with
+    wherever the device happened to be last time it pinged."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.user_location import UserLocation
+
+    stale = datetime.now(timezone.utc) - timedelta(hours=3)
+    UserLocation(user_id=str(user.id), lat=MUMBAI["lat"], lng=MUMBAI["lng"],
+                 updated_at=stale).save()
+    r = _collect(user, app, "where am i")
+    assert r["reply"] == "needs_location"
+
+
 # --- weather near me --------------------------------------------------------
 def test_weather_near_me_resolves_to_coords(app, user):
     r = _collect(user, app, "what is the weather near me", user_location=MUMBAI)

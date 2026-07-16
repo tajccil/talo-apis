@@ -731,13 +731,18 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     state = state or {}
     user_location = location_mod.normalize_user_location(user_location)
     # Fall back to the last live location the device pinged so we never ask
-    # "where are you?" when we already know. Best-effort: a lookup failure just
-    # leaves us with no location (the caller still prompts for permission).
+    # "where are you?" when we already know — but only if that fix is fresh
+    # (<=15min old, location_service.is_fresh): a fix from hours/days ago is
+    # stale enough that silently presenting it as "here" would mislead the
+    # user (e.g. answering "where am I" with wherever they were yesterday).
+    # A stale/missing fix just leaves us with no location, so the caller
+    # prompts for permission instead. Best-effort: a lookup failure is the
+    # same as no location, never an error.
     if user_location is None:
         try:
             from app.services import location_service
             stored = location_service.get_latest(user)
-            if stored is not None:
+            if location_service.is_fresh(stored):
                 user_location = {"lat": stored.lat, "lng": stored.lng}
         except Exception:  # noqa: BLE001 - location fallback must never break a turn
             pass
