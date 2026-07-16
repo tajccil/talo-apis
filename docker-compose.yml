@@ -22,35 +22,8 @@ services:
     env_file:
       - ./backend/.env
     environment:
+      # Docker-internal hostnames — must stay here, cannot come from backend/.env.
       MONGODB_URI: mongodb://db:27017/automation_hub
-      # OAuth URLs are NOT hardcoded per environment. The same image works for
-      # localhost, the shared dev domain and prod because both OAuth URLs are
-      # derived from the live request and validated against GOOGLE_ALLOWED_ORIGINS
-      # (see app/auth/client_redirect.py):
-      #   - redirect_uri (handed to Google/MS): /api/<provider>/oauth/callback on
-      #     whichever origin the browser reached the backend through — so it can
-      #     never come out as a stale localhost when reached via a real domain.
-      #   - final post-login redirect: the frontend's own origin, from the
-      #     ?return_to=<origin> it sends, falling back to Origin/Referer, then
-      #     FRONTEND_URL_BY_HOST (this request's own Host mapped to its
-      #     deployment's frontend — the last line of defense against ever
-      #     landing on localhost when a client doesn't send return_to at all),
-      #     then finally FRONTEND_URL.
-      # THE ALLOW-LIST IS THE ONLY THING THAT MUST BE RIGHT PER DEPLOYMENT: every
-      # origin that serves the app must be in GOOGLE_ALLOWED_ORIGINS, else the
-      # backend falls back to the *_REDIRECT_URI / FRONTEND_URL values below.
-      # Whatever callback origins you enable here must also be registered as
-      # Authorized redirect URIs in the Google OAuth client and the Azure app.
-      FRONTEND_URL: http://localhost:8081
-      FRONTEND_URL_BY_HOST: "localhost:8081=http://localhost:8081,localhost:5000=http://localhost:8081,apis.talo.cortexcraft.com=https://talo.cortexcraft.com"
-      GOOGLE_ALLOWED_ORIGINS: http://localhost:8081,http://apis.talo.cortexcraft.com,https://talo.cortexcraft.com
-      GOOGLE_OAUTH_REDIRECT_URI: http://localhost:8081/api/google/oauth/callback
-      MICROSOFT_OAUTH_REDIRECT_URI: http://localhost:8081/api/microsoft/oauth/callback
-      # http://localhost is served over plain HTTP, so a Secure cookie would be
-      # dropped by the browser and the session would never stick. Prod keeps true.
-      SESSION_COOKIE_SECURE: "false"
-      MOBILE_DEEP_LINK_SCHEMES: "talofrontend"
-      # Long-term memory / semantic retrieval -> the in-network Qdrant below.
       QDRANT_URL: http://qdrant:6333
       # ENABLE_DEV_LOGIN_PAGE intentionally omitted (defaults to false) - it mints
       # session tokens without real auth and must never be enabled in production.
