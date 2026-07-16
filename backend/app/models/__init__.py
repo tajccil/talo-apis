@@ -49,6 +49,14 @@ from app.models.connected_account import (
     CONNECTION_REVOKED,
     ConnectedAccount,
 )
+from app.models.erasure_audit import EVENT_ACCOUNT_ERASED, ErasureAudit
+from app.models.family_member import (
+    RELATIONSHIP_CHILD,
+    RELATIONSHIP_OTHER,
+    RELATIONSHIP_PARTNER,
+    FamilyMember,
+)
+from app.models.profile import DEFAULT_COUNTRY_CODE, DEFAULT_LOCALE, Profile
 from app.models.user import User
 from app.models.user_location import UserLocation
 from app.models.user_memory import (
@@ -63,6 +71,15 @@ __all__ = [
     "User",
     "UserLocation",
     "ConnectedAccount",
+    "Profile",
+    "DEFAULT_COUNTRY_CODE",
+    "DEFAULT_LOCALE",
+    "FamilyMember",
+    "RELATIONSHIP_CHILD",
+    "RELATIONSHIP_PARTNER",
+    "RELATIONSHIP_OTHER",
+    "ErasureAudit",
+    "EVENT_ACCOUNT_ERASED",
     "ChatAttachment",
     "ATTACHMENT_QUEUED",
     "ATTACHMENT_PROCESSING",

@@ -36,9 +36,11 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
     from app.api.connections import connections_bp
+    from app.api.family_members import family_members_bp
     from app.api.location import location_bp
     from app.api.maps import maps_bp
     from app.api.memory import memory_bp
+    from app.api.profile import profile_bp
     from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
     app.register_blueprint(auth_bp)
@@ -53,6 +55,8 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(calendar_bp)
     app.register_blueprint(brief_bp)
     app.register_blueprint(memory_bp)
+    app.register_blueprint(profile_bp)
+    app.register_blueprint(family_members_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp
