@@ -12,3 +12,5 @@ work is documented after every completion (per the agreed process).
 |--------|--------------|--------|
 | E0-01 · Extend automation routing (weather/maps/calendar) | [E0-01-extend-automation-routing.md](E0-01-extend-automation-routing.md) | ✅ Done |
 | E0-02 · Chat attachments endpoint (term-date uploads) | [E0-02-chat-attachments-endpoint.md](E0-02-chat-attachments-endpoint.md) | ✅ Done |
+| E3-02 · Brief weather and travel integration | [E3-02-brief-weather-and-travel-integration.md](E3-02-brief-weather-and-travel-integration.md) | ✅ Done |
+| E3-03 · Template personalised greeting | [E3-03-template-personalised-greeting.md](E3-03-template-personalised-greeting.md) | ✅ Done |
