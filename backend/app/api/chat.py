@@ -36,6 +36,29 @@ _EXT_BY_TYPE = {
     "image/png": ".png",
 }
 
+# Leading "magic bytes" each accepted type must actually start with. We sniff the
+# real content instead of trusting the client-declared MIME header, so a
+# disguised/executable file renamed to .pdf/.jpg/.png (or a spoofed Content-Type)
+# is rejected rather than stored.
+_MAGIC_BY_TYPE = {
+    "application/pdf": (b"%PDF-",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/png": (b"\x89PNG",),  # canonical 4-byte PNG marker (full sig is 8 bytes)
+}
+
+
+def _content_matches(stream, content_type: str) -> bool:
+    """True if the stream's leading bytes match the declared type's signature.
+    Reads a small prefix and rewinds, so the later save sees the full file."""
+    signatures = _MAGIC_BY_TYPE.get(content_type)
+    if not signatures:
+        return False
+    stream.seek(0)
+    head = stream.read(8)
+    stream.seek(0)
+    return any(head.startswith(sig) for sig in signatures)
+
+
 _VALID_ROLES = (ROLE_USER, ROLE_ASSISTANT)
 
 
@@ -113,6 +136,14 @@ def upload_attachment():
     if size_bytes > max_bytes:
         return _err("file_too_large",
                     f"File exceeds the {max_bytes // (1024 * 1024)}MB limit.", 413)
+
+    # Content sniffing: the file's real bytes must match its declared type. This
+    # rejects a spoofed Content-Type or an executable renamed to .pdf/.jpg/.png,
+    # rather than trusting the client-declared MIME header alone.
+    if not _content_matches(file.stream, content_type):
+        return _err("unsupported_file_type",
+                    "The file content does not match its type. Only genuine PDF, JPEG, "
+                    "and PNG files are accepted.", 400)
 
     # Only accept a conversation_id the caller actually owns; ignore otherwise.
     conversation_id = (request.form.get("conversation_id") or "").strip() or None

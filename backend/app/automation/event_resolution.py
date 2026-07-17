@@ -250,7 +250,7 @@ def build_event_selection(action: str, events: list[dict]) -> dict:
     return {
         "type": "event_selection",
         "action": action,
-        "message": f"I found a few matches — which meeting do you want to {verb}?",
+        "message": f"I found a few that match — which one would you like me to {verb}?",
         "events": [event_card(e) for e in events],
     }
 
@@ -373,10 +373,10 @@ def _rank_matches(events: list[dict], title: str) -> list[dict]:
 def _no_match_message(title: str) -> str:
     if title:
         return (
-            f'I couldn\'t find any event matching "{title}". '
-            "Want me to search again, or create a new event instead?"
+            f'Hmm, I couldn\'t find any event matching "{title}". '
+            "Shall I have another look, or would you like me to pop a new one in instead?"
         )
     return (
-        "I couldn't find any event matching your request. "
-        "Want me to search again, or create a new event instead?"
+        "Hmm, I couldn't find any event matching that. "
+        "Shall I have another look, or would you like me to pop a new one in instead?"
     )

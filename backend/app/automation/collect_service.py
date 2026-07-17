@@ -301,7 +301,7 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
         if isinstance(value, (int, float)):
             return int(value) or None
         return slot_filler.parse_duration(str(value))
-    if name in ("recurrenceInterval", "recurrenceCount", "recurrenceDayOfMonth"):
+    if name in ("recurrenceInterval", "recurrenceCount", "recurrenceDayOfMonth", "recurrenceSetpos"):
         try:
             return int(value)
         except (TypeError, ValueError):
@@ -535,11 +535,20 @@ _LOCATION_FIELDS = {
 }
 
 # Tools where an EMPTY primary field means "here": the query is inherently about
-# the user's own position ("where am I", "take me to X" starts from here).
+# the user's own position ("where am I", "take me to X" starts from here). If no
+# location is available these return needs_location (prompt to share location).
 _HERE_WHEN_BLANK = {"maps_reverse_geocode", "travel_plan_trip"}
 
+# Tools that DEFAULT to the user's current location when no place is named — but
+# only if a location is actually available. "what's the weather" with a known/
+# fresh device location answers for here (like every weather assistant); with NO
+# location it falls through to a normal "which city?" question rather than a
+# permission prompt — so we infer when we can and ask when we can't, never guess.
+_DEFAULT_TO_HERE_IF_AVAILABLE = {"weather_current", "weather_forecast"}
 
-def _resolve_here(schema, collected: dict, message: str, user_location: dict | None):
+
+def _resolve_here(schema, collected: dict, message: str, user_location: dict | None,
+                  config=None, client_ip: str | None = None):
     """Substitute 'here'/'my location' with the user's coordinates.
 
     Returns ``"needs_location"`` when the request references the user's location
@@ -553,12 +562,40 @@ def _resolve_here(schema, collected: dict, message: str, user_location: dict | N
     coords = location_mod.coords_str(user_location)
     primary = fields[0]
 
-    # Fill an implicit "here": either the tool is inherently about the user
-    # ("where am I"), or the message says so ("weather near me", "from here").
-    if not collected.get(primary) and (
-        schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message)
+    # Fill an implicit "here":
+    #  - the tool is inherently about the user ("where am I"), or
+    #  - the message says so ("weather near me", "from here"), or
+    #  - it's a default-to-here tool (weather) with no place named AND we actually
+    #    have a location. When we don't, we deliberately leave it blank so the
+    #    normal "which city?" question is asked rather than guessing a place.
+    if not collected.get(primary):
+        if schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message):
+            collected[primary] = "here"
+        elif schema.tool in _DEFAULT_TO_HERE_IF_AVAILABLE and coords:
+            collected[primary] = "here"
+
+    # WEATHER-ONLY approximate fallback: no device position (blocked/absent GPS)
+    # and no place named — rather than asking "which city?", answer for the
+    # user's approximate, IP-derived location. Scoped strictly to the weather
+    # tools; exact-location / directions / travel never see IP coordinates, since
+    # that would silently present a coarse guess as the user's real position.
+    if (
+        not collected.get(primary)
+        and not coords
+        and schema.tool in _DEFAULT_TO_HERE_IF_AVAILABLE
+        and config is not None
+        and client_ip
     ):
-        collected[primary] = "here"
+        try:
+            from app.services import ip_geolocation
+            approx = ip_geolocation.locate(client_ip, config)
+        except Exception:  # noqa: BLE001 — approx location is advisory; never break a turn
+            approx = None
+        if approx:
+            # Prefer the city name so the weather answer reads as a place ("weather
+            # of Mumbai …"), naming the location it used; fall back to "lat,lng"
+            # only when the provider gave no city.
+            collected[primary] = approx.get("city") or ip_geolocation.coords_str(approx)
 
     needs_location = False
     for field in fields:
@@ -678,6 +715,7 @@ _NO_SUGGEST_REPLIES = {"clarify_provider", "needs_location"}
 def collect(user, config, message: str, state: dict | None, now: datetime | None = None,
             conversation_id: str | None = None, user_location: dict | None = None,
             attachment_ids: list | None = None, timezone: str | None = None,
+            client_ip: str | None = None,
             on_chunk: Callable[[str], None] | None = None) -> dict:
     """Route one chat turn, then attach contextual follow-up suggestions.
 
@@ -688,7 +726,7 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     result = _collect_impl(
         user, config, message, state, now=now, conversation_id=conversation_id,
         user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
-        on_chunk=on_chunk,
+        client_ip=client_ip, on_chunk=on_chunk,
     )
     _attach_followups(user, config, message, conversation_id, result)
     return result
@@ -725,6 +763,7 @@ def _attach_followups(user, config, message: str, conversation_id, result) -> No
 def _collect_impl(user, config, message: str, state: dict | None, now: datetime | None = None,
                   conversation_id: str | None = None, user_location: dict | None = None,
                   attachment_ids: list | None = None, timezone: str | None = None,
+                  client_ip: str | None = None,
                   on_chunk: Callable[[str], None] | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config, timezone)
@@ -765,18 +804,16 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     if attached_objs:
         referenced = attached_objs[0].to_public_dict()
     if attached_objs and _is_attachment_content_question(message):
-        # Read the file with the multimodal model, seeded with any other recent
-        # images already in this conversation (automatic multi-image memory) so
-        # a question about a fresh upload can still draw on earlier context; fall
-        # back to an honest note if that isn't available or fails, so the turn
-        # never dead-ends.
+        # Read only the file(s) attached to THIS message with the multimodal
+        # model — never files from earlier turns. Each message carries its own
+        # attachments (ChatGPT-like); cross-turn access is by explicit reference
+        # (attachment_query_target below) and, later, semantic retrieval — not by
+        # silently re-sending old uploads. Falls back to an honest note if vision
+        # is unavailable or fails, so the turn never dead-ends.
         row = attached_objs[0]
         answer = None
         if vision.is_enabled(config):
-            memory_images = conversation_context.recent_image_attachments(user, conversation_id)
-            images = [(row.file_path, row.content_type)] + [
-                (a.file_path, a.content_type) for a in memory_images if a.id != row.id
-            ]
+            images = [(a.file_path, a.content_type) for a in attached_objs]
             answer = _run_vision(config, images, message, history_text, on_chunk)
         if answer:
             return {"matched": False, "reply": "attachment_answer",
@@ -881,19 +918,13 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             tool = carried_schema.tool
         schema = intent_schemas.resolve(tool) if tool else None
         if schema is None:
-            # No tool matched (deterministic tool-routing above stays
-            # authoritative and always runs first). If this conversation has
-            # recent images, automatically try a conversational vision answer
-            # before falling back to smalltalk — no keyword gate, so follow-ups
-            # like "who issued it?" work without re-uploading or naming the file.
-            memory_images = conversation_context.recent_image_attachments(user, conversation_id)
-            if memory_images and vision.is_enabled(config):
-                images = [(a.file_path, a.content_type) for a in memory_images]
-                answer = _run_vision(config, images, message, history_text, on_chunk)
-                if answer:
-                    return {"matched": False, "reply": "attachment_answer",
-                            "message": answer, "referenced_attachment": referenced}
-
+            # No tool matched (deterministic tool-routing above stays authoritative
+            # and always runs first). We deliberately do NOT auto-send earlier
+            # uploads here: an unrelated later message ("what's the weather?") must
+            # never pull in a previously-attached file. A follow-up that genuinely
+            # needs an earlier file resolves through the explicit-reference path
+            # (attachment_query_target, keyword/content-cue gated) above; broader
+            # relevance-gated retrieval of past attachments is a later phase.
             chat = smalltalk.reply(message)
             if chat["kind"] == "offtopic" and chat_reply.is_enabled(config):
                 # Give the model a real, memory-aware shot at this before the
@@ -955,7 +986,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     if schema.tool == "gmail_search_messages":
         collected["query"] = gmail_query.build_gmail_query(message, now)
 
-    if _resolve_here(schema, collected, message, user_location) == "needs_location":
+    if _resolve_here(schema, collected, message, user_location,
+                     config=config, client_ip=client_ip) == "needs_location":
         return {"matched": False, "reply": "needs_location",
                 "message": "To answer that from your current location, I need to use your "
                            "location. Please allow location access and try again.",
@@ -1169,7 +1201,8 @@ def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | No
 
 def stream_reply(user, config, message: str, state: dict | None,
                   conversation_id: str | None = None, user_location: dict | None = None,
-                  attachment_ids: list | None = None, timezone: str | None = None):
+                  attachment_ids: list | None = None, timezone: str | None = None,
+                  client_ip: str | None = None):
     """Generator of ``(event_name, payload)`` tuples for the streaming chat
     endpoint (``POST /api/automation/chat/stream``).
 
@@ -1209,7 +1242,7 @@ def stream_reply(user, config, message: str, state: dict | None,
             holder["result"] = collect(
                 user, config, message, state, conversation_id=conversation_id,
                 user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
-                on_chunk=on_chunk,
+                client_ip=client_ip, on_chunk=on_chunk,
             )
         except Exception as exc:  # noqa: BLE001 — never let a worker crash hang the stream
             log.exception("stream_reply: collect() failed")

@@ -12,6 +12,17 @@ def create_app(config_object=Config) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object)
 
+    # Behind the edge proxy (Apache/Caddy), trust X-Forwarded-For/-Proto for the
+    # configured number of hops so the rate limiter keys on the REAL client IP
+    # (not the proxy's single IP, which would collapse every client into one
+    # bucket) and OAuth/redirect logic sees the correct https scheme. Off (0) by
+    # default for direct/local runs; set PROXY_FIX_HOPS=1 behind one proxy.
+    hops = int(app.config.get("PROXY_FIX_HOPS", 0) or 0)
+    if hops > 0:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
+
     # Extensions
     db.init_app(app)
     cors.init_app(
@@ -21,6 +32,12 @@ def create_app(config_object=Config) -> Flask:
     )
     limiter.init_app(app)
     vector_store.init_app(app)
+
+    # Sync the Celery instance with this app's config (broker/backend + eager mode
+    # for tests). Imported lazily to avoid an import cycle through app.tasks.
+    from app.tasks.celery_app import init_celery
+
+    init_celery(app)
 
     _register_blueprints(app)
     _register_health(app)
@@ -36,9 +53,13 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
     from app.api.connections import connections_bp
+    from app.api.family_members import family_members_bp
+    from app.api.jobs import jobs_bp
     from app.api.location import location_bp
     from app.api.maps import maps_bp
     from app.api.memory import memory_bp
+    from app.api.profile import profile_bp
+    from app.api.weather import weather_bp
     from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
     app.register_blueprint(auth_bp)
@@ -53,6 +74,10 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(calendar_bp)
     app.register_blueprint(brief_bp)
     app.register_blueprint(memory_bp)
+    app.register_blueprint(jobs_bp)
+    app.register_blueprint(profile_bp)
+    app.register_blueprint(family_members_bp)
+    app.register_blueprint(weather_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp

@@ -222,8 +222,8 @@ def test_summary_names_the_thing_the_time_and_the_people():
         {"meeting_url": "https://meet.google.com/abc-defg-hij"},
     )
     assert text == (
-        "Added a Google Meet “Project sync” on Friday, 10 July from 4:00 pm to 5:00 pm "
-        "with alice@example.com and bob@example.com. "
+        "Brilliant! I've set up your Google Meet “Project sync” on Friday, 10 July "
+        "from 4:00 pm to 5:00 pm with alice@example.com and bob@example.com. "
         "Everyone invited has the link: https://meet.google.com/abc-defg-hij"
     )
 
@@ -232,25 +232,54 @@ def test_summary_for_event_and_reminder():
     assert action_summary.describe(
         "create_calendar_event",
         {"title": "Standup", "start": "2026-07-10T09:00:00", "end": "2026-07-10T09:30:00"},
-    ) == "Added a calendar event “Standup” on Friday, 10 July from 9:00 am to 9:30 am."
+    ) == "Brilliant! I've added “Standup” to your calendar on Friday, 10 July from 9:00 am to 9:30 am."
     # A reminder is a moment: its 15-minute tail is an implementation detail.
     assert action_summary.describe(
         "create_reminder",
         {"title": "Call mom", "start": "2026-07-10T16:00:00", "end": "2026-07-10T16:15:00"},
-    ) == "Added a reminder “Call mom” on Friday, 10 July at 4:00 pm."
+    ) == "Done! I'll remind you about “Call mom” on Friday, 10 July at 4:00 pm."
 
 
 def test_summary_spans_midnight_and_tolerates_missing_pieces():
     assert action_summary.describe(
         "create_calendar_event",
         {"title": "Hackathon", "start": "2026-07-10T22:00:00", "end": "2026-07-11T02:00:00"},
-    ) == ("Added a calendar event “Hackathon” from Friday, 10 July at 10:00 pm "
+    ) == ("Brilliant! I've added “Hackathon” to your calendar from Friday, 10 July at 10:00 pm "
           "to Saturday, 11 July at 2:00 am.")
-    assert action_summary.describe("create_task", {}) == "Added the task (untitled)."
+    assert action_summary.describe("create_task", {}) == "Added (untitled) to your tasks."
     assert action_summary.describe("create_calendar_event", {"title": "X", "start": "nonsense"}) == (
-        "Added a calendar event “X”."
+        "Brilliant! I've added “X” to your calendar."
     )
     assert action_summary.describe("list_events", {}) is None  # unknown -> caller decides
+
+
+def test_summary_reflects_recurrence():
+    # Goal 10: the confirmation says how often it repeats.
+    assert action_summary.describe(
+        "create_calendar_event",
+        {"title": "Gym", "start": "2026-07-16T07:00:00", "end": "2026-07-16T08:00:00",
+         "recurrence": {"freq": "weekly", "interval": 1, "days_of_week": ["thursday"],
+                        "end": {"type": "never"}}},
+    ) == ("Brilliant! I've added “Gym” to your calendar on Thursday, 16 July "
+          "from 7:00 am to 8:00 am repeating every Thursday.")
+    # A recurrence-only update reads as "now repeats …".
+    assert action_summary.describe(
+        "update_calendar_event",
+        {"title": "Gym", "recurrence": {"freq": "weekly", "interval": 1,
+                                        "days_of_week": ["tuesday"], "end": {"type": "never"}}},
+    ) == "All sorted! “Gym” now repeats every Tuesday."
+    # "make it Tuesday" sends a PARTIAL rule (no freq) in the payload; the summary
+    # must still say the day. It prefers the merged rule the connector returns.
+    assert action_summary.describe(
+        "update_calendar_event",
+        {"title": "Gym", "recurrence": {"days_of_week": ["tuesday"]}},
+    ) == "All sorted! “Gym” now repeats every Tuesday."
+    assert action_summary.describe(
+        "update_calendar_event",
+        {"title": "Gym", "recurrence": {"days_of_week": ["tuesday"]}},
+        {"recurrence": {"freq": "weekly", "interval": 2, "days_of_week": ["tuesday"],
+                        "end": {"type": "never"}}},
+    ) == "All sorted! “Gym” now repeats every other Tuesday."
 
 
 def test_approve_returns_the_summary(client, make_user, auth_headers, connect_account, monkeypatch):
@@ -281,4 +310,4 @@ def test_approve_returns_the_summary(client, make_user, auth_headers, connect_ac
     })
     assert resp.status_code == 200
     # The intent decides the wording — the same tool backs a plain event.
-    assert resp.get_json()["summary"] == "Added a reminder “Call mom” on Friday, 10 July at 4:00 pm."
+    assert resp.get_json()["summary"] == "Done! I'll remind you about “Call mom” on Friday, 10 July at 4:00 pm."

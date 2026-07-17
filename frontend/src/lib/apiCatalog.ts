@@ -5,7 +5,7 @@
 // full backend surface from one screen. Keep it in sync with backend/app/api/*
 // and backend/app/auth/routes.py.
 
-export type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface QueryParam {
   name: string;

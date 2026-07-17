@@ -88,8 +88,27 @@ class Config:
     # --- Token encryption (Fernet key; never exposed) ---
     GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
 
-    # --- Maps (API key; used server-side only, proxied to the browser) ---
+    # --- Maps + Weather (API keys; used server-side only, never sent to the browser) ---
+    # Maps key covers Places / Routes / Geocoding / Static Maps / distance-matrix.
     GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
+    # Weather can use its OWN key (Google's Weather API must be enabled + allowed on
+    # it). Falls back to the Maps key when unset, so single-key setups keep working.
+    GOOGLE_WEATHER_API_KEY = os.getenv("GOOGLE_WEATHER_API_KEY") or GOOGLE_MAPS_API_KEY
+
+    # --- Approximate IP geolocation (WEATHER-ONLY fallback) ---
+    # When the browser can't provide a device position (e.g. no GPS on desktop, or
+    # a blocked network-location provider), a WEATHER query would otherwise have to
+    # ask "which city?". With this enabled the backend derives an APPROXIMATE
+    # (city-level) location from the request IP so "what's the weather" still
+    # answers for roughly-here. Deliberately NEVER used for "where am I" / exact
+    # location, directions, or the travel planner — IP location is too coarse and
+    # would violate the "current-location must be current" invariant (see
+    # location_service.is_fresh). Best-effort: any failure just falls back to asking.
+    IP_GEOLOCATION_ENABLED = _bool("IP_GEOLOCATION_ENABLED", True)
+    # JSON endpoint with a `{ip}` placeholder; must return latitude/longitude (and
+    # ideally a city name). Default is ipapi.co's free HTTPS endpoint (no key).
+    IP_GEOLOCATION_URL = os.getenv("IP_GEOLOCATION_URL", "https://ipapi.co/{ip}/json/")
+    IP_GEOLOCATION_TIMEOUT_SECONDS = int(os.getenv("IP_GEOLOCATION_TIMEOUT_SECONDS", "4"))
 
     # --- Chat attachments (US-E0-API-2) ---
     # Local-disk storage for the pilot; extraction of the file is US-E8-API-1.
@@ -114,6 +133,12 @@ class Config:
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")
+
+    # --- Daily Brief (US-E3-API-2) ---
+    # Per-user/day cache TTL for the brief's weather + travel lookups, so a second
+    # brief load doesn't re-pay the Weather/Routes round trip (NFR: brief <800ms
+    # P95). 15 min balances the latency win against weather going stale over a day.
+    BRIEF_CACHE_TTL_SECONDS = int(os.getenv("BRIEF_CACHE_TTL_SECONDS", "900"))
 
     # --- Long-term memory + cross-conversation semantic retrieval ---
     # Self-hosted Qdrant (this app's MongoDB is plain self-hosted, not Atlas, so
@@ -161,10 +186,19 @@ class Config:
     # --- OAuth transaction security ---
     OAUTH_STATE_TTL_SECONDS = int(os.getenv("OAUTH_STATE_TTL_SECONDS", "600"))
 
+    # --- Environment ---
+    # development | production. Honours APP_ENV, then FLASK_ENV, defaulting to
+    # "production" (fail safe): anything not explicitly "development" is treated
+    # as production, so dev-only surfaces stay off unless a deployment opts in.
+    APP_ENV = (os.getenv("APP_ENV") or os.getenv("FLASK_ENV") or "production").strip().lower()
+    IS_DEVELOPMENT = APP_ENV == "development"
+
     # --- API docs ---
-    # Serves Swagger UI at /api/docs and the spec at /api/openapi.json. Both are
-    # unauthenticated and expose the full route surface; set false to disable.
-    ENABLE_API_DOCS = _bool("ENABLE_API_DOCS", True)
+    # Swagger UI (/api/docs, /api/swagger), the spec (/api/openapi.json) and the
+    # route dump (/api/developer/routes) are unauthenticated and expose the full
+    # route surface — DEV ONLY. Default follows APP_ENV: enabled in development,
+    # disabled in production. Set ENABLE_API_DOCS explicitly to override.
+    ENABLE_API_DOCS = _bool("ENABLE_API_DOCS", IS_DEVELOPMENT)
 
     # --- Dev OAuth harness ---
     # Serves /api/dev/login, a browser page that registers a user and drives the
@@ -187,7 +221,33 @@ class Config:
     SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL", "no-reply@talo.app")
     SMTP_USE_TLS = _bool("SMTP_USE_TLS", True)
 
+    # --- Async job queue (Celery + Redis) ---
+    # LLM work (Gemini) is offloaded from HTTP workers to a Celery worker pool so a
+    # slow ~20s call can never exhaust Gunicorn threads (the cause of 502s under
+    # load). If Redis is unreachable the queue DEGRADES to inline execution (see
+    # app/tasks/queue.py), mirroring the Qdrant "no-op when the backend is down"
+    # pattern, so the app keeps working unchanged wherever Redis isn't deployed yet.
+    REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    QUEUE_ENABLED = _bool("QUEUE_ENABLED", True)
+    # Hard cap on concurrent Gemini calls: the "llm" Celery queue is served by a
+    # worker started with --concurrency=MAX_CONCURRENT_LLM, so surplus jobs wait in
+    # the queue instead of spawning unbounded parallel LLM requests.
+    MAX_CONCURRENT_LLM = int(os.getenv("MAX_CONCURRENT_LLM", "5"))
+    # Seconds a synchronous caller will block waiting on a queued job's result.
+    QUEUE_TIMEOUT_SECONDS = int(os.getenv("QUEUE_TIMEOUT", "60"))
+    # Automatic retries for transient LLM/network failures (timeout, 5xx, 429).
+    # Validation/auth (4xx) errors are never retried.
+    JOB_RETRIES = int(os.getenv("JOB_RETRIES", "3"))
+    # SSE keep-alive heartbeat (seconds) for the job-stream relay endpoint.
+    SSE_HEARTBEAT_SECONDS = int(os.getenv("SSE_HEARTBEAT", "15"))
+    # Celery worker process count (consumed by the worker start command / compose).
+    WORKER_COUNT = int(os.getenv("WORKER_COUNT", "1"))
+
     # --- Rate limiting ---
+    # Prefer a shared store (Redis) so the limit is enforced ACROSS gunicorn
+    # workers; "memory://" is per-process and does NOT enforce a global limit when
+    # more than one worker runs. In prod, set RATELIMIT_STORAGE_URI to REDIS_URL
+    # (docker-compose.prod.yml does this). Local dev stays memory:// unless set.
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
     # Auth endpoints: 5 req/min/IP per NFR (US-E1-API-2). Env-overridable if the
     # multi-provider connect flow proves too tight in practice.
@@ -195,6 +255,11 @@ class Config:
     AUTOMATION_RATE_LIMIT = os.getenv("AUTOMATION_RATE_LIMIT", "60 per minute")
     # Auth endpoints are more sensitive than the general OAuth flow (NFR / CAT 02).
     AUTH_PASSWORD_RATE_LIMIT = os.getenv("AUTH_PASSWORD_RATE_LIMIT", "5 per minute")
+    # Trust N reverse-proxy hops for X-Forwarded-For/-Proto so the rate limiter and
+    # OAuth/redirect logic see the real client IP and scheme (0 = don't trust any).
+    # Behind the prod Apache/Caddy edge this must be >=1 or every client looks like
+    # the proxy IP and per-client limits collapse into one global bucket.
+    PROXY_FIX_HOPS = int(os.getenv("PROXY_FIX_HOPS", "0"))
 
     @classmethod
     def missing_required(cls) -> list[str]:
@@ -210,6 +275,9 @@ class Config:
 
 class TestConfig(Config):
     TESTING = True
+    # The test suite exercises the docs/spec endpoints directly, so keep them on
+    # regardless of APP_ENV (which defaults to production).
+    ENABLE_API_DOCS = True
     # Tests assert the deterministic router + clarifier behavior and must never
     # make live LLM network calls (results would be non-deterministic/flaky).
     LLM_ASSIST_ENABLED = False
@@ -225,6 +293,13 @@ class TestConfig(Config):
     }
     RATELIMIT_STORAGE_URI = "memory://"
     RATELIMIT_ENABLED = False
+    # Async queue: default OFF in tests so enqueue_llm runs inline (no Redis/broker
+    # needed), exercising the AsyncJob lifecycle deterministically. Tests that want
+    # to exercise the Celery task path flip QUEUE_ENABLED=True; the eager flags
+    # below then run the task in-process with no broker.
+    QUEUE_ENABLED = False
+    CELERY_TASK_ALWAYS_EAGER = True
+    CELERY_TASK_EAGER_PROPAGATES = True
     # Real in-process client (not a hand-rolled fake) — exercises the actual
     # qdrant-client wire/query code, just with no Docker/network needed.
     QDRANT_URL = ":memory:"

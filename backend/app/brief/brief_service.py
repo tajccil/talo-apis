@@ -62,12 +62,15 @@ def _local_date(start_time, tz) -> date | None:
         return None
 
 
-def get_daily_brief(user, date=None, tz_name: str | None = None) -> dict:
+def get_daily_brief(user, date=None, tz_name: str | None = None,
+                    cache_ttl_seconds: int = 900) -> dict:
     """Return the Daily Brief envelope for ``user`` on ``date`` (default: today).
 
     ``date`` is an optional ``YYYY-MM-DD`` string. ``tz_name`` is the user's
     timezone (an IANA name); until profiles land (US-E2-API-2) the caller passes
-    the server ``DEFAULT_TIMEZONE``, falling back to UTC.
+    the server ``DEFAULT_TIMEZONE``, falling back to UTC. ``cache_ttl_seconds``
+    controls the per-user/day weather+travel cache (the API passes
+    ``BRIEF_CACHE_TTL_SECONDS``); a direct caller gets a sensible default.
     """
     tz = _tz(tz_name)
     target = parse_brief_date(date, tz)
@@ -95,34 +98,36 @@ def get_daily_brief(user, date=None, tz_name: str | None = None) -> dict:
     # Fill weather/travel/greeting/suggestions for the live day. Every leg is
     # best-effort: a missing location or an upstream error just leaves that field
     # null — the brief must never fail because an enrichment did.
-    _enrich(brief, user, todays, tz, target)
+    _enrich(brief, user, todays, tz, target, cache_ttl_seconds)
     return brief
 
 
-def _greeting(local_now: datetime) -> str:
-    hour = local_now.hour
-    if hour < 12:
-        return "Good morning."
-    if hour < 17:
-        return "Good afternoon."
-    return "Good evening."
-
-
-def _current_weather(user) -> dict | None:
+def _current_weather(user, date_key: str, cache_ttl_seconds: int) -> dict | None:
     from app.integrations.google.weather_connector import WeatherConnector
+    from app.models import CACHE_WEATHER, brief_cache
     from app.services import location_service
 
     coords = location_service.coords_str_for(user)
     if not coords:
         return None
+    uid = str(user.id)
+    key = f"{date_key}:{coords}"
+    cached = brief_cache.cache_get(uid, CACHE_WEATHER, key)
+    if cached is not None:
+        return cached
     try:
-        return WeatherConnector(user).execute_read_action("current", {"location": coords})
-    except Exception:  # noqa: BLE001 - weather is advisory
+        weather = WeatherConnector(user).execute_read_action("current", {"location": coords})
+    except Exception:  # noqa: BLE001 - weather is advisory; errors are NOT cached
         return None
+    if weather:
+        brief_cache.cache_set(uid, CACHE_WEATHER, key, weather, cache_ttl_seconds)
+    return weather
 
 
-def _next_travel(user, events: list[dict], now_utc: datetime, tz) -> dict | None:
+def _next_travel(user, events: list[dict], now_utc: datetime, tz,
+                 date_key: str, cache_ttl_seconds: int) -> dict | None:
     """A leave-by plan for the next upcoming event today that has a location."""
+    from app.models import CACHE_TRAVEL, brief_cache
     from app.travel import travel_planner
 
     target_ev = None
@@ -134,35 +139,52 @@ def _next_travel(user, events: list[dict], now_utc: datetime, tz) -> dict | None
             break
     if not target_ev:
         return None
+    uid = str(user.id)
+    key = f"{date_key}:{target_ev['location']}:{target_ev.get('start_time')}"
+    cached = brief_cache.cache_get(uid, CACHE_TRAVEL, key)
+    if cached is not None:
+        return cached
     try:
-        return travel_planner.plan_travel(
+        travel = travel_planner.plan_travel(
             user,
             {"destination": target_ev["location"], "arrive_by": target_ev["start_time"]},
             now=now_utc, tzinfo=tz,
         )
     except Exception:  # noqa: BLE001 - no origin / upstream error → no travel card
         return None
+    if travel:
+        brief_cache.cache_set(uid, CACHE_TRAVEL, key, travel, cache_ttl_seconds)
+    return travel
 
 
-def _enrich(brief: dict, user, events: list[dict], tz, target: date) -> None:
+def _enrich(brief: dict, user, events: list[dict], tz, target: date,
+            cache_ttl_seconds: int = 900) -> None:
     now_utc = datetime.now(timezone.utc)
     # Weather/travel/greeting only make sense for the day the user is living now;
     # a brief for a past or future date stays events-only.
     if target != now_utc.astimezone(tz).date():
         return
+    date_key = target.isoformat()
 
     from app.travel import travel_planner
 
-    brief["greeting"] = _greeting(now_utc.astimezone(tz))
+    from app.brief.templates import build_greeting
+
+    # Personalised greeting (US-E3-API-3): time-of-day + name + today's real event
+    # count. display_name is the interim name source until profiles (US-E2-API-1);
+    # a missing name falls back to a name-less greeting inside build_greeting.
+    brief["greeting"] = build_greeting(
+        getattr(user, "display_name", None), len(events), now=now_utc.astimezone(tz)
+    )
     suggestions: list[str] = []
 
-    weather = _current_weather(user)
+    weather = _current_weather(user, date_key, cache_ttl_seconds)
     if weather:
         brief["weather"] = weather
         if travel_planner._weather_is_wet(weather):
             suggestions.append("Rain is likely today — keep an umbrella handy and allow extra travel time.")
 
-    travel = _next_travel(user, events, now_utc, tz)
+    travel = _next_travel(user, events, now_utc, tz, date_key, cache_ttl_seconds)
     if travel:
         brief["travel"] = travel
         # The plan already phrases the leave-by advice; surface it as the lead

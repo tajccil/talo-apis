@@ -79,26 +79,63 @@ def test_vision_failure_falls_back_to_honest_reply(app, make_user, monkeypatch):
     assert result["reply"] == "attachment_unreadable"
 
 
-# --- automatic multi-image conversational memory (no keyword gate) -------
+# --- attachments are scoped to their own message (ChatGPT-like) ----------
 
-def test_followup_with_no_attachment_and_no_keyword_still_gets_vision_answer(app, make_user, monkeypatch):
-    """A follow-up like 'who issued it?' has no file attached THIS turn and no
-    file-hint keyword, so the old regex gate would never have fired — but a
-    recent image already exists in the conversation, so the automatic memory
-    path (no keyword gate) must still answer via vision."""
+def test_old_attachment_not_auto_sent_on_unrelated_followup(app, make_user, monkeypatch):
+    """The core requirement: a later, unrelated message must NEVER auto-send an
+    earlier upload to the model. An image sits in the conversation, but a bare
+    follow-up with no attachment THIS turn and no file reference must not invoke
+    vision — it falls through to the normal (non-attachment) reply path."""
     user = make_user()
     _attach(user)  # an earlier image already sits in this conversation
     monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
     monkeypatch.setattr(
         collect_service.vision, "read_conversation",
-        lambda cfg, images, q, history=None: "It was issued by Acme Corp.",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("old attachments must not be auto-sent")),
     )
     result = collect_service.collect(
         user, app.config, "who issued it?", state={}, conversation_id="conv-1",
     )
-    assert result["matched"] is False
+    # No attachment_answer — vision was never consulted for the old image.
+    assert result.get("reply") != "attachment_answer"
+
+
+def test_only_current_message_attachment_is_sent_not_earlier_ones(app, make_user, monkeypatch):
+    """The scoping guarantee: when both an OLD image and a NEW (this-message)
+    image exist, only THIS message's file is handed to the model."""
+    user = make_user()
+    _attach(user, filename="old.jpeg", content_type="image/jpeg")   # earlier upload
+    aid = _attach(user, filename="new.jpeg", content_type="image/jpeg")  # this message
+    captured = {}
+    monkeypatch.setattr(collect_service.vision, "is_enabled", lambda cfg: True)
+
+    def fake_read(cfg, images, q, history=None):
+        captured["images"] = images
+        return "A new photo."
+
+    monkeypatch.setattr(collect_service.vision, "read_conversation", fake_read)
+    result = collect_service.collect(
+        user, app.config, "tell me about this", state={}, attachment_ids=[aid], conversation_id="conv-1",
+    )
     assert result["reply"] == "attachment_answer"
-    assert "Acme Corp" in result["message"]
+    assert [p for p, _ in captured["images"]] == ["/tmp/new.jpeg"]  # old.jpeg NOT included
+
+
+def test_explicit_reference_to_earlier_file_still_works(app, make_user, monkeypatch):
+    """A message that explicitly references an earlier upload ('read the pdf I
+    uploaded') may still load that file — that's an intentional reference, not a
+    silent auto-resend."""
+    user = make_user()
+    _attach(user, filename="invoice.pdf", content_type="application/pdf")
+    monkeypatch.setattr(
+        collect_service.attachment_qa, "answer",
+        lambda *a, **k: "The PDF is an invoice from Acme Corp.",
+    )
+    result = collect_service.collect(
+        user, app.config, "read the pdf I uploaded", state={}, conversation_id="conv-1",
+    )
+    assert result["reply"] == "attachment"
+    assert "Acme" in result["message"]
 
 
 def test_automation_command_still_routes_to_tool_with_images_in_window(app, make_user, monkeypatch):

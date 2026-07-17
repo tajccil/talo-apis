@@ -24,6 +24,35 @@ connecting a React (or any JS/TS) app to this Flask backend.
 15. [Complete Application Wiring Guide](#15-complete-application-wiring-guide)
 16. [Auth & Calendar (Epic E1)](#16-auth--calendar-epic-e1)
 17. [Daily Brief (Epic E3)](#17-daily-brief-epic-e3)
+18. [Async Jobs API](#18-async-jobs-api)
+19. [Orchestrator API (Multi-Task)](#19-orchestrator-api-multi-task)
+20. [Location API](#20-location-api)
+21. [Memory API](#21-memory-api)
+22. [Profile API](#22-profile-api)
+23. [Family Members API](#23-family-members-api)
+24. [Account Erasure API](#24-account-erasure-api)
+
+> **Every endpoint requires an authenticated session unless explicitly marked
+> "Auth required: No".** The only unauthenticated endpoints are the sign-in
+> entry points in §5 (register, login, password reset, OAuth start/callback),
+> and they are all rate-limited. All data is scoped to the current user — a
+> caller can only ever see or mutate their own records.
+>
+> **Developer/introspection endpoints** (not part of the product API) are
+> environment-gated by `ENABLE_API_DOCS=true` (disable in production):
+> - `GET /api/openapi.json` — the OpenAPI 3.1 spec, **derived from `app.url_map`
+>   at request time**, so every registered route is included automatically (no
+>   manual list to maintain).
+> - `GET /api/docs` and `GET /api/swagger` — the interactive Swagger UI (call any
+>   endpoint from the browser; **Authorize** with a JWT for `auth` routes).
+> - `GET /api/developer/routes` — a flat JSON list (`method` + `path` + `auth`) of
+>   every route currently mounted; the fastest way to confirm an endpoint is
+>   registered.
+>
+> The reference SPA's `/explorer` page fetches `/api/openapi.json` and renders the
+> same live set, so a newly-added blueprint shows up in Swagger **and** the
+> Explorer with no manual configuration. The HTML `GET /api/dev/login` helper is
+> served only when `ENABLE_DEV_LOGIN_PAGE=true` (off by default).
 
 ---
 
@@ -277,6 +306,133 @@ if (health.status !== "ok" || health.missing_config.length > 0) {
   showError("Backend configuration error");
 }
 ```
+
+---
+
+### `POST /api/auth/register`
+
+Create an email/password account and issue a session. The password is stored as
+an Argon2id hash and checked against a breach list. On success both a bearer
+`token` (for mobile/API clients) and an httpOnly session cookie (for the browser
+SPA) are returned — they share the same session JWT.
+
+**Auth required:** No · **Rate limited**
+
+**Request:**
+
+```json
+{
+  "email": "parent@example.com",
+  "password": "at-least-8-characters",
+  "display_name": "Alex"
+}
+```
+
+> `display_name` is optional (defaults to the local part of the email).
+
+**Response** `201 Created`**:**
+
+```json
+{
+  "token": "<session-jwt>",
+  "user": { "id": "…", "email": "parent@example.com", "display_name": "Alex" },
+  "created": true
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_request` | Missing/invalid email or password |
+| 400 | `weak_password` | Shorter than the minimum length |
+| 400 | `breached_password` | Password appears in a known breach list |
+| 409 | `email_taken` | An email/password account already exists |
+| 409 | `account_exists_use_oauth` | Email belongs to a Google/Apple-only account |
+
+---
+
+### `POST /api/auth/login`
+
+Verify email/password and issue a session. Repeated failures lock the account
+for ~15 minutes.
+
+**Auth required:** No · **Rate limited**
+
+**Request:**
+
+```json
+{ "email": "parent@example.com", "password": "…" }
+```
+
+**Response** `200 OK`**:**
+
+```json
+{
+  "token": "<session-jwt>",
+  "user": { "id": "…", "email": "parent@example.com", "display_name": "Alex" },
+  "created": false
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_request` | Email or password missing |
+| 401 | `invalid_credentials` | Wrong email or password (no user enumeration) |
+| 409 | `account_exists_use_oauth` | Account was created with Google/Apple |
+| 423 | `account_locked` | Too many failed attempts |
+
+---
+
+### `POST /api/auth/forgot-password`
+
+Trigger a password-reset email. **Always returns 200** and the same message
+whether or not the account exists (no email enumeration).
+
+**Auth required:** No · **Rate limited**
+
+**Request:**
+
+```json
+{ "email": "parent@example.com" }
+```
+
+**Response** `200 OK`**:**
+
+```json
+{
+  "ok": true,
+  "message": "If an account exists for that email, a reset link has been sent."
+}
+```
+
+The email links to `${FRONTEND_URL}/reset-password?token=…`.
+
+---
+
+### `POST /api/auth/reset-password`
+
+Consume a single-use reset token and set a new password.
+
+**Auth required:** No · **Rate limited**
+
+**Request:**
+
+```json
+{ "token": "<token-from-email-link>", "new_password": "…" }
+```
+
+**Response** `200 OK`**:**
+
+```json
+{ "ok": true, "message": "Your password has been updated." }
+```
+
+**Errors:** `400 invalid_request` (missing fields), `400 weak_password`,
+`400 breached_password`, `400 invalid_or_expired_token`. A successful reset also
+clears any account lockout.
 
 ---
 
@@ -990,6 +1146,86 @@ export function AutomationChat() {
   );
 }
 ```
+
+---
+
+### `POST /api/automation/collect/async`
+
+Non-blocking variant of `/collect`. Instead of holding the HTTP request open
+for the (~20s, LLM-bound) turn, it enqueues the work as an **async job** and
+returns immediately with `202 Accepted`. Poll `GET /api/jobs/{job_id}` or
+subscribe to `GET /api/jobs/{job_id}/stream` (see [§18](#18-async-jobs-api)); the
+finished job's `result` has the **identical shape** `/collect` returns.
+
+> If the queue is disabled or Redis is unavailable the job runs inline and comes
+> back already `completed` — the client code path is the same either way.
+
+**Auth required:** Yes · **Rate limited**
+
+**Request:** same body as `/collect`
+(`message`, `state`, `conversation_id`, `user_location`, `attachment_ids`, `timezone`).
+
+**Response** `202 Accepted`**:**
+
+```json
+{
+  "job_id": "665f…",
+  "kind": "collect",
+  "conversation_id": "665a…",
+  "status": "queued",
+  "progress": 0,
+  "result": null,
+  "error": null,
+  "retry_count": 0,
+  "created_at": "2026-07-16T10:00:00+00:00",
+  "started_at": null,
+  "finished_at": null
+}
+```
+
+---
+
+### `POST /api/automation/chat/stream`
+
+Streaming counterpart to `/collect`. Same request body, but the assistant's
+free-form prose reply (a vision answer or smalltalk) streams incrementally as
+**Server-Sent Events**. Both the user's and the assistant's messages are
+persisted server-side once the turn resolves.
+
+Structured/tool-routing results (slot-filling questions, a completed payload
+awaiting approval) are **not** streamed token-by-token — they arrive as a single
+`done` event carrying the same JSON shape `/collect` returns, because the
+chip/approve UI needs it atomically.
+
+**Auth required:** Yes · **Rate limited**
+
+**Request:** same body as `/collect`.
+
+**Response:** `text/event-stream`. Event sequence:
+
+| `event:` | `data:` payload |
+|---|---|
+| `meta` | Turn metadata (conversation id, kind) |
+| `chunk` | `{ "text": "…" }` — one incremental prose fragment (repeats) |
+| `done` | The final `/collect`-shaped result envelope |
+| `saved` | `{ "message_id": "…" }` once persisted |
+| `error` | `{ "error": "…", "message": "…" }` on failure |
+
+```ts
+const res = await fetch(`${BASE}/api/automation/chat/stream`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", ...authHeader },
+  credentials: "include",
+  body: JSON.stringify({ message, conversation_id }),
+});
+const reader = res.body!.getReader();
+// parse `event:`/`data:` lines; append `chunk.text` to the bubble,
+// then replace with `done` when it arrives.
+```
+
+> Transport note: when the Celery queue is enabled the turn runs on a worker and
+> its events are relayed over Redis pub/sub; otherwise it streams in-process. The
+> event contract above is byte-identical in both modes.
 
 ---
 
@@ -1749,6 +1985,24 @@ attachment under its message.
 
 ---
 
+### `DELETE /api/chat/attachments/{attachment_id}`
+
+Permanently delete an attachment — its DB row **and** the stored file. Wire this
+to the composer's "remove" (×) so a removed upload doesn't reappear when a
+conversation's attachments are restored on reload.
+
+**Auth required:** Yes
+
+**Response** `200 OK`**:**
+
+```json
+{ "deleted": true, "attachment_id": "665c…" }
+```
+
+**Errors:** `404 not_found` (unknown or not owned).
+
+---
+
 ### `POST /api/chat/conversations`
 
 Creates a new conversation — a fresh, independent chat session with its own
@@ -1838,6 +2092,79 @@ when the user reopens a conversation from the sidebar.
 ```
 
 **Errors:** `404 not_found` (unknown or not owned), `401 unauthorized`.
+
+---
+
+### `GET /api/chat/conversations/{conversation_id}/attachments`
+
+All attachments uploaded in a conversation, newest-first. Unlike the
+message-nested list in `GET /conversations/{id}`, this **includes attachments not
+yet linked to a message** (`message_id: null`) — which is how the automation
+composer uploads them. Fetch this on load to restore the file chips (and
+thumbnails) after a reload or container restart.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "attachments": [ { …attachment… } ] }`.
+
+**Errors:** `404 not_found` (unknown or not owned).
+
+---
+
+### `GET /api/chat/conversations/{conversation_id}/summary`
+
+The conversation's rolling summary — key decisions, important facts, topics and
+entities — regenerated in the background after each turn. Ideal for a
+"conversation details" panel.
+
+**Auth required:** Yes
+
+**Response** `200 OK`**:**
+
+```json
+{
+  "conversation_id": "665a…",
+  "summary": "Planning a birthday party for Mia on Aug 3…",
+  "key_decisions": ["Venue: the local park"],
+  "important_facts": ["Mia turns 7"],
+  "topics": ["birthday", "party planning"],
+  "entities": ["Mia", "local park"],
+  "updated_at": "2026-07-16T10:05:00+00:00"
+}
+```
+
+**Errors:** `404 not_found` — either the conversation is unknown/not owned, **or**
+no summary has been generated yet (brand-new or very short conversation). Treat a
+404 as "no summary yet", not an error to surface.
+
+---
+
+### `GET /api/chat/conversations/{conversation_id}/retrieval-debug`
+
+Transparency surface: which past conversations and long-term memories were
+actually used to inform the most recent memory-aware reply in this conversation.
+Read from what was stored on that assistant message at generation time — never
+recomputed — so it reflects exactly what the model saw.
+
+**Auth required:** Yes
+
+**Response** `200 OK`**:**
+
+```json
+{
+  "retrieved_context": [
+    { "conversation_id": "…", "snippet": "…", "score": 0.82 }
+  ],
+  "memory_used": [
+    { "memory_id": "…", "category": "family", "content": "Has a daughter, Mia" }
+  ],
+  "message_id": "665f…"
+}
+```
+
+> If no memory-aware reply exists yet, returns `{ "retrieved_context": [], "memory_used": [] }` (still 200).
+
+**Errors:** `404 not_found` (unknown or not owned conversation).
 
 ---
 
@@ -2288,16 +2615,15 @@ no connected calendars → `{"events":[],"count":0}`.
 
 ## 17. Daily Brief (Epic E3)
 
-### Daily Brief — events-only MVP (US-E3-API-1)
+### Daily Brief (US-E3-API-1/-2/-3)
 
 | Method | Path | Auth | Query |
 |--------|------|------|-------|
 | GET | `/api/brief/daily` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
 
-The home-screen feed. This first slice returns **today's events only**; `weather`,
-`travel`, and `greeting` are present but `null`, and `suggestions` is `[]` — they
-are filled by later stories (US-E3-API-2/-3, US-E4-API-2) as purely **additive**
-fields, so the native home screen can build against the final envelope now.
+The home-screen feed. Returns the target day's events plus, **for today**, a
+personalised `greeting`, a `weather` snapshot, a `travel` (leave-by) plan for the
+next located event, and derived `suggestions`.
 
 Events are read through the same aggregator as `GET /api/calendar/events` and use
 the identical shape (`{"id","title","start_time","end_time","location","provider"}`),
@@ -2305,6 +2631,21 @@ filtered to the target day and sorted by `start_time`. No connected calendar →
 `events: []` with `200` (never an error). An external provider outage degrades
 gracefully (that provider is skipped), so the brief never returns 5xx because a
 third party is down.
+
+**Enrichment fields (today only; `null` for past/future dates):**
+- `greeting` (US-E3-API-3): time-of-day + the user's name + today's real event
+  count, e.g. `"Good morning, Alex! You have 3 events today."` No name on the
+  account → a name-less greeting (never `"Hi null"`); zero events → a "free day"
+  phrasing.
+- `weather` (US-E3-API-2): current conditions for the user's location. **`null`**
+  when no location is known, `GOOGLE_MAPS_API_KEY` is unset, or the upstream call
+  fails/times out — a `200` is always returned, never a `500`.
+- `travel` (US-E3-API-2): a leave-by plan for the **next upcoming event that has a
+  `location`**. `null` when there is no such event or the route call fails. No
+  travel duration is ever fabricated.
+- Weather and travel are **cached per user/day** (`BRIEF_CACHE_TTL_SECONDS`,
+  default 900s) so a second brief load in the window is served from cache and
+  hits the `<800ms` P95 target.
 
 **Request**
 
@@ -2314,7 +2655,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief/daily
 curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?date=2026-07-11"
 ```
 
-**Response** `200`
+**Response** `200` (today, enriched)
 
 ```json
 {
@@ -2322,19 +2663,22 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?da
   "events": [
     {
       "id": "abc123",
-      "title": "Standup",
-      "start_time": "2026-07-11T09:00:00Z",
-      "end_time": "2026-07-11T09:30:00Z",
-      "location": "Zoom",
+      "title": "Board meeting",
+      "start_time": "2026-07-11T14:00:00Z",
+      "end_time": "2026-07-11T15:00:00Z",
+      "location": "HQ Tower",
       "provider": "google"
     }
   ],
-  "weather": null,
-  "travel": null,
-  "greeting": null,
-  "suggestions": []
+  "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
+  "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
+  "greeting": "Good afternoon, Alex! You have 1 event today.",
+  "suggestions": ["Leave by 1:20 PM to arrive comfortably."]
 }
 ```
+
+`weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
+client can null-check to show or hide each card.
 
 **Errors**
 
@@ -2342,3 +2686,533 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?da
 |-----------|------|------|
 | No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
 | Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
+
+---
+
+## 18. Async Jobs API
+
+The synchronous chat routes (`/collect`, `/execute`) hold the HTTP request open
+while a ~20-second Gemini call runs. The **async job** surface lets the client
+fire-and-poll instead: kick off the work, get a `job_id`, then poll or stream its
+progress. Jobs are created by `POST /api/automation/collect/async` (and,
+internally, by the streaming chat path).
+
+**Every job is scoped to the current user** — you can only see or cancel your
+own jobs.
+
+### The job object
+
+Returned by every endpoint below (and as the `202` body of `/collect/async`):
+
+```json
+{
+  "job_id": "665f…",
+  "kind": "collect",              // "collect" | "chat" | "orchestrate"
+  "conversation_id": "665a…",
+  "status": "running",            // queued | running | completed | failed | cancelled
+  "progress": 40,                 // 0–100
+  "result": null,                 // the /collect-shaped envelope once "completed"
+  "error": null,                  // message when "failed"
+  "retry_count": 0,
+  "created_at": "2026-07-16T10:00:00+00:00",
+  "started_at": "2026-07-16T10:00:01+00:00",
+  "finished_at": null
+}
+```
+
+### `GET /api/jobs/{job_id}`
+
+Current status/progress/result/error for one job. Poll this every ~1s until
+`status` is a terminal value (`completed`, `failed`, `cancelled`).
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — the job object above. `404 not_found` if unknown or not owned.
+
+### `DELETE /api/jobs/{job_id}`
+
+Request cancellation. The worker stops cooperatively between steps; a job that
+has already finished is returned unchanged.
+
+**Auth required:** Yes
+
+**Response** `200 OK`**:**
+
+```json
+{ "cancelled": true, "job_id": "665f…", "status": "cancelled" }
+```
+
+`404 not_found` if unknown or not owned.
+
+### `GET /api/jobs/{job_id}/stream`
+
+SSE relay of a job's progress. Reads the authoritative status from the DB first
+(so a client connecting **after** completion still receives the result), then
+tails Redis pub/sub for the live portion. If streaming is unavailable (Redis
+down), it falls back to the stored terminal state.
+
+**Auth required:** Yes
+
+**Response:** `text/event-stream`
+
+| `event:` | `data:` payload |
+|---|---|
+| `status` | The full job object (sent first, then on progress updates) |
+| `done` | Job object — terminal, `status: "completed"` |
+| `error` | Job object — terminal, `status: "failed"` |
+| `cancelled` | Job object — terminal, `status: "cancelled"` |
+| `finished` | `{ "status": "…" }` — always last; close the stream |
+
+```ts
+const es = new EventSource(`${BASE}/api/jobs/${jobId}/stream`, { withCredentials: true });
+es.addEventListener("status", e => setJob(JSON.parse(e.data)));
+es.addEventListener("done",   e => { setJob(JSON.parse(e.data)); });
+es.addEventListener("finished", () => es.close());
+```
+
+> Heartbeat: the server emits a `: keep-alive` comment line every
+> `SSE_HEARTBEAT_SECONDS` (default 15) to hold the connection open.
+
+---
+
+## 19. Orchestrator API (Multi-Task)
+
+When one message contains several actions ("book a meet with Sam **and** add it
+to my calendar **and** text me the address"), the orchestrator splits it into N
+ordered tasks, infers dependencies, and runs them in ready batches. Single-action
+messages fall back to the normal `/collect` flow.
+
+### Run and task lifecycle
+
+**Run status:** `planning` → `running` → (`awaiting_confirmation` | `awaiting_input`) → `done`
+
+**Task status:** `pending` · `running` · `awaiting_confirmation` · `awaiting_input`
+· `done` · `failed` · `skipped`
+
+### The run object
+
+Returned by every endpoint below:
+
+```json
+{
+  "run_id": "665d…",
+  "conversation_id": "665a…",
+  "message": "book a meet with Sam and add it to my calendar",
+  "status": "awaiting_input",
+  "tasks": [
+    {
+      "id": "t1",
+      "summary": "Create a Google Meet with Sam",
+      "tool": "meet_create",
+      "depends_on": [],
+      "status": "awaiting_input",
+      "result": null,
+      "error": null,
+      "sensitive": false,
+      "questions": ["Who should be invited?"],
+      "ask": "Who should I invite to the meeting?"
+    }
+  ],
+  "created_at": "2026-07-16T10:00:00+00:00",
+  "updated_at": "2026-07-16T10:00:02+00:00"
+}
+```
+
+`questions`/`ask` are present only while a task is `awaiting_input`.
+
+### `POST /api/automation/orchestrate`
+
+Entry point. Splits the message and runs the first ready batch.
+
+**Auth required:** Yes · **Rate limited**
+
+**Request:**
+
+```json
+{ "message": "book a meet with Sam and add it to my calendar", "conversation_id": "665a…" }
+```
+
+**Response:**
+- `201 Created` — the run object (multi-task path). Then poll `/continue`.
+- `200 OK` — `{ "single_task": true }` when the message names only one action:
+  fall back to `POST /api/automation/collect` unchanged.
+
+### `POST /api/automation/orchestrate/{run_id}/continue`
+
+Advance the run by one ready batch. Poll every few hundred ms until
+`status === "done"`.
+
+**Auth required:** Yes · **Rate limited**
+
+**Response:** `200 OK` — the run object. `404 not_found` if unknown or not owned.
+
+### `POST /api/automation/orchestrate/{run_id}/confirm`
+
+Approve or decline one sensitive task (delete/cancel/etc.) that has paused the
+run (`status: "awaiting_confirmation"`).
+
+**Auth required:** Yes · **Rate limited**
+
+**Request:**
+
+```json
+{ "task_id": "t2", "approve": true }
+```
+
+**Response:** `200 OK` — the run object. Errors: `400 bad_request` (missing
+`task_id` or an integration error), `404 not_found`.
+
+### `POST /api/automation/orchestrate/{run_id}/provide`
+
+Supply the missing detail for a task paused at `awaiting_input`. The task keeps
+everything it already knew (date, time, title); only the gap is filled from
+`answer`. If the answer still leaves a required field open, the task stays
+`awaiting_input` and asks for the remainder.
+
+**Auth required:** Yes · **Rate limited**
+
+**Request:**
+
+```json
+{ "task_id": "t1", "answer": "Sam Rivera (sam@example.com)" }
+```
+
+**Response:** `200 OK` — the run object. Errors: `400 bad_request` (missing
+`task_id`/`answer`, or an integration error), `404 not_found`.
+
+---
+
+## 20. Location API
+
+The client pings the device position here (on a significant move or interval);
+the assistant reads it everywhere else so it never has to ask "where are you?".
+Only the **latest** fix is stored — not a track — as a deliberate privacy choice.
+
+### `POST /api/location/ping`
+
+Store the user's latest device location.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "lat": 51.5074, "lng": -0.1278, "accuracy": 12, "timezone": "Europe/London" }
+```
+
+> Also accepts `latitude`/`longitude`, `accuracy_m`, and `captured_at`/`at`. A
+> malformed body is a **no-op, not an error** (400 only when coordinates are
+> missing/out of range) — so a flaky GPS reading never breaks the tracking loop.
+
+**Response** `200 OK`**:**
+
+```json
+{ "ok": true, "location": { "lat": 51.5074, "lng": -0.1278, "…": "…" } }
+```
+
+`400 invalid_location` if coordinates were missing or out of range.
+
+### `GET /api/location`
+
+The live user context the assistant reasons over.
+
+**Auth required:** Yes
+
+**Response** `200 OK`**:**
+
+```json
+{
+  "available": true,
+  "lat": 51.5074,
+  "lng": -0.1278,
+  "coords": "51.5074,-0.1278",
+  "accuracy_m": 12,
+  "address": "Westminster, London, UK",
+  "city": "London",
+  "country": "UK",
+  "timezone": "Europe/London",
+  "age_seconds": 120,
+  "is_fresh": true,
+  "updated_at": "2026-07-16T10:00:00+00:00"
+}
+```
+
+> A user who has never shared location gets `{ "available": false }`.
+
+### `DELETE /api/location`
+
+Forget the stored location (user turned tracking off).
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "ok": true, "cleared": true }`.
+
+---
+
+## 21. Memory API
+
+Long-term memory: the stable facts the assistant remembers about a user. Most
+memories are proposed **automatically** after a turn; these endpoints are the
+transparency + manual-override surface where a user can see, correct, or remove
+what's been inferred. Note the prefix is under `/api/chat/memory`.
+
+### The memory object
+
+```json
+{
+  "memory_id": "665e…",
+  "category": "family",
+  "content": "Has a daughter named Mia, born 2019",
+  "confidence_score": 0.9,
+  "source": "inferred",          // "inferred" (auto) | "user" (manual)
+  "status": "active",
+  "created_at": "2026-07-16T10:00:00+00:00",
+  "updated_at": "2026-07-16T10:00:00+00:00"
+}
+```
+
+### `GET /api/chat/memory`
+
+List the user's memories.
+
+**Auth required:** Yes
+
+**Query params:** `category` (optional filter).
+
+**Response:** `200 OK` — `{ "memories": [ { …memory… } ] }`.
+
+### `POST /api/chat/memory`
+
+Create a memory manually.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "category": "preferences", "content": "Prefers morning appointments" }
+```
+
+**Response:** `201 Created` — the memory object. `400 bad_request` if `category`
+or `content` is missing.
+
+### `PATCH /api/chat/memory/{memory_id}`
+
+Edit a memory's `category` and/or `content` (blank values are ignored).
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "content": "Prefers late-morning appointments" }
+```
+
+**Response:** `200 OK` — the updated memory object. `404 not_found` if unknown or
+not owned.
+
+### `DELETE /api/chat/memory/{memory_id}`
+
+Delete a memory.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "deleted": true, "memory_id": "665e…" }`.
+`404 not_found` if unknown or not owned.
+
+---
+
+## 22. Profile API
+
+The household profile — one per user — holds the context every personalisation
+feature reads (Daily Brief greeting, gift reminders, term dates) plus the
+locale/country/postcode used for weather and formatting. All routes are scoped to
+the signed-in user.
+
+### The profile object
+
+```json
+{
+  "id": "665f…",
+  "display_name": "Lucy",
+  "partner_name": "Sam",
+  "country_code": "GB",
+  "postcode": "EH1 1AA",
+  "locale": "en-GB",
+  "created_at": "2026-07-17T10:00:00+00:00",
+  "updated_at": "2026-07-17T10:05:00+00:00",
+  "exists": true
+}
+```
+
+`exists` distinguishes a saved profile from the default returned before onboarding
+(see below).
+
+### `GET /api/profile`
+
+The user's profile. **Side-effect free** — if none has been saved yet it returns a
+default (seeded from the account) with `"exists": false` and `"id": null`, rather
+than a 404 or a phantom write. The client's first `PUT` is what persists a row.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — the profile object (with `exists: false` and default
+`country_code: "GB"` / `locale: "en-GB"` when none is saved yet).
+
+### `PUT /api/profile`
+
+Create or update the profile (idempotent upsert into the single per-user row).
+`display_name` is **required**; the other fields are applied when present
+(`partner_name`/`postcode` accept `""` to clear). Validation runs to completion
+before any write, so an invalid payload is rejected wholesale — **never a partial
+save**.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "display_name": "Lucy",
+  "partner_name": "Sam",
+  "country_code": "GB",
+  "postcode": "EH1 1AA",
+  "locale": "en-GB"
+}
+```
+
+> `country_code` is validated against the ISO 3166-1 alpha-2 list (a real code, not
+> just two letters — `"XX"` is rejected) and normalised to uppercase. `postcode` is
+> validated **loosely per country** (a UK shape check for `GB`, a short-alphanumeric
+> check elsewhere) — it is stored raw, not geocoded. `locale` must look like
+> `en-GB`. Unset `country_code`/`locale` default to `GB`/`en-GB`.
+
+**Response:** `200 OK` — the saved profile object (`exists: true`).
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Missing `display_name`, invalid `country_code`/`locale`/`postcode`. Carries a `details` map, e.g. `{"country_code": "Must be a valid ISO 3166-1 alpha-2 country code."}` |
+| 401 | `unauthorized` | Missing/invalid session |
+
+---
+
+## 23. Family Members API
+
+The people in a user's household — children (with `date_of_birth` and `school`) and
+a partner. Removal is a **soft delete**: a removed member is retained (stamped
+`deleted_at`) and excluded from the default list, not physically erased.
+
+### The family-member object
+
+```json
+{
+  "id": "665a…",
+  "name": "Sam",
+  "relationship": "child",
+  "date_of_birth": "2018-05-01",
+  "school": "Oak Primary",
+  "created_at": "2026-07-17T10:00:00+00:00",
+  "updated_at": "2026-07-17T10:00:00+00:00"
+}
+```
+
+### `GET /api/family-members`
+
+All of the user's non-deleted family members, oldest first.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "family_members": [ { …member… } ] }` (empty array when
+none).
+
+### `POST /api/family-members`
+
+Add a family member. `name` is required; `relationship` defaults to `"child"`;
+`date_of_birth` and `school` are optional.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "name": "Sam", "relationship": "child", "date_of_birth": "2018-05-01", "school": "Oak Primary" }
+```
+
+> `date_of_birth` is ISO `YYYY-MM-DD` and cannot be in the future.
+
+**Response:** `201 Created` — the family-member object.
+
+**Errors:** `400 validation_error` (missing `name`, malformed/future `date_of_birth`)
+with a `details` map.
+
+### `PATCH /api/family-members/{member_id}`
+
+Partially update a member (owner only). Any subset of `name`, `relationship`,
+`date_of_birth`, `school`.
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — the updated member. `400 validation_error` on bad input;
+`404 not_found` if unknown or owned by another user.
+
+### `DELETE /api/family-members/{member_id}`
+
+Soft-delete a member (stamps `deleted_at`; the row is retained and excluded from
+future lists).
+
+**Auth required:** Yes
+
+**Response:** `200 OK` — `{ "deleted": true, "id": "665a…" }`. A repeat delete (or an
+unknown/other-user id) returns `404 not_found`.
+
+---
+
+## 24. Account Erasure API
+
+GDPR / ICO-Children's-Code data-erasure (CAT 12). Distinct from the soft-delete used
+for ordinary family-member removal — this is a genuine erasure.
+
+### `DELETE /api/profile/erasure`
+
+Erase the signed-in user's household data. **Verification:** the caller must re-type
+their own account email in `confirm_email` (a universal confirmation that works for
+password and OAuth-only accounts alike).
+
+On success it **hard-deletes** the profile and all family members (including
+soft-deleted children's records — full severity, no soft-retention), writes a
+**non-personal** audit record (a salted SHA-256 of the user id and per-collection
+delete counts — no PII), and **invalidates every active session**: the current token
+`401`s on the very next request.
+
+> **Documented scope:** the account **login itself is retained** (the `User` and
+> connected-account records are a separate follow-up decision), so after erasure the
+> user can sign back in to an empty account. `Suggestion` (E4) and `ActivityLog` (E5)
+> join the cascade automatically once those models exist.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "confirm_email": "parent@example.com" }
+```
+
+**Response:** `200 OK`
+
+```json
+{
+  "erased": true,
+  "deleted_counts": { "profiles": 1, "family_members": 3 },
+  "message": "Your household data has been erased and all sessions signed out."
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `confirmation_required` | `confirm_email` missing/blank |
+| 400 | `confirmation_mismatch` | `confirm_email` does not match the account email |
+| 401 | `unauthorized` | Missing/invalid session |

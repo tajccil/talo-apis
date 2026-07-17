@@ -145,7 +145,48 @@ def collect():
         g.current_user, current_app.config, message, state,
         conversation_id=conversation_id, user_location=user_location,
         attachment_ids=attachment_ids, timezone=timezone,
+        client_ip=request.remote_addr,
     ))
+
+
+@automation_bp.post("/collect/async")
+@login_required
+@limiter.limit(_automation_limit)
+def collect_async():
+    """Non-blocking variant of ``/collect``: enqueue the (blocking, LLM-bound)
+    turn as an ``AsyncJob`` and return ``{job_id, status}`` immediately (202), so
+    the HTTP worker isn't held for the LLM call. Poll ``GET /api/jobs/<id>`` or
+    subscribe to ``GET /api/jobs/<id>/stream``; the finished job's ``result`` has
+    the identical shape ``/collect`` returns. When the queue is disabled or Redis
+    is down the job runs inline and comes back already ``completed``.
+
+    Same request body as ``/collect``. The synchronous ``/collect`` is unchanged.
+    """
+    from app.models import JOB_KIND_COLLECT
+    from app.tasks import queue as job_queue
+
+    data = request.get_json(silent=True) or {}
+    message = data.get("message", "")
+    if not str(message).strip():
+        return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
+    attachment_ids = data.get("attachment_ids")
+    if not isinstance(attachment_ids, list):
+        attachment_ids = None
+    req = {
+        "message": message,
+        "state": data.get("state"),
+        "conversation_id": data.get("conversation_id"),
+        "user_location": data.get("user_location"),
+        "attachment_ids": attachment_ids,
+        "timezone": data.get("timezone"),
+        # Captured here (request context) so the worker replay can derive an
+        # approximate weather location when the browser sent no coordinates.
+        "client_ip": request.remote_addr,
+    }
+    job = job_queue.enqueue_llm(
+        JOB_KIND_COLLECT, g.current_user, req, conversation_id=data.get("conversation_id")
+    )
+    return jsonify(job.to_public_dict()), 202
 
 
 @automation_bp.post("/chat/stream")
@@ -176,19 +217,77 @@ def chat_stream():
 
     user = g.current_user
     config = current_app.config
+    # Capture the client IP in the request context now: the worker replay and the
+    # in-process generator both run outside it, and it lets weather answer for an
+    # approximate location when the browser sent no coordinates.
+    client_ip = request.remote_addr
+    sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+    # Preferred path: run the (blocking, LLM-bound) turn on a Celery WORKER and
+    # relay its progress over Redis pub/sub, so the gunicorn worker only shuttles
+    # bytes instead of executing Gemini. The worker publishes the SAME events this
+    # endpoint emits in-process (meta/chunk/done/saved/error), so the frontend
+    # contract is byte-identical. We SUBSCRIBE before dispatching so no early
+    # event can be missed (pub/sub has no replay). Falls back to the in-process
+    # generator below when the queue is disabled or Redis is unavailable.
+    from app.tasks import events as job_events
+
+    if config.get("QUEUE_ENABLED") and job_events.available():
+        from app.models import JOB_KIND_CHAT, JOB_QUEUED, AsyncJob
+        from app.tasks.llm_tasks import run_llm_job
+
+        req = {
+            "message": message, "state": state, "conversation_id": conversation_id,
+            "user_location": user_location, "attachment_ids": attachment_ids,
+            "timezone": timezone, "client_ip": client_ip,
+        }
+        job = AsyncJob(user_id=str(user.id), kind=JOB_KIND_CHAT,
+                       conversation_id=conversation_id, request=req, status=JOB_QUEUED)
+        job.add_log("queued")
+        job.save()
+        job_id = str(job.id)
+        pubsub = job_events.open_subscription(job_id)  # subscribe BEFORE dispatch
+        if pubsub is not None:
+            try:
+                run_llm_job.delay(job_id)
+            except Exception:  # noqa: BLE001 - broker vanished -> fall back inline
+                try:
+                    pubsub.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                pubsub = None
+        if pubsub is not None:
+            heartbeat = int(config.get("SSE_HEARTBEAT_SECONDS", 15))
+
+            def gen_queued():
+                try:
+                    for event, data in job_events.listen(pubsub, heartbeat):
+                        if event == "heartbeat":
+                            yield ": keep-alive\n\n"
+                            continue
+                        if event == job_events.EVENT_FINISHED:
+                            return
+                        yield f"event: {event}\ndata: {json.dumps(data)}\n\n"
+                finally:
+                    try:
+                        pubsub.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            return Response(stream_with_context(gen_queued()),
+                            mimetype="text/event-stream", headers=sse_headers)
+        # else: Redis went away between the availability check and subscribing —
+        # fall through to the in-process path so the turn still completes.
 
     def gen():
         for event_name, payload in collect_service.stream_reply(
             user, config, message, state, conversation_id=conversation_id,
             user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
+            client_ip=client_ip,
         ):
             yield f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
 
-    return Response(
-        stream_with_context(gen()),
-        mimetype="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return Response(stream_with_context(gen()), mimetype="text/event-stream", headers=sse_headers)
 
 
 @automation_bp.post("/orchestrate")

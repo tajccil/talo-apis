@@ -142,6 +142,38 @@ def test_weather_with_a_named_place_is_unaffected(app, user):
     assert "Bengaluru" in (r["collected"].get("location") or "")
 
 
+def test_bare_weather_defaults_to_current_location_when_available(app, user):
+    """"what is the weather now" (no place named) uses the user's current
+    location instead of asking, when we actually have it."""
+    r = _collect(user, app, "what is the weather now", user_location=MUMBAI)
+    assert r["tool"] == "weather_current"
+    assert r["collected"]["location"] == "19.076,72.8777"
+    assert r["complete"] is True
+    assert r.get("reply") != "needs_location"
+
+
+def test_bare_weather_uses_fresh_stored_location(app, user):
+    """No per-request location, but a fresh device fix on file -> use it."""
+    from app.models.user_location import UserLocation
+
+    UserLocation(user_id=str(user.id), lat=MUMBAI["lat"], lng=MUMBAI["lng"]).save()
+    r = _collect(user, app, "what's the weather")
+    assert r["tool"] == "weather_current"
+    assert r["collected"]["location"] == "19.076,72.8777"
+    assert r["complete"] is True
+
+
+def test_bare_weather_without_any_location_asks_for_a_city(app, user):
+    """No place named and NO location available -> ask for a city (never guess),
+    rather than dead-ending on a location-permission prompt."""
+    r = _collect(user, app, "what is the weather now")
+    assert r["tool"] == "weather_current"
+    assert r["complete"] is False
+    assert not r["collected"].get("location")
+    assert r.get("reply") != "needs_location"  # a normal "which city?" question
+    assert r.get("questions") or r.get("ask")
+
+
 # --- a non-location query never triggers the location path ------------------
 def test_non_location_query_ignores_user_location(app, user):
     r = _collect(user, app, "what's on my calendar today", user_location=MUMBAI)

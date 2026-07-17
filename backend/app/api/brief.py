@@ -16,16 +16,18 @@ brief_bp = Blueprint("brief", __name__, url_prefix="/api/brief")
 @brief_bp.get("/daily")
 @login_required
 def daily_brief():
-    """Today's Daily Brief for the signed-in user (events-only MVP).
+    """Today's Daily Brief for the signed-in user.
 
-    Optional ``?date=YYYY-MM-DD`` overrides "today". ``weather``/``travel``/
-    ``greeting`` are ``null`` until US-E3-API-2/-3 land.
+    Optional ``?date=YYYY-MM-DD`` overrides "today". For today, ``weather``,
+    ``travel`` and ``greeting`` are populated (US-E3-API-2/-3); each degrades to
+    ``null`` on missing config/location or an upstream failure.
     """
     try:
         brief = get_daily_brief(
             g.current_user,
             date=request.args.get("date"),
             tz_name=current_app.config.get("DEFAULT_TIMEZONE"),
+            cache_ttl_seconds=current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900),
         )
     except ValueError:
         return jsonify({

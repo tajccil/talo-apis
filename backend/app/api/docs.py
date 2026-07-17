@@ -9,8 +9,16 @@ Only what cannot be introspected is declared by hand: request bodies in
 ``_OVERLAY``, query parameters, and the enums that make Swagger UI render a
 dropdown instead of a free-text box.
 
-Served at ``/api/docs`` (UI) and ``/api/openapi.json`` (spec); set
-``ENABLE_API_DOCS=false`` to remove both routes.
+Served at ``/api/docs`` and ``/api/swagger`` (interactive Swagger UI),
+``/api/openapi.json`` (the spec), and ``/api/developer/routes`` (a flat JSON list
+of every registered route — method + path — for debugging "is it mounted?").
+Set ``ENABLE_API_DOCS=false`` to remove all of these routes.
+
+Because the spec (and the routes list) are derived from ``app.url_map`` at
+request time, every registered blueprint is included automatically — there is no
+second list to maintain. The reference SPA's ``/explorer`` fetches
+``/api/openapi.json`` and renders the same live set, so a new endpoint appears in
+both Swagger and the Explorer with zero manual configuration.
 """
 from __future__ import annotations
 
@@ -47,6 +55,8 @@ _PATH_PARAM_SCHEMAS: dict[str, dict] = {
     "workflow_id": _OBJECT_ID,
     "conversation_id": _OBJECT_ID,
     "attachment_id": _OBJECT_ID,
+    "job_id": _OBJECT_ID,
+    "member_id": _OBJECT_ID,
 }
 
 _TAG_DESCRIPTIONS = {
@@ -59,11 +69,17 @@ _TAG_DESCRIPTIONS = {
     "connections": "Connect and revoke third-party accounts.",
     "docs": "This documentation and its OpenAPI spec.",
     "google_oauth": "Google OAuth redirect endpoints.",
+    "jobs": "Async LLM jobs: poll status, cancel, and stream progress for work "
+            "offloaded off the HTTP request path.",
     "location": "Live device-location tracking: the latest fix per user, powering travel planning.",
     "maps": "Directions, places search, geocoding, nearby search, and static maps.",
     "memory": "Long-term user memory: stable facts the assistant remembers across conversations.",
     "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
+    "profile": "Household profile (display name, partner, locale/country/postcode) and "
+               "the GDPR account-erasure endpoint.",
+    "family_members": "Household family members (children, partner) with ages and schools.",
     "system": "Health and diagnostics.",
+    "weather": "Current conditions and multi-day forecast (server-side provider call).",
 }
 
 _ERROR_SCHEMA = {
@@ -210,6 +226,39 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             },
             ["message"],
         ),
+    },
+    ("/api/automation/collect/async", "post"): {
+        "requestBody": _body(
+            {
+                "message": {"type": "string"},
+                "state": {**_OBJ, "description": "Slot-filling state echoed from the prior turn."},
+                "conversation_id": _OBJECT_ID,
+                "attachment_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            ["message"],
+        ),
+        "responses": {
+            "202": {"description": "Job accepted: `{job_id, status}`. Poll `GET /api/jobs/{id}` "
+                                   "or subscribe to `GET /api/jobs/{id}/stream`."},
+        },
+    },
+    ("/api/jobs/{job_id}", "get"): {
+        "responses": {
+            "200": {"description": "Job status/progress/result/error."},
+            "404": {"description": "No such job for this user."},
+        },
+    },
+    ("/api/jobs/{job_id}", "delete"): {
+        "responses": {
+            "200": {"description": "`{cancelled, job_id, status}`. Cancellation is cooperative."},
+            "404": {"description": "No such job for this user."},
+        },
+    },
+    ("/api/jobs/{job_id}/stream", "get"): {
+        "responses": {
+            "200": {"description": "text/event-stream relaying the job's progress events."},
+            "404": {"description": "No such job for this user."},
+        },
     },
     ("/api/automation/chat/stream", "post"): {
         "requestBody": _body(
@@ -459,6 +508,76 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "502": {"description": "`static_map_failed` — upstream Google error."},
         },
     },
+    # --- profile ---
+    ("/api/profile", "put"): {
+        "description": "Upsert the household profile. `display_name` is required; other fields "
+                       "are applied when present. An invalid payload is rejected wholesale (400) "
+                       "with a `details` map — never a partial save.",
+        "requestBody": _body(
+            {
+                "display_name": {"type": "string", "maxLength": 255},
+                "partner_name": {"type": "string", "maxLength": 255, "description": "Send \"\" to clear."},
+                "country_code": {"type": "string", "description": "ISO 3166-1 alpha-2 (e.g. `GB`). Defaults to GB."},
+                "postcode": {"type": "string", "maxLength": 16, "description": "Loosely validated per country."},
+                "locale": {"type": "string", "description": "e.g. `en-GB`. Defaults to en-GB."},
+            },
+            ["display_name"],
+        ),
+        "responses": {
+            "200": {"description": "Profile saved; returns the full profile with `exists: true`."},
+            "400": {"description": "`validation_error` with a `details` map of field errors."},
+        },
+    },
+    ("/api/profile/erasure", "delete"): {
+        "description": "GDPR erasure (CAT 12). Verified by re-typing your account email in "
+                       "`confirm_email`. Hard-deletes the household data, writes a non-personal "
+                       "audit record, and invalidates every active session (the current token 401s "
+                       "immediately afterward). The account login itself is retained.",
+        "requestBody": _body(
+            {"confirm_email": {"type": "string", "format": "email",
+                               "description": "Must match your account email."}},
+            ["confirm_email"],
+        ),
+        "responses": {
+            "200": {"description": "`{erased: true, deleted_counts: {...}}`."},
+            "400": {"description": "`confirmation_required` or `confirmation_mismatch`."},
+        },
+    },
+
+    # --- family_members ---
+    ("/api/family-members", "post"): {
+        "requestBody": _body(
+            {
+                "name": {"type": "string", "maxLength": 255},
+                "relationship": {"type": "string", "maxLength": 50, "default": "child"},
+                "date_of_birth": {"type": "string", "format": "date", "description": "ISO `YYYY-MM-DD`, not in the future."},
+                "school": {"type": "string", "maxLength": 255},
+            },
+            ["name"],
+        ),
+        "responses": {
+            "201": {"description": "Family member created."},
+            "400": {"description": "`validation_error` with a `details` map of field errors."},
+        },
+    },
+    ("/api/family-members/{member_id}", "patch"): {
+        "requestBody": _body(
+            {
+                "name": {"type": "string", "maxLength": 255},
+                "relationship": {"type": "string", "maxLength": 50},
+                "date_of_birth": {"type": "string", "format": "date"},
+                "school": {"type": "string", "maxLength": 255},
+            }
+        ),
+        "responses": {"404": {"description": "`not_found` — unknown or owned by another user."}},
+    },
+    ("/api/family-members/{member_id}", "delete"): {
+        "responses": {
+            "200": {"description": "`{deleted: true, id}`. Soft delete (stamps `deleted_at`)."},
+            "404": {"description": "`not_found` — unknown, already deleted, or owned by another user."},
+        },
+    },
+
     ("/api/location/ping", "post"): {
         "requestBody": _body(
             {
@@ -473,6 +592,20 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "responses": {
             "200": {"description": "Location stored; returns the latest fix."},
             "400": {"description": "`invalid_location` — coordinates missing or out of range."},
+        },
+    },
+
+    ("/api/weather", "get"): {
+        "parameters": [
+            _q("location", {"type": "string"}, "City name or 'lat,lng'.", required=True),
+            _q("forecast", {"type": "boolean"}, "Return a multi-day forecast instead of current."),
+            _q("days", {"type": "integer"}, "Forecast days (<=10); used with forecast=1."),
+        ],
+        "responses": {
+            "200": {"description": "Weather JSON — current conditions, or a forecast."},
+            "400": {"description": "`bad_request` — 'location' is required."},
+            "502": {"description": "`upstream_service_error` — provider error (e.g. Weather API not enabled for the key)."},
+            "503": {"description": "`maps_not_configured` — GOOGLE_MAPS_API_KEY is unset."},
         },
     },
 }
@@ -616,3 +749,38 @@ def openapi_json():
 def swagger_ui():
     """Interactive Swagger UI for exploring and calling the API."""
     return render_template_string(_SWAGGER_HTML, spec_url="/api/openapi.json")
+
+
+@docs_bp.get("/swagger")
+def swagger_alias():
+    """Alias of ``/api/docs`` — the friendlier ``/api/swagger`` name. Same
+    auto-discovered spec, same interactive UI."""
+    return render_template_string(_SWAGGER_HTML, spec_url="/api/openapi.json")
+
+
+@docs_bp.get("/developer/routes")
+def developer_routes():
+    """Developer-only: every route currently registered by the app.
+
+    A flat, dynamically-derived list (``method`` + ``path``, plus the Flask
+    endpoint and whether it needs auth) — the ground truth for "what is actually
+    mounted", useful for spotting a route that's implemented but undocumented.
+    Reads ``app.url_map`` at request time, so it never drifts. Gated by
+    ``ENABLE_API_DOCS`` (this whole blueprint is)."""
+    app = current_app
+    routes = []
+    for rule in app.url_map.iter_rules():
+        if rule.endpoint == "static":
+            continue
+        methods = sorted(rule.methods - {"HEAD", "OPTIONS"})
+        view = app.view_functions.get(rule.endpoint)
+        secured = bool(getattr(view, "__login_required__", False))
+        for method in methods:
+            routes.append({
+                "method": method,
+                "path": _openapi_path(rule),
+                "endpoint": rule.endpoint,
+                "auth": secured,
+            })
+    routes.sort(key=lambda r: (r["path"], r["method"]))
+    return jsonify({"count": len(routes), "routes": routes})

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth/useAuth";
 import {
@@ -8,14 +8,18 @@ import {
   HttpMethod,
   pathParamNames,
 } from "../lib/apiCatalog";
+import { loadLiveCatalog } from "../lib/openapiToCatalog";
 
 // -----------------------------------------------------------------------------
 // API Explorer — a reference/developer console that surfaces EVERY backend
 // endpoint and lets you exercise it. This page is only in the reference
 // frontend; it does not affect the production app.
+//
+// Source of truth is the backend's LIVE OpenAPI spec (GET /api/openapi.json),
+// derived from app.url_map — so every registered route (including brand-new
+// blueprints) appears here automatically, with no manual catalog edits. The
+// bundled static API_CATALOG is only an offline fallback if the spec can't load.
 // -----------------------------------------------------------------------------
-
-const TOTAL = API_CATALOG.reduce((n, g) => n + g.endpoints.length, 0);
 
 interface ResultState {
   status: number;
@@ -64,7 +68,9 @@ function EndpointCard({ ep }: { ep: Endpoint }) {
         for (const [k, v] of Object.entries(extraFields)) if (v) form.append(k, v);
         res = await fetch(url, { method: ep.method, credentials: "include", body: form });
       } else {
-        const hasBody = ep.bodyExample != null && (ep.method === "POST" || ep.method === "PATCH");
+        const hasBody =
+          ep.bodyExample != null &&
+          (ep.method === "POST" || ep.method === "PATCH" || ep.method === "PUT");
         res = await fetch(url, {
           method: ep.method,
           credentials: "include",
@@ -181,7 +187,7 @@ function EndpointCard({ ep }: { ep: Endpoint }) {
             </div>
           )}
 
-          {ep.bodyExample != null && !ep.multipart && (
+          {ep.bodyExample != null && !ep.multipart && ep.method !== "GET" && ep.method !== "DELETE" && (
             <div className="ep-fields">
               <label className="ep-label">Request body (JSON)</label>
               <textarea
@@ -244,16 +250,35 @@ function Group({ group }: { group: EndpointGroup }) {
   );
 }
 
-const METHODS: HttpMethod[] = ["GET", "POST", "PATCH", "DELETE"];
+const METHODS: HttpMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
 export default function ApiExplorer() {
   const { user, logout } = useAuth();
   const [q, setQ] = useState("");
   const [methodFilter, setMethodFilter] = useState<HttpMethod | "ALL">("ALL");
 
+  // Prefer the live spec (auto-discovers every route); fall back to the bundled
+  // static catalog if it can't be fetched (backend down / API docs disabled).
+  const [catalog, setCatalog] = useState<EndpointGroup[]>(API_CATALOG);
+  const [source, setSource] = useState<"live" | "static">("static");
+  useEffect(() => {
+    let alive = true;
+    loadLiveCatalog().then((groups) => {
+      if (alive && groups) {
+        setCatalog(groups);
+        setSource("live");
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const total = useMemo(() => catalog.reduce((n, g) => n + g.endpoints.length, 0), [catalog]);
+
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return API_CATALOG.map((g) => ({
+    return catalog.map((g) => ({
       ...g,
       endpoints: g.endpoints.filter((ep) => {
         if (methodFilter !== "ALL" && ep.method !== methodFilter) return false;
@@ -265,7 +290,7 @@ export default function ApiExplorer() {
         );
       }),
     })).filter((g) => g.endpoints.length > 0);
-  }, [q, methodFilter]);
+  }, [q, methodFilter, catalog]);
 
   const shown = filtered.reduce((n, g) => n + g.endpoints.length, 0);
 
@@ -293,10 +318,16 @@ export default function ApiExplorer() {
         <div className="ep-intro">
           <h1 style={{ margin: "0 0 6px" }}>Backend function explorer</h1>
           <p className="muted" style={{ margin: 0 }}>
-            Every backend endpoint ({TOTAL} total), grouped by area. Expand one to fill in
+            Every backend endpoint ({total} total), grouped by area. Expand one to fill in
             parameters and call it live. Requests use your session cookie, so sign in first for
             the <span className="ep-badge">auth</span> routes. This page is reference-only — it
             does not change the production frontend.
+          </p>
+          <p className="muted" style={{ margin: "6px 0 0", fontSize: 13 }}>
+            {source === "live"
+              ? "Auto-discovered from the live OpenAPI spec (/api/openapi.json) — new routes appear here automatically."
+              : "Showing the bundled offline list (couldn't reach /api/openapi.json)."}{" "}
+            Full Swagger UI: <a href="/api/swagger" target="_blank" rel="noreferrer">/api/swagger</a>.
           </p>
         </div>
 

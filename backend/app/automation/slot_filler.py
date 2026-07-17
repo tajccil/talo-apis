@@ -330,6 +330,225 @@ def extract_title(message: str, asking_title: bool) -> str | None:
     return None
 
 
+# --- dynamic activity titles ------------------------------------------------
+
+# Small words that stay lower-case inside a title (never the first word).
+_TITLE_MINOR = {"on", "to", "the", "a", "an", "of", "and", "for", "in", "at", "with"}
+
+# Planning lead-ins that carry no meaning for the title: "I want to go swimming"
+# -> "Swimming". Strips the intention verb and a leading "go (to the)".
+# Contractions ("I'm", "I'd") are normalised to "I am"/"I would" first.
+_ACTIVITY_LEAD = re.compile(
+    r"^\s*(?:please\s+|kindly\s+|so\s+|well\s+)?"
+    r"(?:i\s+(?:want|wanna|need|would\s+like|would\s+love|plan|am\s+planning|"
+    r"intend|hope|wish|fancy|am\s+thinking|am\s+going|am\s+hoping)\s+(?:of\s+|to\s+)?)?"
+    r"(?:go(?:ing)?\s+(?:to\s+the\s+|to\s+|for\s+(?:a\s+|my\s+)?)?)?",
+    re.I,
+)
+# The intention phrase, wherever it sits — used to rescue the activity when a
+# recurrence/date clause leads ("Every weekday I want to study" -> "Study").
+_EMBEDDED_INTENT = re.compile(
+    r"\bi\s+(?:am\s+|would\s+)?(?:want|wanna|need|like|love|plan|planning|"
+    r"intend|hope|wish|fancy|thinking|going)\b",
+    re.I,
+)
+
+
+def _normalise_intent_contractions(message: str) -> str:
+    m = re.sub(r"^(\s*)i'?m\b", r"\1I am", message, count=1, flags=re.I)
+    m = re.sub(r"^(\s*)i'?d\b", r"\1I would", m, count=1, flags=re.I)
+    return m
+
+# Where an activity title ends: a recurrence or date/time clause. Unlike
+# ``_CLAUSE_START`` this does NOT cut on bare prepositions ("on"/"for"/"with"),
+# because those are part of activities like "work on my startup".
+_ACTIVITY_CUT = re.compile(
+    r"\b(?:every|each|daily|weekly|monthly|fortnightly|fortnight|annually|once\s+a|"
+    r"tomorrow|today|tonight|yesterday|next|this\s+(?:week|month|morning|afternoon|evening)|coming|"
+    r"on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|"
+    r"at\s+\d|from\s+\d|by\s+\d|in\s+\d|"
+    r"morning|afternoon|evening|night|noon|midnight)\b",
+    re.I,
+)
+
+
+def _title_case(text: str) -> str:
+    words = text.split()
+    out = []
+    for i, w in enumerate(words):
+        low = w.lower()
+        if i != 0 and low in _TITLE_MINOR:
+            out.append(low)
+        else:
+            out.append(w[0].upper() + w[1:] if w else w)
+    return " ".join(out)
+
+
+def derive_activity_title(message: str) -> str | None:
+    """A Title-Cased event title from the activity in a casual scheduling message.
+
+    "I want to go swimming" -> "Swimming"; "I'm planning to visit London" ->
+    "Visit London"; "I need to revise maths" -> "Revise Maths"; "go to the gym"
+    -> "Gym"; "work on my startup every monday" -> "Work on Startup". Returns
+    ``None`` when nothing meaningful is left (a bare time/date).
+    """
+    if not message:
+        return None
+    title = _derive_activity_once(message)
+    if title:
+        return title
+    # "Every weekday I want to study" — the activity trails an intention phrase
+    # that itself sits after a recurrence/date clause. Re-derive from the tail.
+    m = _EMBEDDED_INTENT.search(_normalise_intent_contractions(message))
+    if m:
+        return _derive_activity_once(_normalise_intent_contractions(message)[m.start():])
+    return None
+
+
+def _derive_activity_once(message: str) -> str | None:
+    stripped = _ACTIVITY_LEAD.sub("", _normalise_intent_contractions(message.strip()), count=1)
+    # Also strip explicit "add/create a calendar event" boilerplate, so a message
+    # that only says that (no real activity) yields no title and we ask instead.
+    stripped = _LEAD_RE.sub("", stripped, count=1)
+    cut = _ACTIVITY_CUT.search(stripped)
+    if cut:
+        stripped = stripped[: cut.start()]
+    # Drop a leading possessive ("my startup" -> "startup") and tidy punctuation.
+    stripped = re.sub(r"\bmy\s+", " ", stripped, flags=re.I)
+    stripped = re.sub(r"\s+", " ", stripped)
+    stripped = re.sub(r"^[\s:,;.\-\"']+|[\s:,;.\-\"']+$", "", stripped)
+    low = stripped.lower()
+    if not stripped or low in _OBJECT_NOUNS:
+        return None
+    # A bare verb / filler / meeting-synonym boilerplate is not an activity.
+    if low in {"go", "do", "have", "some", "something", "it",
+               "a calendar event", "calendar event", "an event", "a meeting",
+               "meet", "sync", "catch up", "catch-up", "1:1", "one on one",
+               "get together", "get-together", "hangout"}:
+        return None
+    return _title_case(stripped)
+
+
+# --- deterministic recurrence -----------------------------------------------
+
+_RECUR_WEEKDAYS = {
+    "monday": "monday", "mon": "monday", "tuesday": "tuesday", "tue": "tuesday",
+    "tues": "tuesday", "wednesday": "wednesday", "wed": "wednesday",
+    "thursday": "thursday", "thu": "thursday", "thurs": "thursday",
+    "friday": "friday", "fri": "friday", "saturday": "saturday", "sat": "saturday",
+    "sunday": "sunday", "sun": "sunday",
+}
+_ORDINALS = {"first": 1, "1st": 1, "third": 3, "3rd": 3, "fourth": 4, "4th": 4,
+             "fifth": 5, "5th": 5, "last": -1}
+_PERIOD_DEFAULT_TIME = {
+    "morning": "08:00", "afternoon": "14:00", "evening": "18:00",
+    "night": "20:00", "tonight": "20:00", "noon": "12:00", "midnight": "00:00",
+}
+
+
+def _weekdays_in(text: str) -> list[str]:
+    days: list[str] = []
+    for m in re.finditer(
+        r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+        r"mon|tue|tues|wed|thu|thurs|fri|sat|sun)s?\b",
+        text, re.I,
+    ):
+        canon = _RECUR_WEEKDAYS[m.group(1).lower()]
+        if canon not in days:
+            days.append(canon)
+    return days
+
+
+def extract_recurrence(message: str) -> dict:
+    """Best-effort recurrence fields from natural language.
+
+    Returns granular ``recurrence*`` fields (matching the collect schema), or
+    ``{}`` when the message implies no repetition. Handles: "every Thursday"
+    (weekly + day), "every second/other Sunday" and "every fortnight" (weekly
+    interval 2), "once a month"/"monthly", "every weekday", "weekends",
+    "every day"/"daily", "every morning" (daily), and "every first Monday"
+    (monthly, nth weekday).
+    """
+    low = (message or "").lower()
+    has_every = bool(re.search(r"\b(every|each)\b", low))
+    plural_days = bool(re.search(
+        r"\b(mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays)\b", low))
+    freq_word = bool(re.search(r"\b(daily|weekly|monthly|yearly|annually|fortnightly|fortnight)\b", low))
+    group_cue = bool(re.search(r"\b(weekday|weekdays|weekend|weekends|business\s+days?)\b", low))
+    once_a = re.search(r"\bonce\s+(?:a|every|per)\s+(day|week|month|year|fortnight)\b", low)
+    if not (has_every or plural_days or freq_word or group_cue or once_a):
+        return {}
+
+    out: dict = {}
+
+    # Interval: "every other/second X" and "fortnight(ly)" => 2; "every third" => 3;
+    # "every N days/weeks/months" => N.
+    interval = 1
+    m = re.search(r"\bevery\s+(\d+)\s+(days?|weeks?|months?|years?)\b", low)
+    if m:
+        interval = int(m.group(1))
+    elif re.search(r"\bfortnight(?:ly)?\b", low) or re.search(r"\bevery\s+(?:other|second)\b", low):
+        interval = 2
+    elif re.search(r"\bevery\s+third\b", low):
+        interval = 3
+
+    days = _weekdays_in(low)
+
+    # nth weekday of the month ("first Monday", "last Friday") — NOT "second/other",
+    # which we read as fortnightly above.
+    setpos = None
+    nth = re.search(
+        r"\b(first|third|fourth|fifth|last|1st|3rd|4th|5th)\s+"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+        low,
+    )
+    if nth:
+        setpos = _ORDINALS[nth.group(1)]
+        days = [nth.group(2)]
+
+    # Frequency.
+    freq = None
+    if re.search(r"\b(daily|every\s+day|each\s+day)\b", low) or re.search(r"\bevery\s+(morning|afternoon|evening|night)\b", low) or (once_a and once_a.group(1) == "day"):
+        freq = "daily"
+    elif re.search(r"\b(monthly|every\s+month|each\s+month)\b", low) or (once_a and once_a.group(1) == "month"):
+        freq = "monthly"
+    elif re.search(r"\b(yearly|annually|every\s+year|each\s+year)\b", low) or (once_a and once_a.group(1) == "year"):
+        freq = "yearly"
+    elif re.search(r"\b(weekly|every\s+week|each\s+week)\b", low) or re.search(r"\bfortnight(?:ly)?\b", low) or (once_a and once_a.group(1) in ("week", "fortnight")):
+        freq = "weekly"
+
+    if setpos is not None:
+        freq = "monthly"
+    elif re.search(r"\b(weekday|weekdays|business\s+days?)\b", low):
+        freq, days = "weekly", ["monday", "tuesday", "wednesday", "thursday", "friday"]
+    elif re.search(r"\b(weekend|weekends)\b", low):
+        freq, days = "weekly", ["saturday", "sunday"]
+
+    if freq is None:
+        freq = "weekly" if days else None
+    if freq is None:
+        return {}
+
+    out["recurrenceFreq"] = freq
+    if interval > 1:
+        out["recurrenceInterval"] = interval
+    if days and freq in ("weekly", "monthly"):
+        out["recurrenceDaysOfWeek"] = days
+    if setpos is not None:
+        out["recurrenceSetpos"] = setpos
+    return out
+
+
+def period_default_time(message: str) -> str | None:
+    """A default HH:MM for a lone part-of-day ('every morning' -> 08:00)."""
+    low = (message or "").lower()
+    for word, hm in _PERIOD_DEFAULT_TIME.items():
+        if re.search(rf"\b{word}\b", low):
+            return hm
+    return None
+
+
 # --- the calendar / meet extractor ----------------------------------------
 
 def extract_calendar(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
@@ -343,6 +562,12 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
     title = extract_title(message, asking_title)
     if title and not collected.get("title"):
         out["title"] = title
+    # Casual scheduling ("I want to go swimming tomorrow") names no event
+    # explicitly — derive a title from the activity itself.
+    if not out.get("title") and not collected.get("title") and not asking_title:
+        activity = derive_activity_title(message)
+        if activity:
+            out["title"] = activity
 
     # Date.
     iso_date = resolve_date(message, now)
@@ -385,6 +610,18 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
         end_date = resolve_date(tail, now)
         if end_date and end_date != out.get("startDate") and end_date != collected.get("startDate"):
             out["endDate"] = end_date
+
+    # Recurrence ("every Thursday", "once a month") — fill only what's not set.
+    for key, value in extract_recurrence(message).items():
+        if not collected.get(key):
+            out[key] = value
+
+    # A lone part of day ("every morning", "in the evening") with no clock time
+    # implies a sensible default start time, so we don't have to ask.
+    if not out.get("startTime") and not have_start and not times:
+        default = period_default_time(message)
+        if default:
+            out["startTime"] = default
 
     return out
 
@@ -578,8 +815,17 @@ def extract_update_event(message: str, collected: dict, asked: list[str], now: d
             out["newTitle"] = nt
 
     cal = extract_calendar(message, collected, asked, now)
-    for key in ("startDate", "startTime", "endTime", "duration", "location"):
-        if cal.get(key) and not collected.get(key):
+    copy_keys = [
+        "startTime", "endTime", "duration", "location",
+        "recurrenceFreq", "recurrenceInterval", "recurrenceDaysOfWeek", "recurrenceSetpos",
+    ]
+    # A weekday named as part of a recurrence change ("change it to every Tuesday")
+    # is the new recurring day, not a one-off date to move the event to — so don't
+    # also carry a startDate parsed from that same weekday.
+    if not cal.get("recurrenceDaysOfWeek"):
+        copy_keys.insert(0, "startDate")
+    for key in copy_keys:
+        if cal.get(key) not in (None, "", [], {}) and not collected.get(key):
             out[key] = cal[key]
 
     return out

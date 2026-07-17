@@ -548,6 +548,7 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
 }
 .method.get { background: #1a73e8; }
 .method.post { background: #137333; }
+.method.put { background: #7048e8; }
 .method.patch { background: #b06000; }
 .method.delete { background: #c5221f; }
 

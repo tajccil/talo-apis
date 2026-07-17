@@ -23,6 +23,9 @@ def issue_session_token(user: User) -> str:
     payload = {
         "sub": str(user.id),
         "email": user.email,
+        # Session epoch: lets a user invalidate all their outstanding tokens by
+        # bumping User.session_epoch (see get_current_user + erasure_service).
+        "sepoch": int(user.session_epoch or 0),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl)).timestamp()),
     }
@@ -57,9 +60,17 @@ def get_current_user() -> User | None:
     if not user_id:
         return None
     try:
-        return User.objects(id=user_id).first()
+        user = User.objects(id=user_id).first()
     except Exception:
         return None
+    if user is None:
+        return None
+    # Reject a token whose session epoch is stale (all sessions were invalidated,
+    # e.g. by erasure). A legacy token without the claim defaults to 0, which
+    # matches a user's default epoch, so pre-existing sessions stay valid.
+    if int(data.get("sepoch", 0)) != int(user.session_epoch or 0):
+        return None
+    return user
 
 
 def login_required(fn):

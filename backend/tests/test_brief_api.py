@@ -179,9 +179,15 @@ def test_brief_enriches_today_with_weather_and_travel(app, make_user, auth_heade
                         lambda self, a, p: {"status": "ok"})
     location_service.save_location(user, {"lat": 19.0, "lng": 72.8})
 
-    # An event later TODAY with a location.
+    # An event later TODAY with a location. Clamp to end-of-day (UTC) so the event
+    # never rolls into TOMORROW when the suite runs within 3h of UTC midnight —
+    # otherwise the brief (correctly) filters it out of "today's events" and the
+    # travel card is empty, making this test flaky by wall-clock time.
     now = datetime.now(timezone.utc)
-    later = now.replace(microsecond=0) + timedelta(hours=3)
+    later = min(
+        now.replace(microsecond=0) + timedelta(hours=3),
+        now.replace(hour=23, minute=59, second=0, microsecond=0),
+    )
     monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
                         lambda u, start, end: [_event("Board meeting", _iso(later), location="HQ Tower")])
 
@@ -202,3 +208,23 @@ def test_brief_enriches_today_with_weather_and_travel(app, make_user, auth_heade
     assert body["travel"]["destination"] == "HQ Tower"
     assert any("Leave by 2:10 PM" in s for s in body["suggestions"])
     assert any("Traffic" in s for s in body["suggestions"])
+
+
+def test_daily_brief_greeting_includes_name_and_event_count(app, make_user, auth_headers, client, monkeypatch):
+    """US-E3-API-3: today's greeting carries the user's name and the real count."""
+    user = make_user()  # display_name == "Test User"
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
+                        lambda u, start, end: [_event("Standup", _iso(now))])
+    body = client.get("/api/brief/daily", headers=auth_headers(user)).get_json()
+    assert "Test User" in body["greeting"]
+    assert "1 event today" in body["greeting"]
+
+
+def test_daily_brief_greeting_free_day_when_no_events(app, make_user, auth_headers, client, monkeypatch):
+    user = make_user()
+    monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
+                        lambda u, start, end: [])
+    body = client.get("/api/brief/daily", headers=auth_headers(user)).get_json()
+    assert "free day" in body["greeting"]
+    assert "0 events" not in body["greeting"]

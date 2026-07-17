@@ -49,6 +49,13 @@ class User(Document):
     created_at = DateTimeField(default=utcnow)
     last_login_at = DateTimeField()
 
+    # Bumped to invalidate all outstanding session JWTs for this user (e.g. on
+    # account erasure — US-E2-API-3). The session token carries this value as a
+    # claim and `get_current_user` rejects a token whose epoch is stale. A token
+    # minted before this field existed has no claim and defaults to 0, matching
+    # the default here, so existing sessions keep working until a bump.
+    session_epoch = IntField(default=0)
+
     @property
     def has_password(self) -> bool:
         return bool(self.password_hash)

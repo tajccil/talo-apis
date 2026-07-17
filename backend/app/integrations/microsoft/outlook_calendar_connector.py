@@ -64,7 +64,9 @@ def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
             {"emailAddress": {"address": e}, "type": "required"} for e in params["attendees"]
         ]
     if params.get("recurrence"):
-        body["recurrence"] = _build_recurrence(params["recurrence"], params.get("start"))
+        recurrence = _build_recurrence(params["recurrence"], params.get("start"))
+        if recurrence:
+            body["recurrence"] = recurrence
     if params.get("reminder_minutes") is not None:
         minutes = int(params["reminder_minutes"])
         body["isReminderOn"] = minutes > 0
@@ -91,10 +93,22 @@ def _weekday_name(start_iso: str) -> str | None:
         return None
 
 
-def _build_recurrence(rec: dict, start_iso: str | None) -> dict:
+def _build_recurrence(rec: dict, start_iso: str | None) -> dict | None:
     """Map the provider-agnostic compiled recurrence shape to Graph's
-    ``recurrence.pattern``/``recurrence.range`` event property."""
+    ``recurrence.pattern``/``recurrence.range`` event property.
+
+    An UPDATE may pass a partial change with no frequency ("make it Tuesday").
+    We can't read the existing Graph rule here, so we default a weekday change to
+    a weekly series and otherwise skip recurrence (returning ``None``) rather than
+    reject the whole update — the create path always supplies a frequency.
+    """
     freq = rec.get("freq")
+    if not freq:
+        if rec.get("days_of_week"):
+            rec = {**rec, "freq": "weekly"}
+            freq = "weekly"
+        else:
+            return None
     pattern_type = _RECURRENCE_PATTERN_TYPES.get(freq)
     if not pattern_type:
         raise IntegrationError(f"Unsupported recurrence frequency '{freq}'.")
@@ -289,6 +303,7 @@ class OutlookCalendarConnector(MicrosoftConnector):
             "html_link": event.get("webLink"),
             "start": params.get("start"),
             "end": params.get("end"),
+            "recurrence": params.get("recurrence"),
             "_audit": {"status": "updated", "event_id": params["event_id"]},
         }
 
