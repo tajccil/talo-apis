@@ -36,56 +36,56 @@ _TASK_TITLES = ["Follow up with client", "Prepare report", "Review pull request"
 
 QUESTIONS: dict[str, list[dict]] = {
     "gmail_send_message": [
-        _q("to", "Who should receive the email?", "email_list", "name@example.com"),
-        _q("subject", "What subject should I use?", "text", "Deployment update"),
-        _q("body", "What should the email say?", "textarea", "Write the message body"),
+        _q("to", "Who would you like to send it to?", "email_list", "name@example.com"),
+        _q("subject", "What should the subject be?", "text", "Deployment update"),
+        _q("body", "And what would you like it to say?", "textarea", "Write the message body"),
     ],
     "gmail_create_draft": [
-        _q("to", "Who should the draft be addressed to?", "email_list", "name@example.com"),
-        _q("subject", "What subject should I use?", "text", "Deployment update"),
-        _q("body", "What should the draft say?", "textarea", "Write the message body"),
+        _q("to", "Who should I address the draft to?", "email_list", "name@example.com"),
+        _q("subject", "What should the subject be?", "text", "Deployment update"),
+        _q("body", "And what would you like it to say?", "textarea", "Write the message body"),
     ],
     "calendar_create_event": [
-        _q("title", "What should the calendar event be called?", "text", "Deployment meeting", _EVENT_TITLES),
-        _q("start", "What date and start time should I schedule it for?", "datetime"),
-        _q("end", "What date and end time should I use?", "datetime"),
+        _q("title", "What shall I call it?", "text", "Deployment meeting", _EVENT_TITLES),
+        _q("start", "When would you like it — what date and start time?", "datetime"),
+        _q("end", "And when should it finish?", "datetime"),
     ],
     "meet_create_meeting": [
-        _q("title", "What should the Meet meeting be called?", "text", "Deployment meeting", _EVENT_TITLES),
-        _q("start", "What date and start time should I schedule it for?", "datetime"),
-        _q("end", "What date and end time should I use?", "datetime"),
-        _q("attendees", "Who should be invited?", "email_list", "name@example.com"),
+        _q("title", "What shall I call the meeting?", "text", "Deployment meeting", _EVENT_TITLES),
+        _q("start", "When would you like it — what date and start time?", "datetime"),
+        _q("end", "And when should it finish?", "datetime"),
+        _q("attendees", "Who would you like to invite?", "email_list", "name@example.com"),
     ],
     "calendar_cancel_event": [
-        _q("title", "Which event should I cancel?", "text", "Client meeting", _EVENT_TITLES),
+        _q("title", "Which one would you like me to cancel?", "text", "Client meeting", _EVENT_TITLES),
     ],
     "calendar_update_event": [
-        _q("title", "Which event should I update?", "text", "Client meeting", _EVENT_TITLES),
-        _q("start", "What should I change — new time, date, or location?", "datetime"),
+        _q("title", "Which one would you like me to change?", "text", "Client meeting", _EVENT_TITLES),
+        _q("start", "What would you like to change — the time, the date, or where it is?", "datetime"),
     ],
     "calendar_find_free_time": [
-        _q("time_min", "What date and time should the search window start?", "datetime"),
-        _q("time_max", "What date and time should the search window end?", "datetime"),
+        _q("time_min", "From when shall I look?", "datetime"),
+        _q("time_max", "And up until when?", "datetime"),
     ],
     "tasks_create_task": [
-        _q("title", "What task should I create?", "text", "Follow up on deployment", _TASK_TITLES),
+        _q("title", "What would you like the task to be?", "text", "Follow up on deployment", _TASK_TITLES),
     ],
     "contacts_create_contact": [
-        _q("given_name", "What is the contact's first name?", "text", "Alex"),
-        _q("email", "What email should I save for this contact?", "text", "alex@example.com"),
+        _q("given_name", "What's their first name?", "text", "Alex"),
+        _q("email", "And what email shall I save for them?", "text", "alex@example.com"),
     ],
     "maps_search_places": [
-        _q("query", "What place or type of place should I search for?", "text", "cafes near Connaught Place"),
+        _q("query", "What would you like me to look for?", "text", "cafes near Connaught Place"),
     ],
     "maps_get_directions": [
-        _q("origin", "Where should the route start?", "text", "Mumbai Airport"),
-        _q("destination", "Where should the route end?", "text", "Gateway of India"),
+        _q("origin", "Where would you like to set off from?", "text", "Mumbai Airport"),
+        _q("destination", "And where are you heading?", "text", "Gateway of India"),
     ],
     "weather_current": [
-        _q("location", "Which city or place should I check?", "text", "Bengaluru"),
+        _q("location", "Which place shall I check for you?", "text", "Bengaluru"),
     ],
     "weather_forecast": [
-        _q("location", "Which city or place should I forecast?", "text", "Bengaluru"),
+        _q("location", "Which place would you like the forecast for?", "text", "Bengaluru"),
     ],
 }
 

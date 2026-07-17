@@ -3,6 +3,7 @@ requiring preview + approval. Can also attach a Google Meet link on create.
 """
 from __future__ import annotations
 
+import re
 import uuid
 
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
@@ -13,6 +14,8 @@ _RRULE_DAY = {
     "monday": "MO", "tuesday": "TU", "wednesday": "WE", "thursday": "TH",
     "friday": "FR", "saturday": "SA", "sunday": "SU",
 }
+_FREQ_FROM_RRULE = {v: k for k, v in _RRULE_FREQ.items()}
+_DAY_FROM_RRULE = {v: k for k, v in _RRULE_DAY.items()}
 
 
 def _rrule_from_recurrence(recurrence: dict) -> str | None:
@@ -29,14 +32,107 @@ def _rrule_from_recurrence(recurrence: dict) -> str | None:
         days = [_RRULE_DAY[d] for d in recurrence["days_of_week"] if d in _RRULE_DAY]
         if days:
             parts.append("BYDAY=" + ",".join(days))
-    if freq == "MONTHLY" and recurrence.get("day_of_month"):
-        parts.append(f"BYMONTHDAY={int(recurrence['day_of_month'])}")
+    if freq == "MONTHLY":
+        # "first Monday" -> BYDAY=1MO / "last Friday" -> BYDAY=-1FR.
+        setpos = recurrence.get("setpos")
+        day = (recurrence.get("days_of_week") or [None])[0]
+        if setpos and day in _RRULE_DAY:
+            parts.append(f"BYDAY={int(setpos)}{_RRULE_DAY[day]}")
+        elif recurrence.get("day_of_month"):
+            parts.append(f"BYMONTHDAY={int(recurrence['day_of_month'])}")
     end = recurrence.get("end") or {}
     if end.get("type") == "after" and end.get("count"):
         parts.append(f"COUNT={int(end['count'])}")
     elif end.get("type") == "on_date" and end.get("date"):
         parts.append(f"UNTIL={str(end['date']).replace('-', '')}T235959Z")
     return "RRULE:" + ";".join(parts)
+
+
+def _first_rrule(recurrence_lines) -> str | None:
+    """The RRULE line from a Google event's ``recurrence`` list, if any."""
+    for line in recurrence_lines or []:
+        if isinstance(line, str) and line.upper().lstrip().startswith("RRULE"):
+            return line
+    return None
+
+
+def _recurrence_from_rrule(rrule: str | None) -> dict | None:
+    """Parse an RFC 5545 RRULE string back into the provider-agnostic dict.
+
+    The inverse of :func:`_rrule_from_recurrence`, used to merge a partial
+    change ("make it Tuesday") onto an event's existing rule. Returns ``None``
+    when the string carries no usable frequency.
+    """
+    if not rrule:
+        return None
+    body = rrule.split(":", 1)[1] if ":" in rrule else rrule
+    parts = dict(p.split("=", 1) for p in body.split(";") if "=" in p)
+    freq = _FREQ_FROM_RRULE.get(parts.get("FREQ", "").upper())
+    if not freq:
+        return None
+    out: dict = {"freq": freq, "interval": int(parts.get("INTERVAL") or 1)}
+    if parts.get("BYDAY"):
+        days, setpos = [], None
+        for tok in parts["BYDAY"].split(","):
+            m = re.match(r"([+-]?\d+)?([A-Z]{2})", tok.strip().upper())
+            if not m:
+                continue
+            if m.group(1):
+                setpos = int(m.group(1))
+            day = _DAY_FROM_RRULE.get(m.group(2))
+            if day:
+                days.append(day)
+        if days:
+            out["days_of_week"] = days
+        if setpos is not None:
+            out["setpos"] = setpos
+    if parts.get("BYMONTHDAY"):
+        try:
+            out["day_of_month"] = int(parts["BYMONTHDAY"])
+        except ValueError:
+            pass
+    if parts.get("COUNT"):
+        try:
+            out["end"] = {"type": "after", "count": int(parts["COUNT"])}
+        except ValueError:
+            pass
+    elif parts.get("UNTIL"):
+        m = re.match(r"(\d{4})(\d{2})(\d{2})", parts["UNTIL"])
+        if m:
+            out["end"] = {"type": "on_date", "date": f"{m.group(1)}-{m.group(2)}-{m.group(3)}"}
+    else:
+        out["end"] = {"type": "never"}
+    return out
+
+
+def _merge_recurrence(base: dict, change: dict) -> dict:
+    """Overlay a partial recurrence ``change`` onto an event's existing ``base``.
+
+    Carries the current frequency/interval/end forward and applies only what the
+    user actually changed, so "make it Tuesday" on a weekly-Thursday series yields
+    a weekly-Tuesday rule (old rule replaced, not appended).
+    """
+    merged = dict(base)
+    if change.get("freq"):
+        merged["freq"] = change["freq"]
+    if change.get("interval") is not None:
+        merged["interval"] = change["interval"]
+    if change.get("days_of_week"):
+        merged["days_of_week"] = change["days_of_week"]
+        # Switching to a weekday-based rule drops a stale day-of-month.
+        if change.get("setpos") is None:
+            merged.pop("day_of_month", None)
+    if change.get("setpos") is not None:
+        merged["setpos"] = change["setpos"]
+    elif change.get("days_of_week"):
+        merged.pop("setpos", None)
+    if change.get("day_of_month") is not None:
+        merged["day_of_month"] = change["day_of_month"]
+        merged.pop("days_of_week", None)
+        merged.pop("setpos", None)
+    if change.get("end") is not None:
+        merged["end"] = change["end"]
+    return merged
 
 
 class CalendarConnector(GoogleConnector):
@@ -174,9 +270,60 @@ class CalendarConnector(GoogleConnector):
             preview["google_meet"] = "A Google Meet link will be added."
         return preview
 
+    def _prepare_update(self, params: dict) -> dict:
+        """Resolve to the series master and complete a partial recurrence change.
+
+        Two jobs, both best-effort (a failed lookup must never block an update):
+
+        * **Instance -> master.** A recurring hit resolved from a calendar search
+          can be a single *instance* (id ``master_YYYYMMDDT...``). Patching that
+          creates a one-off exception, not a series change — so we follow
+          ``recurringEventId`` to the master and patch that instead. This is what
+          keeps "move it to Tuesdays" from leaving a duplicate.
+        * **Partial recurrence -> full rule.** "Make it Tuesday" changes only the
+          day, so the compiled recurrence has no frequency. We read the master's
+          current RRULE and merge the change onto it, so the patch REPLACES the
+          old rule (weekly-Thursday) with the new one (weekly-Tuesday) rather
+          than leaving the old recurrence untouched.
+        """
+        event_id = params.get("event_id")
+        if not event_id:
+            return params
+        cal_id = params.get("calendar_id", "primary")
+        try:
+            event = self._service().events().get(calendarId=cal_id, eventId=event_id).execute()
+        except Exception:  # noqa: BLE001 - best-effort; never block the update
+            return params
+
+        master = event
+        if event.get("recurringEventId"):
+            params = {**params, "event_id": event["recurringEventId"]}
+            try:
+                master = self._service().events().get(
+                    calendarId=cal_id, eventId=event["recurringEventId"],
+                ).execute()
+            except Exception:  # noqa: BLE001
+                master = event
+
+        rec = params.get("recurrence")
+        if isinstance(rec, dict) and not rec.get("freq"):
+            existing = _recurrence_from_rrule(_first_rrule(master.get("recurrence")))
+            if existing:
+                params = {**params, "recurrence": _merge_recurrence(existing, rec)}
+            elif rec.get("days_of_week"):
+                # No existing rule to read, but a weekday change strongly implies
+                # a weekly series — the common case for a day-only change.
+                params = {**params, "recurrence": {**rec, "freq": "weekly"}}
+            else:
+                # Can't form a valid rule from the fragment — drop it rather than
+                # send an incomplete recurrence the API would reject.
+                params = {k: v for k, v in params.items() if k != "recurrence"}
+        return params
+
     def preview_update_event(self, params: dict) -> dict:
         if not params.get("event_id"):
             raise IntegrationError("'event_id' is required.")
+        params = self._prepare_update(params)
         return {"summary": "Update calendar event", "event_id": params["event_id"],
                 "conflicts": self._conflict_warnings(params),
                 "changes": self._build_event_body(params)}
@@ -216,6 +363,7 @@ class CalendarConnector(GoogleConnector):
         }
 
     def execute_update_event(self, params: dict) -> dict:
+        params = self._prepare_update(params)
         event = self._service().events().patch(
             calendarId=params.get("calendar_id", "primary"),
             eventId=params["event_id"],
@@ -229,6 +377,9 @@ class CalendarConnector(GoogleConnector):
             "html_link": event.get("htmlLink"),
             "start": params.get("start"),
             "end": params.get("end"),
+            # The rule actually applied (merged from the existing one for a
+            # day-only change) so the confirmation can say "now on Tuesdays".
+            "recurrence": params.get("recurrence"),
         }
 
     def execute_cancel_event(self, params: dict) -> dict:

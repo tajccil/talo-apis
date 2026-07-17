@@ -63,6 +63,70 @@ def test_operation_ids_are_unique(spec):
     assert len(ids) == len(set(ids))
 
 
+def test_no_duplicate_path_method_operations(spec):
+    """The spec must never list the same (path, method) twice."""
+    seen = set()
+    for path, method, _ in _operations(spec):
+        key = (path, method)
+        assert key not in seen, f"duplicate operation: {method.upper()} {path}"
+        seen.add(key)
+
+
+# --- E2 (profiles / family / erasure) are discoverable -------------------
+def test_e2_endpoints_are_documented(spec):
+    """The exact symptom that started this: E2 endpoints must appear in the spec
+    (they auto-appear because build_spec reads the url_map)."""
+    paths = spec["paths"]
+    assert set(paths["/api/profile"]) >= {"get", "put"}
+    assert set(paths["/api/family-members"]) >= {"get", "post"}
+    assert set(paths["/api/family-members/{member_id}"]) >= {"patch", "delete"}
+    assert "delete" in paths["/api/profile/erasure"]
+
+
+def test_e2_operations_grouped_by_blueprint_tag(spec):
+    assert spec["paths"]["/api/profile"]["get"]["tags"] == ["profile"]
+    assert spec["paths"]["/api/family-members"]["get"]["tags"] == ["family_members"]
+
+
+# --- new developer endpoints ---------------------------------------------
+def test_swagger_alias_is_served(client):
+    r = client.get("/api/swagger")
+    assert r.status_code == 200
+    assert "/api/openapi.json" in r.get_data(as_text=True)
+
+
+def test_docs_routes_disabled_when_api_docs_off():
+    """Production safety: with ENABLE_API_DOCS off (the default outside
+    development), every docs/spec/route-dump endpoint is unregistered → 404."""
+    from app import create_app
+    from app.config import TestConfig
+
+    class NoDocsConfig(TestConfig):
+        ENABLE_API_DOCS = False
+
+    app = create_app(NoDocsConfig)
+    c = app.test_client()
+    for path in ("/api/docs", "/api/swagger", "/api/openapi.json", "/api/developer/routes"):
+        assert c.get(path).status_code == 404, f"{path} should be 404 when docs are off"
+
+
+def test_developer_routes_matches_the_url_map(app, client):
+    """GET /api/developer/routes must list EVERY registered route, exactly."""
+    registered = set()
+    for rule in app.url_map.iter_rules():
+        if rule.endpoint == "static":
+            continue
+        for method in rule.methods - {"HEAD", "OPTIONS"}:
+            registered.add((method, docs_module._openapi_path(rule)))
+    data = client.get("/api/developer/routes").get_json()
+    listed = {(r["method"], r["path"]) for r in data["routes"]}
+    assert listed == registered
+    assert data["count"] == len(registered)
+    # E2 present, and auth flag surfaced.
+    profile_put = next(r for r in data["routes"] if r["path"] == "/api/profile" and r["method"] == "PUT")
+    assert profile_put["auth"] is True
+
+
 def test_every_tag_used_has_a_description(spec):
     for tag in spec["tags"]:
         assert tag["description"], f"tag {tag['name']} has no description"

@@ -25,6 +25,7 @@ services:
       # Docker-internal hostnames — must stay here, cannot come from backend/.env.
       MONGODB_URI: mongodb://db:27017/automation_hub
       QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0
       # ENABLE_DEV_LOGIN_PAGE intentionally omitted (defaults to false) - it mints
       # session tokens without real auth and must never be enabled in production.
     ports:
@@ -36,6 +37,39 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  # Redis: broker + result backend for the Celery job queue, and the pub/sub bus
+  # the streaming job endpoints relay. If this is down the app still works — the
+  # queue degrades to inline execution.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  # Celery worker: runs the blocking Gemini/LLM jobs off the HTTP workers.
+  # --concurrency caps how many LLM calls run at once (the "llm" queue).
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery worker -Q llm,default --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://db:27017/automation_hub
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./backend/uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
       qdrant:
         condition: service_started
 
@@ -58,3 +92,4 @@ services:
 volumes:
   mongodata:
   qdrant_data:
+  # redis is ephemeral locally (broker/pub-sub only); no volume needed.

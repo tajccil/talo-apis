@@ -30,9 +30,21 @@ except Exception:  # pragma: no cover
 
 import requests
 
+from app.integrations.core.circuit_breaker import CircuitBreaker
+
 log = logging.getLogger(__name__)
 
 _ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+# Protect Gemini from a thundering herd during an outage: after several
+# consecutive TRANSPORT failures (timeouts/connection errors — the exact failure
+# seen in production) the circuit opens and calls fail fast for the cooldown,
+# instead of every request burning its full 20s timeout. A CircuitOpenError is
+# caught by the same `except Exception` that already degrades to rule-based
+# routing, so behavior is unchanged except that we stop hammering a dead endpoint.
+# HTTP-error responses (4xx/5xx) are handled by the status-code checks below and
+# do NOT trip the breaker (they don't raise), mirroring graph_client's pattern.
+_gemini_breaker = CircuitBreaker(fail_max=5, reset_timeout=30.0, name="gemini")
 
 _SYSTEM = (
     "You are the intent-routing brain of an automation assistant. Your FIRST job is to "
@@ -46,6 +58,17 @@ _SYSTEM = (
     "uploaded file, and follow-ups already answerable from context all take {\"tool\": null}.\n"
     "- Only choose a Google Calendar tool when the user asks about THEIR schedule, THEIR meetings, "
     "THEIR calendar, today's or tomorrow's events, or to create / update / delete a calendar event.\n"
+    "- Everyday statements of intent to DO an activity at a time or on a repeating schedule ARE "
+    "requests to create a calendar event (calendar_create_event). Treat all of these as scheduling: "
+    "'I'm planning to go swimming tomorrow', 'I want to go to the gym every Thursday', 'I'm thinking of "
+    "playing football every Friday evening', 'I'd like to visit my parents every second Sunday', 'I want "
+    "to go shopping once a month', 'every weekday I want to study', 'I want to walk every morning'. Put "
+    "the activity in the calendar — use the activity itself as the title and fill "
+    "startDate/startTime/recurrence from the day, time or schedule mentioned. Do NOT return null and do "
+    "NOT ask whether they want a calendar event; they do.\n"
+    "- But if the activity is itself another tool's job — checking the weather ('I want to know the "
+    "weather'), reading email ('I'd like to see my emails'), getting directions, or listing tasks — "
+    "choose that tool instead of the calendar.\n"
     "- Only choose a Gmail tool when the user EXPLICITLY asks to read, send, draft, reply to, or "
     "manage email. A passing mention of email is not a request to use Gmail.\n"
     "- Only choose another tool (weather, maps, contacts, tasks) when the user explicitly asks for "
@@ -89,19 +112,45 @@ _EXTRACT_SYSTEM = (
     "- A message like 'tomorrow evening at 4 pm' fills BOTH startDate and startTime. A "
     "lone time when a startTime is already collected is the endTime. 'for 1 hour' is a "
     "duration of 60.\n"
-    "- Do not invent a title from filler words; only set a title when the message names "
-    "the event."
+    "- TITLE: derive a concise, Title-Cased title from the ACTIVITY the user describes, even "
+    "when they don't explicitly name an event. Strip planning lead-ins ('I want to', 'I'm "
+    "planning to', 'I'd like to', 'I need to', 'I'm thinking of') and a leading 'go to the'/'go', "
+    "then Title-Case what remains: 'I want to go swimming' -> 'Swimming'; 'I'm planning to visit "
+    "London' -> 'Visit London'; 'I need to revise maths' -> 'Revise Maths'; 'I'd like to play "
+    "cricket' -> 'Play Cricket'; 'work on my startup' -> 'Work on Startup'; 'go to the gym' -> "
+    "'Gym'. Only leave the title unset when there is genuinely no activity (a bare 'schedule "
+    "something tomorrow').\n"
+    "- RECURRENCE: fill the recurrence fields from natural schedules. 'every Thursday' -> "
+    "recurrenceFreq=weekly, recurrenceDaysOfWeek=['thursday']; 'every second/other Sunday' -> "
+    "weekly, recurrenceInterval=2, recurrenceDaysOfWeek=['sunday']; 'every fortnight' -> weekly, "
+    "recurrenceInterval=2; 'once a month'/'monthly' -> monthly; 'once a week'/'weekly' -> weekly; "
+    "'every day'/'daily' -> daily; 'every weekday' -> weekly with recurrenceDaysOfWeek=['monday',"
+    "'tuesday','wednesday','thursday','friday']; 'weekends'/'every weekend' -> weekly, "
+    "recurrenceDaysOfWeek=['saturday','sunday']; 'every first Monday' -> monthly. Only set "
+    "recurrence when the user implies repetition.\n"
+    "- PART OF DAY: when the user gives only a part of the day and no clock time, use a sensible "
+    "default startTime — 'morning' -> 08:00, 'afternoon' -> 14:00, 'evening' -> 18:00, 'night' -> "
+    "20:00. When a recurring activity has no date, set startDate to today's date.\n"
+    "- MODIFYING A RECURRING EVENT: when the already-collected details or the conversation show the "
+    "event repeats (it has a recurrence / a recurring day) and the user names a weekday to change it "
+    "to — 'make it Tuesday', 'actually Tuesday', 'not Thursday, Tuesday instead', 'move it to "
+    "Wednesday', 'I'd rather do it on Tuesdays' — set recurrenceDaysOfWeek to the NEW weekday (this "
+    "changes the recurring day). Do NOT set startDate for that case; startDate is only for moving a "
+    "one-off event to a specific calendar date."
 )
 
 
 _ASK_SYSTEM = (
-    "You are the voice of an automation assistant that is collecting the details it "
-    "needs before it runs an action for the user. You are given the intent, the "
-    "details already collected, and the details still missing. Write ONE short, "
+    "You are the voice of a warm, friendly personal assistant that is collecting the "
+    "details it needs before it runs an action for the user. You are given the intent, "
+    "the details already collected, and the details still missing. Write ONE short, "
     "friendly, natural follow-up question that asks the user for the missing "
     "detail(s) — and nothing else.\n"
     "Rules:\n"
     '- Respond with JSON ONLY, shaped exactly as: {"question": "<your question>"}.\n'
+    "- Write in natural, friendly British English — spelling and idiom (e.g. "
+    '"organise", "Whereabouts…?", "How long would you like it to last?", "Who would '
+    'you like to invite?"). Sound like a helpful person, never an API or a form.\n'
     "- Ask only for what is missing; never re-ask a detail that is already collected.\n"
     "- If several details are missing, ask for them together in one concise sentence.\n"
     "- Sound conversational and specific to the intent. Do NOT mention internal field "
@@ -167,7 +216,9 @@ def _post_json(config, system: str, prompt: str) -> dict | None:
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
     }
     try:
-        resp = requests.post(_ENDPOINT.format(model=model), params={"key": api_key}, json=body, timeout=timeout)
+        resp = _gemini_breaker.call(
+            requests.post, _ENDPOINT.format(model=model), params={"key": api_key}, json=body, timeout=timeout
+        )
     except Exception as exc:  # noqa: BLE001
         log.warning("Gemini request failed: %s", exc)
         return None
@@ -219,7 +270,8 @@ _SUGGEST_SYSTEM = (
     "actions the user might want next.\n"
     "Rules:\n"
     '- Respond with JSON ONLY, shaped exactly as: {"suggestions": ["...", "..."]}.\n'
-    "- Each suggestion is a short imperative phrase (max ~8 words).\n"
+    "- Each suggestion is a short imperative phrase (max ~8 words), in natural "
+    'British English (e.g. "Organise a follow-up", "Add it to my calendar").\n'
     "- Base them on the conversation; never suggest something already just done.\n"
     '- Return {"suggestions": []} when you have nothing useful to offer.'
 )
@@ -370,7 +422,8 @@ def route(config, instruction: str, catalog, history: str | None = None,
     }
 
     try:
-        resp = requests.post(
+        resp = _gemini_breaker.call(
+            requests.post,
             _ENDPOINT.format(model=model),
             params={"key": api_key},
             json=body,

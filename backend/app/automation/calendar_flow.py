@@ -65,6 +65,56 @@ _TIME_OF_DAY = re.compile(
     re.I,
 )
 
+# Casual scheduling: an everyday statement of intent to DO an activity
+# ("I want to go swimming tomorrow", "I'd like to go to the gym every Thursday").
+# There is no create verb or calendar noun, so we recognise the intention itself —
+# but only when it is pinned to a time or a repeating schedule, and it isn't
+# really another service's job (weather, email, tasks, directions).
+_INTENT_LEAD = re.compile(
+    r"\b(?:i\s+want\s+to|i\s+wanna|i\s+need\s+to|i\s+would\s+like\s+to|i'?d\s+like\s+to|"
+    r"i'?d\s+love\s+to|i\s+plan\s+to|i'?m\s+planning\s+to|i\s+am\s+planning\s+to|"
+    r"i'?m\s+thinking\s+of|i\s+am\s+thinking\s+of|i'?m\s+going\s+to|i\s+am\s+going\s+to|"
+    r"i\s+intend\s+to|i\s+fancy|i\s+hope\s+to|let'?s|planning\s+to)\b",
+    re.I,
+)
+_OTHER_DOMAIN = re.compile(
+    r"\b(?:weather|forecast|temperature|e-?mails?|mails?|inbox|messages?|tasks?|to-?dos?|"
+    r"notes?|notebook|onenote|directions?|navigate|route|distance|how\s+far|contacts?)\b",
+    re.I,
+)
+_RECURRENCE_CUE = re.compile(
+    r"\b(?:every|each|daily|weekly|monthly|fortnight(?:ly)?|annually|"
+    r"once\s+a\s+(?:day|week|month|year)|"
+    r"mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays)\b",
+    re.I,
+)
+_DATE_CUE = re.compile(
+    r"\b(?:tomorrow|today|tonight|this\s+(?:morning|afternoon|evening|week)|next\s+week|"
+    r"next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"morning|afternoon|evening|night)\b",
+    re.I,
+)
+
+
+def looks_like_casual_scheduling(message: str) -> bool:
+    """True for "I want to <activity> <when/schedule>" style scheduling requests.
+
+    Requires an intention lead-in AND a time or recurrence cue, and excludes
+    requests that are really another service's job — so "I want to know the
+    weather tomorrow" and "I'd like to see my emails" are not mistaken for events.
+    """
+    low = (message or "").lower()
+    if _OTHER_DOMAIN.search(low):
+        return False
+    if not _INTENT_LEAD.search(low):
+        return False
+    return bool(
+        _RECURRENCE_CUE.search(low)
+        or _DATE_CUE.search(low)
+        or _TIME_OF_DAY.search(low)
+    )
+
 
 def classify_calendar_intent(message: str) -> str | None:
     """Return a calendar tool name when the message is clearly calendar-related.
@@ -100,7 +150,12 @@ def classify_calendar_intent(message: str) -> str | None:
         has_time = bool(re.search(r"\b\d", low)) or any(
             w in low for w in ("tomorrow", "today", "noon", "morning", "afternoon", "evening", " am", " pm")
         )
-        if any(n in low for n in CALENDAR_NOUNS) or has_time:
+        # A weekday or a recurrence word is also a concrete change cue, so
+        # "move swimming to Wednesday" / "make it every Tuesday" read as updates.
+        has_when = has_time or bool(re.search(
+            r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+            r"every|each|weekly|daily|monthly|fortnight|weekday|weekend)\b", low))
+        if any(n in low for n in CALENDAR_NOUNS) or has_when:
             return "calendar_update_event"
 
     # After cancel/update so "delete my reminder" still cancels the event.
@@ -131,6 +186,10 @@ def classify_calendar_intent(message: str) -> str | None:
         or any(n in low for n in CALENDAR_NOUN_CUES)
         or _TIME_OF_DAY.search(low)
     ):
+        return "calendar_create_event"
+
+    # No create verb, but an everyday "I want to <activity> <when>" — schedule it.
+    if not email_context and looks_like_casual_scheduling(low):
         return "calendar_create_event"
 
     if any(

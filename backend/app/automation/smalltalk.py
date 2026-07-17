@@ -26,25 +26,25 @@ CAPABILITIES = (
 )
 
 _GREETING_REPLY = (
-    'Hey there! 👋 I\'m your Google Automation assistant. Just tell me what '
-    'you\'d like to do — like "add a calendar event", "send an email", or '
-    '"what do I have today".'
+    'Hello! 👋 Lovely to see you. I\'m your personal assistant — just tell me '
+    'what you\'d like to sort out, like "pop a swim in for tomorrow", "send an '
+    'email", or "what have I got on today?".'
 )
-_THANKS_REPLY = "You're welcome! 😊 Anything else you'd like me to take care of?"
-_FAREWELL_REPLY = "See you! 👋 Come back whenever you need something automated."
+_THANKS_REPLY = "You're very welcome! 😊 Is there anything else I can help you with?"
+_FAREWELL_REPLY = "Cheerio! 👋 Do pop back whenever you need a hand with anything."
 _HOWAREYOU_REPLY = (
-    "I'm doing great — thanks for asking! 😊 Ready when you are. What would you "
-    "like to automate?"
+    "I'm very well, thank you for asking! 😊 Ready whenever you are — what "
+    "would you like to organise?"
 )
 _CAPABILITIES_REPLY = (
-    "I'm your Google Automation assistant. " + CAPABILITIES + " Just tell me "
-    'what you\'d like to do — for example "add a calendar event", "send an '
-    'email", or "what do I have today".'
+    "Happy to help! " + CAPABILITIES + " Just tell me what you'd like to do — "
+    'for example "add something to my calendar", "send an email", or "what have '
+    'I got on today?".'
 )
 _OFFTOPIC_REPLY = (
-    "Sorry, I can't help with that one — I'm an automation assistant, not a "
-    "general chatbot. But here's what I can do: " + CAPABILITIES + " Just tell "
-    "me what you'd like to automate."
+    "I'm ever so sorry, I can't help with that one — I look after your calendar, "
+    "email, tasks and the like rather than general questions. Here's what I can "
+    "do: " + CAPABILITIES + " What would you like to get sorted?"
 )
 
 # Features that work without a server API key (Google-account/OAuth based), used
@@ -70,9 +70,9 @@ def unavailable_reply(connector_key: str = "") -> str:
         else "that feature isn't set up on this server yet"
     )
     return (
-        "Sorry, I can't do that one right now — " + lead + ". But here's what I "
-        "can help with: " + _AVAILABLE_FEATURES + " Would you like to fetch your "
-        "unread mail, add a calendar event, or set up a Google Meet?"
+        "I'm afraid I can't do that one just now — " + lead + ". But here's what "
+        "I can help with: " + _AVAILABLE_FEATURES + " Shall I fetch your unread "
+        "mail, pop something in your calendar, or set up a Google Meet?"
     )
 
 # Whole-word greetings/thanks/farewells matched against the message's tokens, so
@@ -111,13 +111,13 @@ _STRESS_PHRASES = (
     "too much going on", "can't keep up", "cant keep up",
 )
 _STRESS_REPLY = (
-    "That sounds like a lot. I can help reorganise your day — would you like me "
-    "to look for meetings that could be moved or shortened?"
+    "That does sound like rather a lot. I'd be glad to help you reorganise your "
+    "day — shall I look for anything that could be moved or shortened?"
 )
 _TIRED_PHRASES = ("i'm tired", "im tired", "i am tired", "so tired", "exhausted", "burnt out", "burned out")
-_TIRED_REPLY = "You have a busy schedule today. Would you like me to find a place for a short break?"
+_TIRED_REPLY = "You've got a busy day on. Would you like me to find a spot for a little break?"
 _FORGOT_PHRASES = ("i forgot", "i totally forgot", "forgot about", "slipped my mind")
-_FORGOT_REPLY = "No worries — I can help you organise the rest of your day. What's next on your mind?"
+_FORGOT_REPLY = "No worries at all — I can help you get the rest of your day in order. What's on your mind?"
 _CAPABILITY_PHRASES = (
     "what can you do", "what can u do", "what do you do", "who are you",
     "what are you", "what is this", "what's this", "how do you work",

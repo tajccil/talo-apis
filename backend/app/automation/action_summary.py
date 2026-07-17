@@ -1,4 +1,4 @@
-"""Plain-English "here's what I just did" sentences for completed write actions.
+"""Warm, natural "here's what I just did" sentences for completed write actions.
 
 The chat never shows a raw payload back to the user, so every write intent gets a
 sentence built from the compiled payload (and, where it adds something the user
@@ -6,12 +6,24 @@ cannot otherwise see, the API result — e.g. the Meet link). Owning this in the
 backend keeps every client — this repo's React page, the MCP server, any other
 frontend — saying the same thing.
 
+The voice is friendly British English — a helpful assistant, never an API. So we
+say "Brilliant! I've added …" and "All sorted! I've updated …" rather than
+"Event created." / "Event updated successfully."
+
 ``describe`` returns ``None`` for an intent it does not know, letting the caller
 fall back to its own wording rather than print something wrong.
 """
 from __future__ import annotations
 
 from datetime import datetime
+
+# Ordinal weekday names for a friendly recurrence phrase.
+_WEEKDAY_LABEL = {
+    "monday": "Monday", "tuesday": "Tuesday", "wednesday": "Wednesday",
+    "thursday": "Thursday", "friday": "Friday", "saturday": "Saturday",
+    "sunday": "Sunday",
+}
+_FREQ_UNIT = {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"}
 
 
 def _parse(iso) -> datetime | None:
@@ -65,12 +77,75 @@ def _sentence(*parts: str) -> str:
     return " ".join(p for p in parts if p).rstrip(" .") + "."
 
 
+def _ordinal(n: int) -> str:
+    """1 -> '1st', 2 -> '2nd', 15 -> '15th'."""
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _recurrence_phrase(recurrence: dict | None) -> str:
+    """A friendly "repeating every Thursday" clause, or "" for a one-off event.
+
+    Reads the provider-agnostic recurrence dict (see
+    ``intent_schemas._compile_recurrence``) so the confirmation says how often the
+    event repeats — "You'll now go to the gym every Tuesday."
+    """
+    if not isinstance(recurrence, dict):
+        return ""
+    freq = recurrence.get("freq")
+    # A day-only change ("make it Tuesday") carries no frequency in the payload —
+    # the connector fills it from the existing rule. Read it as weekly so the
+    # confirmation still says "now on Tuesdays" rather than going silent.
+    if not freq and recurrence.get("days_of_week"):
+        freq = "weekly"
+    unit = _FREQ_UNIT.get(freq)
+    if not unit:
+        return ""
+    interval = int(recurrence.get("interval") or 1)
+    days = [
+        _WEEKDAY_LABEL[d] for d in (recurrence.get("days_of_week") or [])
+        if d in _WEEKDAY_LABEL
+    ]
+
+    if freq == "weekly" and days:
+        day_text = _join(days)
+        if interval == 1:
+            core = f"repeating every {day_text}"
+        elif interval == 2:
+            core = f"repeating every other {day_text}"
+        else:
+            core = f"repeating every {interval} weeks on {day_text}"
+    elif freq == "monthly" and recurrence.get("day_of_month"):
+        nth = _ordinal(int(recurrence["day_of_month"]))
+        every = "every month" if interval == 1 else f"every {interval} months"
+        core = f"repeating on the {nth} of {every}"
+    else:
+        if interval == 1:
+            core = "repeating every day" if freq == "daily" else f"repeating every {unit}"
+        elif interval == 2 and freq == "weekly":
+            core = "repeating every fortnight"
+        else:
+            core = f"repeating every {interval} {unit}s"
+
+    end = recurrence.get("end") or {}
+    if end.get("type") == "after" and end.get("count"):
+        core += f" ({end['count']} times)"
+    elif end.get("type") == "on_date" and end.get("date"):
+        core += f" until {end['date']}"
+    return core
+
+
 def _calendar_event(payload: dict) -> str:
     when = _when(payload.get("start"), payload.get("end"))
     guests = _join(payload.get("attendees") or [])
+    repeat = _recurrence_phrase(payload.get("recurrence"))
     return _sentence(
-        f"Added a calendar event {_quote(payload.get('title'))}",
+        f"Brilliant! I've added {_quote(payload.get('title'))} to your calendar",
         when,
+        repeat,
         f"with {guests}" if guests else "",
     )
 
@@ -78,9 +153,11 @@ def _calendar_event(payload: dict) -> str:
 def _meeting(payload: dict, result: dict) -> str:
     when = _when(payload.get("start"), payload.get("end"))
     guests = _join(result.get("attendees") or payload.get("attendees") or [])
+    repeat = _recurrence_phrase(payload.get("recurrence"))
     text = _sentence(
-        f"Added a Google Meet {_quote(payload.get('title'))}",
+        f"Brilliant! I've set up your Google Meet {_quote(payload.get('title'))}",
         when,
+        repeat,
         f"with {guests}" if guests else "",
     )
     link = result.get("meeting_url")
@@ -91,17 +168,28 @@ def _reminder(payload: dict) -> str:
     # The end is the event's 15-minute tail, not something the user asked for —
     # a reminder is a moment, so only the start is worth saying back.
     return _sentence(
-        f"Added a reminder {_quote(payload.get('title'))}",
+        f"Done! I'll remind you about {_quote(payload.get('title'))}",
         _when(payload.get("start")),
+        _recurrence_phrase(payload.get("recurrence")),
     )
 
 
-def _update(payload: dict) -> str:
+def _update(payload: dict, result: dict | None = None) -> str:
     when = _when(payload.get("start"), payload.get("end"))
     where = payload.get("location")
+    # Prefer the final merged rule the connector actually applied (it knows the
+    # existing frequency/interval); fall back to the payload's partial change.
+    recurrence = (result or {}).get("recurrence") or payload.get("recurrence")
+    repeat = _recurrence_phrase(recurrence)
+    # A recurrence-only change ("make it Tuesday") reads best as "now repeats …";
+    # a time/place change reads as "moved to …".
+    if repeat and not when and not where:
+        now_repeat = repeat.replace("repeating ", "", 1)
+        return _sentence(f"All sorted! {_quote(payload.get('title'))} now repeats {now_repeat}")
     return _sentence(
-        f"Updated {_quote(payload.get('title'))}",
-        when,
+        f"All sorted! I've updated {_quote(payload.get('title'))}",
+        f"— now {when}" if when else "",
+        repeat,
         f"at {where}" if where else "",
     )
 
@@ -118,21 +206,23 @@ def describe(intent: str | None, payload: dict | None, result: dict | None = Non
     if intent == "create_reminder":
         return _reminder(p)
     if intent == "update_calendar_event":
-        return _update(p)
+        return _update(p, r)
     if intent == "cancel_calendar_event":
-        return _sentence(f"Cancelled {_quote(p.get('title'))}")
+        return _sentence(f"All done — I've cancelled {_quote(p.get('title'))}")
     if intent == "send_email":
         to = _recipients(p.get("to"))
-        return _sentence("Sent your email", f"to {to}" if to else "",
+        return _sentence("Done! I've sent your email", f"to {to}" if to else "",
                          f"about {_quote(p.get('subject'))}" if p.get("subject") else "")
     if intent == "create_draft":
         to = _recipients(p.get("to"))
-        return _sentence("Saved a draft", f"to {to}" if to else "",
-                         f"about {_quote(p.get('subject'))}" if p.get("subject") else "")
+        return _sentence("I've saved a draft", f"to {to}" if to else "",
+                         f"about {_quote(p.get('subject'))}" if p.get("subject") else "",
+                         "for you")
     if intent == "create_task":
-        return _sentence(f"Added the task {_quote(p.get('title'))}")
+        return _sentence(f"Added {_quote(p.get('title'))} to your tasks")
     if intent == "create_contact":
         name = p.get("given_name") or "the contact"
         email = p.get("email")
-        return _sentence(f"Saved {name}", f"({email})" if email else "", "to your contacts")
+        return _sentence(f"Lovely! I've saved {name}", f"({email})" if email else "",
+                         "to your contacts")
     return None

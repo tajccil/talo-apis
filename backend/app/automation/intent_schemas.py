@@ -164,26 +164,26 @@ class _CalendarSchema(IntentSchema):
         if not has_date and not has_time:
             qs.append({
                 "field": "start", "fields": ["startDate", "startTime"],
-                "question": "What date and start time should I schedule it for?",
+                "question": "When would you like it — what day and start time?",
                 "input_type": "text", "placeholder": "tomorrow at 4 pm", "suggestions": [],
             })
         elif not has_time:
             qs.append({
                 "field": "startTime", "fields": ["startTime"],
-                "question": "What start time should I use?",
+                "question": "What time should it start?",
                 "input_type": "text", "placeholder": "4 pm", "suggestions": [],
             })
         elif not has_date:
             qs.append({
                 "field": "startDate", "fields": ["startDate"],
-                "question": "What date should I schedule it for?",
+                "question": "Which day would you like it on?",
                 "input_type": "text", "placeholder": "tomorrow", "suggestions": [],
             })
 
         if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
             qs.append({
                 "field": "end", "fields": ["endTime", "duration"],
-                "question": "What should be the end time or duration?",
+                "question": "How long would you like it to last, or when should it finish?",
                 "input_type": "text", "placeholder": "5 pm, or 1 hour", "suggestions": [],
             })
 
@@ -191,7 +191,7 @@ class _CalendarSchema(IntentSchema):
         if self._needs_first_attendee(collected):
             qs.append({
                 "field": "attendees", "fields": ["attendees"],
-                "question": "Who should I invite? Share at least one email address.",
+                "question": "Who would you like to invite? Pop in at least one email address.",
                 "input_type": "email_list", "placeholder": "name@example.com", "suggestions": [],
             })
         elif not qs and self._needs_more_attendees(collected):
@@ -199,7 +199,7 @@ class _CalendarSchema(IntentSchema):
             # "anyone else?" with a still-missing end time.
             qs.append({
                 "field": "attendees_more", "fields": ["attendees_done"],
-                "question": "Anyone else to invite? Send another email address, or say no to skip.",
+                "question": "Anyone else you'd like to invite? Add another email address, or just say no.",
                 "input_type": "text", "placeholder": "no", "suggestions": [],
             })
         return qs
@@ -389,15 +389,21 @@ def _compile_recurrence(collected: dict, now: datetime, start_dt: datetime | Non
     rec: dict = {"freq": freq, "interval": int(interval)}
 
     days = _normalize_days_of_week(collected.get("recurrenceDaysOfWeek"))
+    setpos = collected.get("recurrenceSetpos")
     if freq == "weekly" and days:
         rec["days_of_week"] = days
 
     if freq in ("monthly", "yearly"):
-        day_of_month = collected.get("recurrenceDayOfMonth")
-        if _is_blank(day_of_month) and start_dt:
-            day_of_month = start_dt.day
-        if day_of_month:
-            rec["day_of_month"] = int(day_of_month)
+        # "every first Monday" -> nth weekday of the month (BYDAY=1MO).
+        if not _is_blank(setpos) and days:
+            rec["setpos"] = int(setpos)
+            rec["days_of_week"] = [days[0]]
+        else:
+            day_of_month = collected.get("recurrenceDayOfMonth")
+            if _is_blank(day_of_month) and start_dt:
+                day_of_month = start_dt.day
+            if day_of_month:
+                rec["day_of_month"] = int(day_of_month)
 
     count = collected.get("recurrenceCount")
     end_date = collected.get("recurrenceEndDate")
@@ -409,6 +415,44 @@ def _compile_recurrence(collected: dict, now: datetime, start_dt: datetime | Non
     else:
         rec["end"] = {"type": "never"}
     return rec
+
+
+def _compile_recurrence_change(collected: dict, now: datetime) -> dict | None:
+    """For UPDATES: the recurrence fields the user actually changed.
+
+    Unlike :func:`_compile_recurrence`, the frequency may be absent — "make it
+    Tuesday" changes only the day. The result is then merged onto the event's
+    existing rule at the connector (which knows the current frequency), so the
+    old rule is replaced rather than left in place. Returns ``None`` only when
+    the user mentioned no recurrence at all, so a plain time/place edit never
+    touches recurrence.
+    """
+    freq = _normalize_freq(collected.get("recurrenceFreq"))
+    days = _normalize_days_of_week(collected.get("recurrenceDaysOfWeek"))
+    interval = collected.get("recurrenceInterval")
+    setpos = collected.get("recurrenceSetpos")
+    day_of_month = collected.get("recurrenceDayOfMonth")
+    count = collected.get("recurrenceCount")
+    end_date = collected.get("recurrenceEndDate")
+    if all(_is_blank(x) for x in (freq, days, interval, setpos, day_of_month, count, end_date)):
+        return None
+
+    change: dict = {}
+    if freq:
+        change["freq"] = freq
+    if not _is_blank(interval):
+        change["interval"] = int(interval)
+    if days:
+        change["days_of_week"] = days
+    if not _is_blank(setpos):
+        change["setpos"] = int(setpos)
+    if not _is_blank(day_of_month):
+        change["day_of_month"] = int(day_of_month)
+    if not _is_blank(count):
+        change["end"] = {"type": "after", "count": int(count)}
+    elif not _is_blank(end_date):
+        change["end"] = {"type": "on_date", "date": slot_filler.resolve_date(end_date, now) or end_date}
+    return change or None
 
 
 def _compile_reminder(collected: dict) -> int | None:
@@ -424,7 +468,7 @@ def _compile_reminder(collected: dict) -> int | None:
 def _check_recurrence_freq(collected: dict) -> str | None:
     value = collected.get("recurrenceFreq")
     if not _is_blank(value) and _normalize_freq(value) is None:
-        return "I didn't understand how often to repeat this — try daily, weekly, monthly, or yearly."
+        return "I didn't quite catch how often to repeat this — you could say daily, weekly, monthly, or yearly."
     return None
 
 
@@ -433,7 +477,7 @@ def _check_recurrence_interval(collected: dict) -> str | None:
     if _is_blank(value):
         return None
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        return "The repeat interval must be a positive number."
+        return "The repeat interval needs to be a positive number, like 1 or 2."
     return None
 
 
@@ -442,13 +486,13 @@ def _check_recurrence_count(collected: dict) -> str | None:
     if _is_blank(value):
         return None
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        return "The number of occurrences must be a positive number."
+        return "The number of times to repeat it needs to be a positive number."
     return None
 
 
 def _check_recurrence_end_conflict(collected: dict) -> str | None:
     if not _is_blank(collected.get("recurrenceCount")) and not _is_blank(collected.get("recurrenceEndDate")):
-        return "Tell me either how many times to repeat it or an end date, not both."
+        return "Could you give me either how many times to repeat it or an end date — just not both?"
     return None
 
 
@@ -457,7 +501,7 @@ def _check_reminder_minutes(collected: dict) -> str | None:
     if _is_blank(value):
         return None
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        return "Reminder minutes should be a non-negative number, like 15, or 'none'."
+        return "The reminder should be a non-negative number of minutes, like 15 — or say 'none' to turn it off."
     return None
 
 
@@ -562,31 +606,37 @@ class _UpdateEventSchema(IntentSchema):
         if _is_blank(collected.get("title")) and _is_blank(collected.get("event_id")):
             qs.append({
                 "field": "title", "fields": ["title", "event_id"],
-                "question": "Which event should I update?",
+                "question": "Which one would you like me to change?",
                 "input_type": "text", "placeholder": "Client meeting",
                 "suggestions": list(_EVENT_TITLES),
             })
-        has_change = any(
-            not _is_blank(collected.get(k))
-            for k in ("startDate", "startTime", "endTime", "duration", "location", "newTitle")
-        )
+        has_change = self._has_change(collected)
         if not has_change:
             qs.append({
                 "field": "start", "fields": ["startDate", "startTime", "endTime", "duration"],
-                "question": "What should I change — new time, date, or location?",
+                "question": "What would you like to change — the time, the day, or where it is?",
                 "input_type": "text", "placeholder": "move to 3 pm tomorrow",
                 "suggestions": [],
             })
         return qs
 
+    # A change can be to the time/date/place/title OR to how it repeats (change
+    # the recurring day/frequency, add or move a reminder) — a recurrence-only
+    # edit like "make it Tuesday" is a complete, actionable update on its own.
+    _CHANGE_FIELDS = (
+        "startDate", "startTime", "endTime", "duration", "location", "newTitle",
+        "recurrenceFreq", "recurrenceInterval", "recurrenceDaysOfWeek", "recurrenceSetpos",
+        "recurrenceDayOfMonth", "recurrenceCount", "recurrenceEndDate", "reminderMinutes",
+    )
+
+    def _has_change(self, collected: dict) -> bool:
+        return any(not _is_blank(collected.get(k)) for k in self._CHANGE_FIELDS)
+
     def is_complete(self, collected: dict) -> bool:
         collected = collected or {}
         if _is_blank(collected.get("title")) and _is_blank(collected.get("event_id")):
             return False
-        return any(
-            not _is_blank(collected.get(k))
-            for k in ("startDate", "startTime", "endTime", "duration", "location", "newTitle")
-        )
+        return self._has_change(collected)
 
     def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
         collected = collected or {}
@@ -625,7 +675,10 @@ class _UpdateEventSchema(IntentSchema):
         event_tz = collected.get("timezone") or timezone
         if event_tz and (payload.get("start") or payload.get("end")):
             payload["timezone"] = event_tz
-        recurrence = _compile_recurrence(collected, now, start_dt)
+        # An update carries only the recurrence fields that CHANGED (frequency
+        # may be absent, e.g. "make it Tuesday"); the connector merges this onto
+        # the event's existing rule and replaces it, so the old rule never lingers.
+        recurrence = _compile_recurrence_change(collected, now)
         if recurrence:
             payload["recurrence"] = recurrence
         reminder = _compile_reminder(collected)
@@ -721,30 +774,33 @@ def _recurrence_reminder_fields() -> list[Field]:
     return [
         Field("timezone", "Which timezone should this use? (optional)", "text", "Asia/Kolkata"),
         Field("reminderMinutes",
-              "How many minutes before should I remind you? (optional; say 'none' to turn reminders off)",
+              "How long before would you like a nudge? (optional; say 'none' to turn reminders off)",
               "text", "15"),
         Field("recurrenceFreq",
-              "How often should this repeat? (optional — daily, weekly, monthly, or yearly)",
+              "How often should it repeat? (optional — daily, weekly, monthly, or yearly)",
               "text", "weekly"),
-        Field("recurrenceInterval", "Every how many days/weeks/months/years? (optional, default 1)", "text", "2"),
+        Field("recurrenceInterval", "Every how many days/weeks/months? (optional, default 1)", "text", "2"),
         Field("recurrenceDaysOfWeek",
-              "Which day(s) of the week? (optional; e.g. monday, wednesday, or 'weekdays')",
+              "Which day(s) of the week? (optional; e.g. Monday, Wednesday, or 'weekdays')",
               "text", "monday, wednesday"),
         Field("recurrenceDayOfMonth", "Which day of the month? (optional, for monthly/yearly)", "text", "15"),
-        Field("recurrenceCount", "How many occurrences? (optional — leave blank for no end / an end date)", "text", "10"),
-        Field("recurrenceEndDate", "What date should it stop repeating? (optional)", "text", "2026-12-31"),
+        Field("recurrenceSetpos",
+              "Which occurrence in the month? (optional; 1=first … 5=fifth, -1=last, e.g. 'first Monday')",
+              "text", "1"),
+        Field("recurrenceCount", "How many times should it repeat? (optional — leave blank for no end / an end date)", "text", "10"),
+        Field("recurrenceEndDate", "When should it stop repeating? (optional)", "text", "2026-12-31"),
     ]
 
 
 def _calendar_fields(meet: bool = False) -> list[Field]:
     fields = [
-        Field("title", "What should the calendar event be called?", "text", "Client meeting", _EVENT_TITLES),
-        Field("startDate", "What date should I schedule it for?", "text", "tomorrow"),
-        Field("startTime", "What start time should I use?", "text", "4 pm"),
-        Field("endTime", "What end time should I use?", "text", "5 pm"),
-        Field("duration", "How long should it last?", "text", "1 hour"),
-        Field("location", "Where is it? (optional)", "text", "Office"),
-        Field("attendees", "Who should be invited?", "email_list", "name@example.com"),
+        Field("title", "What shall I call it?", "text", "Client meeting", _EVENT_TITLES),
+        Field("startDate", "Which day would you like it on?", "text", "tomorrow"),
+        Field("startTime", "What time should it start?", "text", "4 pm"),
+        Field("endTime", "And what time should it finish?", "text", "5 pm"),
+        Field("duration", "How long would you like it to last?", "text", "1 hour"),
+        Field("location", "Whereabouts is it? (optional)", "text", "Office"),
+        Field("attendees", "Who would you like to invite?", "email_list", "name@example.com"),
     ]
     fields.extend(_recurrence_reminder_fields())
     return fields
@@ -789,13 +845,13 @@ _SCHEMAS: list[IntentSchema] = [
     _UpdateEventSchema(
         intent="update_calendar_event", tool="calendar_update_event", mode="write",
         fields=[
-            Field("title", "Which event should I update?", "text", "Client meeting", _EVENT_TITLES),
-            Field("newTitle", "What should the new title be?", "text", "Client meeting"),
-            Field("startDate", "What date should it move to?", "text", "tomorrow"),
-            Field("startTime", "What start time?", "text", "3 pm"),
-            Field("endTime", "What end time?", "text", "4 pm"),
+            Field("title", "Which one would you like me to change?", "text", "Client meeting", _EVENT_TITLES),
+            Field("newTitle", "What would you like to call it now?", "text", "Client meeting"),
+            Field("startDate", "Which day shall I move it to?", "text", "tomorrow"),
+            Field("startTime", "What time should it start?", "text", "3 pm"),
+            Field("endTime", "And what time should it finish?", "text", "4 pm"),
             Field("duration", "How long should it last?", "text", "1 hour"),
-            Field("location", "Where is it?", "text", "Office"),
+            Field("location", "Whereabouts is it now?", "text", "Office"),
             *_recurrence_reminder_fields(),
         ],
         requirements=[],

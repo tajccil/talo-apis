@@ -62,6 +62,19 @@ def test_attachment_upload_rejects_bad_type(client, app, make_user, auth_headers
     assert ChatAttachment.objects().count() == 0
 
 
+def test_attachment_upload_rejects_content_mime_mismatch(client, app, make_user, auth_headers, tmp_path, monkeypatch):
+    """A file whose bytes don't match its declared type (e.g. an executable
+    renamed to .pdf with a spoofed application/pdf header) is rejected by the
+    content sniff, and nothing is stored."""
+    monkeypatch.setitem(app.config, "CHAT_UPLOAD_DIR", str(tmp_path))
+    headers = auth_headers(make_user())
+    r = _upload(client, headers, data=b"MZ\x90\x00 this is really an exe",
+                filename="fake.pdf", content_type="application/pdf")
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "unsupported_file_type"
+    assert ChatAttachment.objects().count() == 0
+
+
 def test_attachment_upload_rejects_oversized_file(client, app, make_user, auth_headers, tmp_path, monkeypatch):
     monkeypatch.setitem(app.config, "CHAT_UPLOAD_DIR", str(tmp_path))
     monkeypatch.setitem(app.config, "CHAT_ATTACHMENT_MAX_BYTES", 10)  # 10-byte cap for the test

@@ -73,6 +73,17 @@ services:
       # below; the default (localhost) only works outside Docker, so without
       # this the feature silently no-ops and logs "connection refused".
       QDRANT_URL: "${QDRANT_URL:-http://qdrant:6333}"
+      # Async job queue: broker/backend + pub/sub. In-network redis service below.
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      # Enforce rate limits ACROSS gunicorn workers via the shared Redis store
+      # (memory:// would be per-process and never trip under >1 worker — the flaw
+      # that let the /execute flood melt the backend). Defaults to REDIS_URL.
+      RATELIMIT_STORAGE_URI: "${RATELIMIT_STORAGE_URI:-redis://redis:6379/0}"
+      # Trust the reverse-proxy hop(s) so the rate limiter sees the real client IP
+      # (not the edge's single IP). Set to the exact number of proxies in front of
+      # the backend (Caddy->frontend nginx->backend = 2 here); wrong values are a
+      # spoofing risk, so it's explicit/overridable.
+      PROXY_FIX_HOPS: "${PROXY_FIX_HOPS:-2}"
     volumes:
       # Persist chat attachment uploads across rebuilds/redeploys.
       - uploads:/app/uploads
@@ -81,6 +92,42 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_started
+      redis:
+        condition: service_started
+
+  # Celery worker: runs blocking Gemini/LLM jobs off the HTTP workers so a slow
+  # call can never exhaust gunicorn threads (the 502-under-load failure mode).
+  # Scale horizontally with --scale worker=N; --concurrency caps concurrent LLM calls.
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery worker -Q llm,default --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://${MONGO_USER:?set MONGO_USER}:${MONGO_PASSWORD:?set MONGO_PASSWORD}@db:27017/automation_hub?authSource=admin
+      QDRANT_URL: "${QDRANT_URL:-http://qdrant:6333}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      GOOGLE_ALLOWED_ORIGINS: "${GOOGLE_ALLOWED_ORIGINS:-https://${DOMAIN}}"
+      FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  # Redis: Celery broker + result backend + job pub/sub, and the shared rate-limit
+  # store. Persisted so queued jobs survive a restart.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --save 60 1 --appendonly yes
+    volumes:
+      - redis_data:/data
 
   qdrant:
     # Vector store for cross-conversation memory. Server version matches the
@@ -110,3 +157,4 @@ volumes:
   caddy_config:
   uploads:
   qdrant_data:
+  redis_data:

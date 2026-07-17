@@ -1,6 +1,18 @@
 """Model package. Import all documents so MongoEngine registers them."""
 from __future__ import annotations
 
+from app.models.async_job import (
+    JOB_CANCELLED,
+    JOB_COMPLETED,
+    JOB_FAILED,
+    JOB_KIND_CHAT,
+    JOB_KIND_COLLECT,
+    JOB_KIND_ORCHESTRATE,
+    JOB_QUEUED,
+    JOB_RUNNING,
+    AsyncJob,
+)
+from app.models.brief_cache import CACHE_TRAVEL, CACHE_WEATHER, BriefCache
 from app.models.audit_log import AuditLog
 from app.models.automation_run import (
     RUN_AWAITING_APPROVAL,
@@ -100,6 +112,9 @@ __all__ = [
     "AutomationWorkflow",
     "AutomationRun",
     "AuditLog",
+    "BriefCache",
+    "CACHE_WEATHER",
+    "CACHE_TRAVEL",
     "CONNECTION_ACTIVE",
     "CONNECTION_EXPIRED",
     "CONNECTION_REVOKED",
@@ -124,4 +139,13 @@ __all__ = [
     "TASK_FAILED",
     "TASK_SKIPPED",
     "TokenLock",
+    "AsyncJob",
+    "JOB_KIND_COLLECT",
+    "JOB_KIND_CHAT",
+    "JOB_KIND_ORCHESTRATE",
+    "JOB_QUEUED",
+    "JOB_RUNNING",
+    "JOB_COMPLETED",
+    "JOB_FAILED",
+    "JOB_CANCELLED",
 ]

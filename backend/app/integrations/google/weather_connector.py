@@ -103,13 +103,15 @@ class WeatherConnector(GoogleConnector):
          "params": {"location": "city/place name or 'lat,lng'", "days": "int <= 10"}},
     ]
 
-    # Weather has no OAuth -- it reuses the Maps API key. Override the
-    # OAuth-based behaviors the same way the Maps connector does.
+    # Weather has no OAuth -- it uses a server API key. Prefers its own
+    # GOOGLE_WEATHER_API_KEY (so Weather can live on a different key/project than
+    # Maps), falling back to GOOGLE_MAPS_API_KEY when that isn't set.
     def _api_key(self) -> str:
-        key = current_app.config.get("GOOGLE_MAPS_API_KEY")
+        key = current_app.config.get("GOOGLE_WEATHER_API_KEY") or current_app.config.get("GOOGLE_MAPS_API_KEY")
         if not key:
             raise MapsNotConfiguredError(
-                "GOOGLE_MAPS_API_KEY is not configured (Weather reuses the Maps key)."
+                "No weather API key configured (set GOOGLE_WEATHER_API_KEY, or "
+                "GOOGLE_MAPS_API_KEY as a fallback)."
             )
         return key
 
@@ -117,7 +119,8 @@ class WeatherConnector(GoogleConnector):
         self._api_key()
 
     def connection_status(self) -> dict:
-        configured = bool(current_app.config.get("GOOGLE_MAPS_API_KEY"))
+        configured = bool(current_app.config.get("GOOGLE_WEATHER_API_KEY")
+                          or current_app.config.get("GOOGLE_MAPS_API_KEY"))
         return {
             "service": "weather",
             "label": self.label,
