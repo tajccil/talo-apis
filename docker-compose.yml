@@ -25,7 +25,7 @@ services:
       # Docker-internal hostnames — must stay here, cannot come from backend/.env.
       MONGODB_URI: mongodb://db:27017/automation_hub
       QDRANT_URL: http://qdrant:6333
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://redis:6380/0
       # ENABLE_DEV_LOGIN_PAGE intentionally omitted (defaults to false) - it mints
       # session tokens without real auth and must never be enabled in production.
     ports:
@@ -48,8 +48,10 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # Listen on 6380 instead of the default 6379 (that port is taken on the host).
+    command: redis-server --port 6380
     ports:
-      - "6379:6379"
+      - "6380:6380"
 
   # Celery worker: runs the blocking Gemini/LLM jobs off the HTTP workers.
   # --concurrency caps how many LLM calls run at once (the "llm" queue).
@@ -62,7 +64,7 @@ services:
     environment:
       MONGODB_URI: mongodb://db:27017/automation_hub
       QDRANT_URL: http://qdrant:6333
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://redis:6380/0
     volumes:
       - ./backend/uploads:/app/uploads
     depends_on:

@@ -227,7 +227,7 @@ class Config:
     # load). If Redis is unreachable the queue DEGRADES to inline execution (see
     # app/tasks/queue.py), mirroring the Qdrant "no-op when the backend is down"
     # pattern, so the app keeps working unchanged wherever Redis isn't deployed yet.
-    REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6380/0")
     QUEUE_ENABLED = _bool("QUEUE_ENABLED", True)
     # Hard cap on concurrent Gemini calls: the "llm" Celery queue is served by a
     # worker started with --concurrency=MAX_CONCURRENT_LLM, so surplus jobs wait in
