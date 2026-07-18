@@ -92,8 +92,9 @@ def test_daily_brief_response_envelope_has_null_placeholders(client, make_user, 
                         lambda user, start, end: [])
     r = client.get("/api/brief/daily", headers=auth_headers(make_user()))
     body = r.get_json()
-    # The stable envelope native builds against.
-    assert set(body) == {"date", "events", "weather", "travel", "greeting", "suggestions"}
+    # The stable envelope native builds against. "knowledge" is an additive
+    # nullable placeholder (populated only when the knowledge base is enabled).
+    assert set(body) == {"date", "events", "weather", "travel", "greeting", "suggestions", "knowledge"}
     # With no live location and no calendar, weather/travel can't be computed and
     # stay null — but the greeting is always present for today's brief.
     assert body["weather"] is None

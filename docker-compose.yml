@@ -58,7 +58,7 @@ services:
   worker:
     build: ./backend
     restart: unless-stopped
-    command: celery -A app.tasks.celery_app.celery worker -Q llm,default --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
+    command: celery -A app.tasks.celery_app.celery worker -Q llm,default,sync --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
     env_file:
       - ./backend/.env
     environment:
@@ -67,6 +67,29 @@ services:
       REDIS_URL: redis://redis:6380/0
     volumes:
       - ./backend/uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  # Celery beat: the scheduler that periodically dispatches the knowledge-sync
+  # dispatch task (app.tasks.enqueue_due_syncs) so connected mailboxes/calendars
+  # actually get polled. Without this process running, the beat_schedule defined
+  # in app/tasks/celery_app.py is inert — it needs a dedicated process, distinct
+  # from the worker, that only fires task messages on a schedule.
+  beat:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery beat --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://db:27017/automation_hub
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6380/0
     depends_on:
       db:
         condition: service_healthy

@@ -113,11 +113,11 @@ def test_todo_writes_need_confirmation_and_a_task_id(app, make_user, ms_graph):
 def test_task_writes_route_to_connected_provider(app, make_user, g_tool, m_tool):
     ms_user = make_user("ms@x.com")
     _connect(ms_user, "microsoft", "microsoft_todo", "m1")
-    assert collect_service._route_by_connection(ms_user, g_tool, "") == (m_tool, False)
+    assert collect_service._route_by_connection(ms_user, g_tool, "") == (m_tool, False, "microsoft")
 
     g_user = make_user("g@x.com")
     _connect(g_user, "google", "tasks", g_user.google_subject_id)
-    assert collect_service._route_by_connection(g_user, g_tool, "") == (g_tool, False)
+    assert collect_service._route_by_connection(g_user, g_tool, "") == (g_tool, False, "google")
 
 
 # --- title -> id resolution ------------------------------------------------

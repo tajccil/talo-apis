@@ -549,6 +549,13 @@ def period_default_time(message: str) -> str | None:
     return None
 
 
+# A birthday/anniversary is conventionally a whole-day occasion -- unlike a
+# meeting or a "go swimming" activity, no one expects to be asked for a start
+# time to put one on the calendar. Only applies when the message itself gives
+# no explicit time (an explicit "birthday party at 6pm" still asks normally).
+_ALL_DAY_OCCASION_RE = re.compile(r"\b(birthday|anniversary)\b", re.I)
+
+
 # --- the calendar / meet extractor ----------------------------------------
 
 def extract_calendar(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
@@ -616,9 +623,19 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
         if not collected.get(key):
             out[key] = value
 
+    # Birthdays/anniversaries are conventionally whole-day occasions -- if no
+    # explicit time was given, mark it all-day instead of asking for one or
+    # guessing a time from a vague part-of-day phrase below.
+    is_all_day_occasion = (
+        not times and not minutes and not collected.get("allDay")
+        and bool(_ALL_DAY_OCCASION_RE.search(message))
+    )
+    if is_all_day_occasion:
+        out["allDay"] = True
+
     # A lone part of day ("every morning", "in the evening") with no clock time
     # implies a sensible default start time, so we don't have to ask.
-    if not out.get("startTime") and not have_start and not times:
+    if not out.get("startTime") and not have_start and not times and not is_all_day_occasion:
         default = period_default_time(message)
         if default:
             out["startTime"] = default

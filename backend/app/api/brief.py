@@ -28,6 +28,7 @@ def daily_brief():
             date=request.args.get("date"),
             tz_name=current_app.config.get("DEFAULT_TIMEZONE"),
             cache_ttl_seconds=current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900),
+            include_knowledge=bool(current_app.config.get("KNOWLEDGE_SYNC_ENABLED")),
         )
     except ValueError:
         return jsonify({

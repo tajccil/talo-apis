@@ -66,7 +66,24 @@ celery.conf.update(
     # enforced. Everything else uses "default". The worker consumes both
     # (celery ... -Q llm,default).
     task_default_queue="default",
-    task_routes={"app.tasks.run_llm_job": {"queue": "llm"}},
+    task_routes={
+        "app.tasks.run_llm_job": {"queue": "llm"},
+        # Background knowledge sync runs on its own queue so slow delta pulls +
+        # LLM enrichment never starve interactive chat jobs on the "llm" queue.
+        # The worker consumes it with: celery ... -Q llm,default,sync
+        "app.tasks.run_source_sync": {"queue": "sync"},
+        "app.tasks.enrich_batch": {"queue": "sync"},
+        "app.tasks.enqueue_due_syncs": {"queue": "default"},
+    },
+    # Celery Beat: periodically scan for due per-user/source syncs. The task
+    # itself is a no-op unless KNOWLEDGE_SYNC_ENABLED, and Beat only runs if a
+    # `celery beat` process is started, so this is inert by default.
+    beat_schedule={
+        "knowledge-sync-dispatch": {
+            "task": "app.tasks.enqueue_due_syncs",
+            "schedule": float(os.getenv("KNOWLEDGE_SYNC_INTERVAL_SECONDS", "300")),
+        },
+    },
     # Enforce the LLM concurrency cap honestly: never prefetch more than one job
     # per worker slot, and only ack after completion so a killed worker's job is
     # redelivered rather than lost.
@@ -99,3 +116,4 @@ def init_celery(app) -> Celery:
 # this module is imported — critically for the worker started via
 # `celery -A app.tasks.celery_app.celery`, which never calls init_celery().
 from app.tasks import llm_tasks  # noqa: E402,F401
+from app.tasks import sync_tasks  # noqa: E402,F401

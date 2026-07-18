@@ -3171,48 +3171,95 @@ unknown/other-user id) returns `404 not_found`.
 
 ## 24. Account Erasure API
 
-GDPR / ICO-Children's-Code data-erasure (CAT 12). Distinct from the soft-delete used
-for ordinary family-member removal — this is a genuine erasure.
+GDPR / ICO-Children's-Code data-erasure (CAT 12, US-E2-API-3). Distinct from the
+soft-delete used for ordinary family-member removal — this is a genuine, permanent
+**hard delete**.
 
 ### `DELETE /api/profile/erasure`
 
-Erase the signed-in user's household data. **Verification:** the caller must re-type
-their own account email in `confirm_email` (a universal confirmation that works for
-password and OAuth-only accounts alike).
+Permanently erase the signed-in user's personal/household data.
 
-On success it **hard-deletes** the profile and all family members (including
-soft-deleted children's records — full severity, no soft-retention), writes a
-**non-personal** audit record (a salted SHA-256 of the user id and per-collection
-delete counts — no PII), and **invalidates every active session**: the current token
-`401`s on the very next request.
+**Authentication:** required. Requests without a valid session (cookie or
+`Authorization: Bearer <token>`) receive `401 Unauthorized` before any body handling.
 
-> **Documented scope:** the account **login itself is retained** (the `User` and
-> connected-account records are a separate follow-up decision), so after erasure the
-> user can sign back in to an empty account. `Suggestion` (E4) and `ActivityLog` (E5)
-> join the cascade automatically once those models exist.
-
-**Auth required:** Yes
-
-**Request:**
+**Verification (password re-confirmation).** The request must re-confirm the caller's
+identity by supplying their account password, validated with the shared
+`verify_password` (Argon2id) helper:
 
 ```json
-{ "confirm_email": "parent@example.com" }
+{ "password": "user_password" }
 ```
+
+If the password is missing or incorrect the endpoint returns `403 Forbidden` with the
+exact body `{"error": "Password verification failed."}` and **nothing is deleted**.
+
+> **Design decision — password, not email confirmation.** For this pilot,
+> verification is by password re-confirmation only. Email-confirmation was
+> deliberately **not** implemented. **Known limitation:** OAuth-only accounts (Google,
+> Microsoft, Apple sign-in) have no `password_hash`, so they cannot self-serve erasure
+> through this endpoint yet — `verify_password(None, …)` fails and returns `403`. A
+> follow-up story should add an email/OAuth-based verification path for those accounts.
+
+**Hard delete.** On success it hard-deletes **every** document owned by the user across
+a data-driven collection list — currently:
+
+| Collection | Model | Notes |
+|---|---|---|
+| `profiles` | `Profile` | The household profile. |
+| `family_members` | `FamilyMember` | **All** members, including soft-deleted ones and children's records (with `date_of_birth`) — full severity, no soft-retention. |
+| `suggestions` | `Suggestion` (US-E4-API-1) | Skipped gracefully while the model does not exist. |
+| `activity_logs` | `ActivityLog` (US-E5-API-1) | Skipped gracefully while the model does not exist. |
+
+The cascade is generic: each entry is a `(Model, owner-field)` pair, so future
+user-owned collections join by adding one line — no route change. Collections whose
+model is not present in the codebase are **skipped silently**; their absence never
+fails the endpoint.
+
+**Children's data (CAT 12).** `FamilyMember` records may contain a child's
+`date_of_birth`. These are **permanently deleted** — never soft-deleted or retained —
+as this endpoint represents a CAT 12 compliant erasure request.
+
+**Audit record.** Exactly **one** non-personal audit record is written to the separate
+`erasure_audits` collection after deletion. It contains **no PII**: the user is
+recorded only as a **salted SHA-256 hash** of their id, alongside the event name,
+per-collection delete counts, and a timestamp. Name, email, DOB, profile and phone are
+never stored.
+
+```json
+{
+  "event": "account_erased",
+  "hashed_user_id": "9f4c…(sha256 hex)…",
+  "deleted_counts": { "profiles": 1, "family_members": 3 },
+  "erased_at": "2026-07-17T12:00:00+00:00"
+}
+```
+
+**Session invalidation (implemented).** After a successful erasure, **all active
+sessions are invalidated**. The app uses stateless JWTs whose payload carries a
+`sepoch` (session-epoch) claim checked against `User.session_epoch` on every request
+(see `app/auth/session.py`). Erasure increments `session_epoch`, so every previously
+issued token — including the one used for the erasure call — `401`s on its next
+request. This is true invalidation, so no "stateless limitation" caveat applies.
+
+**User record retained (out of scope).** The `User` login record is **not** deleted —
+the GitLab issue explicitly places it outside scope. The only write made to the `User`
+document is the `session_epoch` increment (the invalidation mechanism, not erasure of
+identity/PII). After erasure the user can still sign in to an emptied account. Future
+anonymisation of the `User`/connected-account records is a documented follow-up task.
 
 **Response:** `200 OK`
 
 ```json
 {
-  "erased": true,
-  "deleted_counts": { "profiles": 1, "family_members": 3 },
-  "message": "Your household data has been erased and all sessions signed out."
+  "success": true,
+  "message": "Account data erased successfully."
 }
 ```
 
 **Errors:**
 
-| Status | `error` | When |
+| Status | Body | When |
 |---|---|---|
-| 400 | `confirmation_required` | `confirm_email` missing/blank |
-| 400 | `confirmation_mismatch` | `confirm_email` does not match the account email |
-| 401 | `unauthorized` | Missing/invalid session |
+| 401 | `{"error": "unauthorized", …}` | Missing/invalid session. |
+| 403 | `{"error": "Password verification failed."}` | Password missing or incorrect (also OAuth-only accounts with no password). |
+| 500 | `{"error": "internal_error", …}` | Unexpected server error (project-wide handler). |

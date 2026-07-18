@@ -21,6 +21,14 @@ PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 CURRENT_URL = "https://weather.googleapis.com/v1/currentConditions:lookup"
 FORECAST_URL = "https://weather.googleapis.com/v1/forecast/days:lookup"
 
+# Weather (unlike most connectors) isn't per-user data -- two users asking about
+# the same place should share one cached answer, both to stay well under the
+# Weather API's low daily quota and because a place name doesn't even need
+# geocoding again on a hit. Reuses the generic (user_id, kind, cache_key) store
+# the Daily Brief already relies on (app/models/brief_cache.py) with a fixed
+# scope instead of a real user id.
+_SHARED_CACHE_SCOPE = "_shared_weather"
+
 
 def _deg(value) -> str | None:
     """Render a temperature as a rounded '18°C' string, or None."""
@@ -178,7 +186,15 @@ class WeatherConnector(GoogleConnector):
 
     # --- reads ---
     def read_current(self, params: dict) -> dict:
-        lat, lng, label = self._resolve_location(params.get("location"))
+        from app.models import CACHE_WEATHER, brief_cache
+
+        location = (params.get("location") or "").strip()
+        cache_key = f"current:{location.lower()}"
+        cached = brief_cache.cache_get(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key)
+        if cached is not None:
+            return cached
+
+        lat, lng, label = self._resolve_location(location)
         resp = requests.get(
             CURRENT_URL,
             params={
@@ -205,11 +221,21 @@ class WeatherConnector(GoogleConnector):
         }
         # A ready-to-display sentence so any client shows plain English, not JSON.
         result["summary"] = summarize_current(result)
+        ttl = current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900)
+        brief_cache.cache_set(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key, result, ttl)
         return result
 
     def read_forecast(self, params: dict) -> dict:
-        lat, lng, label = self._resolve_location(params.get("location"))
+        from app.models import CACHE_WEATHER, brief_cache
+
+        location = (params.get("location") or "").strip()
         days = min(int(params.get("days", 5) or 5), 10)
+        cache_key = f"forecast:{location.lower()}:{days}"
+        cached = brief_cache.cache_get(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key)
+        if cached is not None:
+            return cached
+
+        lat, lng, label = self._resolve_location(location)
         resp = requests.get(
             FORECAST_URL,
             params={
@@ -236,4 +262,6 @@ class WeatherConnector(GoogleConnector):
             })
         result = {"location": label, "days": out, "count": len(out)}
         result["summary"] = summarize_forecast(result)
+        ttl = current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900)
+        brief_cache.cache_set(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key, result, ttl)
         return result

@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import current_app
 
-from app.automation import collect_service, execution_policy, intent_schemas
+from app.automation import collect_service, execution_policy, intent_schemas, knowledge_reply
 from app.automation.orchestrator import dependency_rules
 from app.integrations.core.permission_policy import IntegrationError, UpstreamServiceError
 from app.models.orchestration_run import (
@@ -92,6 +92,19 @@ def _run_one(app, user, config, task: dict, tasks_by_id: dict[str, dict]) -> Non
 
 
 def _run_one_in_context(user, config, task: dict, tasks_by_id: dict[str, dict]) -> None:
+    # Knowledge-answer sub-task: a terminal, non-tool reply from the knowledge
+    # base (the orchestrator's counterpart to collect_service's knowledge path).
+    if task.get("tool") == "knowledge_query":
+        dependency_rules.augment_with_upstream_context(task, tasks_by_id)
+        answer, _debug = knowledge_reply.reply(config, user, None, task.get("summary") or "")
+        if answer:
+            task["status"] = TASK_DONE
+            task["result"] = {"reply": "knowledge_reply", "message": answer}
+        else:
+            task["status"] = TASK_FAILED
+            task["error"] = "I couldn't find anything in your synced knowledge to answer that."
+        return
+
     schema = intent_schemas.for_tool(task.get("tool"))
     if schema is None:
         task["status"] = TASK_FAILED

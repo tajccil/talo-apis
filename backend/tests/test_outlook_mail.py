@@ -154,40 +154,41 @@ def _route(user, message, tool):
 def test_only_outlook_connected_routes_email_to_outlook(app, make_user, connect_outlook_mail):
     user = make_user()
     connect_outlook_mail(user)
-    assert _route(user, "send an email to bob", "gmail_send_message") == ("outlook_mail_send_message", False)
-    assert _route(user, "what mail do I have", "gmail_list_unread") == ("outlook_mail_list_unread", False)
+    assert _route(user, "send an email to bob", "gmail_send_message") == ("outlook_mail_send_message", False, "microsoft")
+    assert _route(user, "what mail do I have", "gmail_list_unread") == ("outlook_mail_list_unread", False, "microsoft")
 
 
 def test_only_gmail_connected_routes_email_to_gmail(app, make_user, connect_gmail):
     user = make_user()
     connect_gmail(user)
-    assert _route(user, "send an email", "gmail_send_message") == ("gmail_send_message", False)
+    assert _route(user, "send an email", "gmail_send_message") == ("gmail_send_message", False, "google")
 
 
 def test_both_connected_no_cue_asks(app, make_user, connect_gmail, connect_outlook_mail):
     user = make_user()
     connect_gmail(user)
     connect_outlook_mail(user)
-    tool, ask = _route(user, "send an email to bob", "gmail_send_message")
+    tool, ask, provider = _route(user, "send an email to bob", "gmail_send_message")
     assert ask is True
+    assert provider is None
 
 
 def test_both_connected_outlook_cue_uses_outlook(app, make_user, connect_gmail, connect_outlook_mail):
     user = make_user()
     connect_gmail(user)
     connect_outlook_mail(user)
-    assert _route(user, "send an outlook email to bob", "gmail_send_message") == ("outlook_mail_send_message", False)
+    assert _route(user, "send an outlook email to bob", "gmail_send_message") == ("outlook_mail_send_message", False, "microsoft")
 
 
 def test_both_connected_gmail_cue_uses_gmail(app, make_user, connect_gmail, connect_outlook_mail):
     user = make_user()
     connect_gmail(user)
     connect_outlook_mail(user)
-    assert _route(user, "send this over gmail", "outlook_mail_send_message") == ("gmail_send_message", False)
+    assert _route(user, "send this over gmail", "outlook_mail_send_message") == ("gmail_send_message", False, "google")
 
 
 def test_non_email_tool_is_untouched(app, make_user):
-    assert _route(make_user(), "what's on my calendar", "calendar_list_events") == ("calendar_list_events", False)
+    assert _route(make_user(), "what's on my calendar", "calendar_list_events") == ("calendar_list_events", False, None)
 
 
 def test_collect_asks_which_provider_when_both_connected(app, make_user, connect_gmail,

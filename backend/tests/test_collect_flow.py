@@ -656,3 +656,46 @@ def test_mid_collection_answer_still_continues_same_intent(client, make_user, au
     r2 = _collect(client, headers, "team lunch", r1["state"])  # supplies the title
     assert r2["intent"] == "create_calendar_event"
     assert r2["collected"].get("title") == "Team lunch"  # slot filler capitalizes
+
+
+# --- topic switch mid-collection: abandon a stuck schema, don't loop forever --
+
+def test_unrelated_question_abandons_a_stuck_create_event_and_answers_fresh(client, make_user, auth_headers):
+    """Reproduces the reported bug: an incomplete "create event" is left
+    waiting on a time/duration, then the user asks something completely
+    unrelated ("what do i have on my calendar today") — it must get a real
+    answer to THAT question, not the same stale "what time?" prompt again."""
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+
+    r2 = _collect(client, headers, "what do i have on my calendar today", r1["state"])
+    assert r2["intent"] == "list_events"
+    assert r2["tool"] == "calendar_list_events"
+    assert r2.get("complete") is True
+
+
+def test_legitimate_followup_still_completes_the_original_event(client, make_user, auth_headers):
+    """The abandonment check must not misfire on a real answer — same setup as
+    above, but the follow-up genuinely supplies the missing date/time/duration."""
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+
+    r2 = _collect(client, headers, "tomorrow at 3pm for 30 minutes", r1["state"])
+    assert r2["intent"] == "create_calendar_event"
+    assert r2["complete"] is True
+    assert r2["collected"].get("title") == "Project Sync"
+
+
+def test_unmatched_reply_still_reasks_the_same_question(client, make_user, auth_headers):
+    """A reply that matches NO tool at all (not an answer, not a topic switch)
+    must keep re-asking exactly as before — no regression to the existing
+    narrow behavior when nothing overrides the pending question."""
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+
+    r2 = _collect(client, headers, "hmm not sure honestly", r1["state"])
+    assert r2["intent"] == "create_calendar_event"
+    assert r2["complete"] is False

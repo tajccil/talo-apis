@@ -153,6 +153,7 @@ class _CalendarSchema(IntentSchema):
         qs: list[dict] = []
         has_date = not _is_blank(collected.get("startDate"))
         has_time = not _is_blank(collected.get("startTime"))
+        all_day = bool(collected.get("allDay"))
 
         if _is_blank(collected.get("title")):
             qs.append({
@@ -161,31 +162,41 @@ class _CalendarSchema(IntentSchema):
                 "placeholder": "Client meeting", "suggestions": list(_EVENT_TITLES),
             })
 
-        if not has_date and not has_time:
-            qs.append({
-                "field": "start", "fields": ["startDate", "startTime"],
-                "question": "When would you like it — what day and start time?",
-                "input_type": "text", "placeholder": "tomorrow at 4 pm", "suggestions": [],
-            })
-        elif not has_time:
-            qs.append({
-                "field": "startTime", "fields": ["startTime"],
-                "question": "What time should it start?",
-                "input_type": "text", "placeholder": "4 pm", "suggestions": [],
-            })
-        elif not has_date:
-            qs.append({
-                "field": "startDate", "fields": ["startDate"],
-                "question": "Which day would you like it on?",
-                "input_type": "text", "placeholder": "tomorrow", "suggestions": [],
-            })
+        # An all-day occasion (birthday, anniversary) only needs a date -- never
+        # ask for a start time or a duration/finish time.
+        if all_day:
+            if not has_date:
+                qs.append({
+                    "field": "startDate", "fields": ["startDate"],
+                    "question": "Which day is it on?",
+                    "input_type": "text", "placeholder": "22 June", "suggestions": [],
+                })
+        else:
+            if not has_date and not has_time:
+                qs.append({
+                    "field": "start", "fields": ["startDate", "startTime"],
+                    "question": "When would you like it — what day and start time?",
+                    "input_type": "text", "placeholder": "tomorrow at 4 pm", "suggestions": [],
+                })
+            elif not has_time:
+                qs.append({
+                    "field": "startTime", "fields": ["startTime"],
+                    "question": "What time should it start?",
+                    "input_type": "text", "placeholder": "4 pm", "suggestions": [],
+                })
+            elif not has_date:
+                qs.append({
+                    "field": "startDate", "fields": ["startDate"],
+                    "question": "Which day would you like it on?",
+                    "input_type": "text", "placeholder": "tomorrow", "suggestions": [],
+                })
 
-        if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
-            qs.append({
-                "field": "end", "fields": ["endTime", "duration"],
-                "question": "How long would you like it to last, or when should it finish?",
-                "input_type": "text", "placeholder": "5 pm, or 1 hour", "suggestions": [],
-            })
+            if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
+                qs.append({
+                    "field": "end", "fields": ["endTime", "duration"],
+                    "question": "How long would you like it to last, or when should it finish?",
+                    "input_type": "text", "placeholder": "5 pm, or 1 hour", "suggestions": [],
+                })
 
         # Attendees are required only for a Meet meeting.
         if self._needs_first_attendee(collected):
@@ -206,10 +217,13 @@ class _CalendarSchema(IntentSchema):
 
     def is_complete(self, collected: dict) -> bool:
         collected = collected or {}
-        if any(_is_blank(collected.get(k)) for k in ("title", "startDate", "startTime")):
+        if _is_blank(collected.get("title")) or _is_blank(collected.get("startDate")):
             return False
-        if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
-            return False
+        if not collected.get("allDay"):
+            if _is_blank(collected.get("startTime")):
+                return False
+            if _is_blank(collected.get("endTime")) and _is_blank(collected.get("duration")):
+                return False
         if self._needs_first_attendee(collected) or self._needs_more_attendees(collected):
             return False
         return True
@@ -217,32 +231,46 @@ class _CalendarSchema(IntentSchema):
     def compile(self, collected: dict, now: datetime, timezone: str | None = None) -> dict:
         collected = collected or {}
         start_date = slot_filler.resolve_date(collected.get("startDate"), now)
-        start_hm = collected.get("startTime")
-        if not (start_date and start_hm):
+        if not start_date:
             return {}
-        start_dt = _combine(start_date, start_hm)
 
+        all_day = bool(collected.get("allDay"))
+        start_dt = None
         end_dt = None
-        if not _is_blank(collected.get("endTime")):
-            end_date = slot_filler.resolve_date(
-                collected.get("endDate") or collected.get("startDate"), now) or start_date
-            end_dt = _combine(end_date, collected["endTime"])
-            if end_dt and start_dt and end_dt <= start_dt:
-                end_dt = end_dt + timedelta(days=1)
-        elif not _is_blank(collected.get("duration")):
-            minutes = collected["duration"]
-            if isinstance(minutes, str):
-                minutes = slot_filler.parse_duration(minutes)
-            if minutes:
-                end_dt = start_dt + timedelta(minutes=int(minutes))
+        if all_day:
+            # Anchor recurrence math at local midnight; the payload itself uses
+            # all_day_date (a bare date), never start/end datetimes.
+            y, mo, d = (int(x) for x in start_date.split("-"))
+            start_dt = datetime(y, mo, d)
+        else:
+            start_hm = collected.get("startTime")
+            if not start_hm:
+                return {}
+            start_dt = _combine(start_date, start_hm)
+
+            if not _is_blank(collected.get("endTime")):
+                end_date = slot_filler.resolve_date(
+                    collected.get("endDate") or collected.get("startDate"), now) or start_date
+                end_dt = _combine(end_date, collected["endTime"])
+                if end_dt and start_dt and end_dt <= start_dt:
+                    end_dt = end_dt + timedelta(days=1)
+            elif not _is_blank(collected.get("duration")):
+                minutes = collected["duration"]
+                if isinstance(minutes, str):
+                    minutes = slot_filler.parse_duration(minutes)
+                if minutes:
+                    end_dt = start_dt + timedelta(minutes=int(minutes))
 
         payload: dict = {"title": collected.get("title")}
-        if start_dt:
-            payload["start"] = start_dt.isoformat()
-        if end_dt:
-            payload["end"] = end_dt.isoformat()
-        if timezone and (payload.get("start") or payload.get("end")):
-            payload["timezone"] = timezone
+        if all_day:
+            payload["all_day_date"] = start_date
+        else:
+            if start_dt:
+                payload["start"] = start_dt.isoformat()
+            if end_dt:
+                payload["end"] = end_dt.isoformat()
+            if timezone and (payload.get("start") or payload.get("end")):
+                payload["timezone"] = timezone
         if not _is_blank(collected.get("location")):
             payload["location"] = collected["location"]
         if not _is_blank(collected.get("description")):
@@ -252,7 +280,7 @@ class _CalendarSchema(IntentSchema):
         if self.intent == "create_calendar_event" and not _is_blank(collected.get("add_meet")):
             payload["add_meet"] = True
         event_tz = collected.get("timezone") or timezone
-        if event_tz and (payload.get("start") or payload.get("end")):
+        if not all_day and event_tz and (payload.get("start") or payload.get("end")):
             payload["timezone"] = event_tz
         recurrence = _compile_recurrence(collected, now, start_dt)
         if recurrence:

@@ -61,6 +61,14 @@ def build_tasks(user, config, items: list[dict], history: str | None = None) -> 
         entities = item.get("entities") or {}
 
         tool = collect_service.detect_tool_for_text(config, summary, history=history)
+
+        # Recall sub-task: answered from the knowledge base, not a connector tool
+        # (no schema/registry lookup). Its answer is available as context to
+        # dependent write tasks (e.g. "summarise what John asked, then reply").
+        if tool == "knowledge_query":
+            tasks.append(_new_task(summary, intent="knowledge_query", tool="knowledge_query"))
+            continue
+
         tool, _ask_provider = collect_service.route_tool_for_provider(user, tool, summary)
         schema = intent_schemas.for_tool(tool) if tool else None
 

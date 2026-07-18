@@ -162,6 +162,37 @@ class Config:
     MEMORY_MIN_CONFIDENCE = float(os.getenv("MEMORY_MIN_CONFIDENCE", "0.5"))
     MEMORY_RETRIEVAL_TOP_K = int(os.getenv("MEMORY_RETRIEVAL_TOP_K", "5"))
 
+    # --- Knowledge sync + retrieval (AI Executive Assistant memory) ---
+    # Continuous background ingestion of connected-app data (Outlook Mail/Calendar/
+    # Contacts, To Do, OneNote) into the SAME Qdrant collection used for
+    # conversation memory, plus a cross-app knowledge graph (persons/projects/
+    # links). Gated OFF by default and in tests: enabling it turns on Celery Beat
+    # delta syncs and LLM knowledge extraction. Degrades exactly like the memory
+    # stack — Qdrant/Gemini/broker being down never breaks a chat turn.
+    KNOWLEDGE_SYNC_ENABLED = _bool("KNOWLEDGE_SYNC_ENABLED", False)
+    # How often the Beat dispatcher scans for due per-user/source syncs.
+    KNOWLEDGE_SYNC_INTERVAL_SECONDS = int(os.getenv("KNOWLEDGE_SYNC_INTERVAL_SECONDS", "300"))
+    # Ongoing delta cadence per source once the initial backfill completes.
+    KNOWLEDGE_SYNC_PERIOD_SECONDS = int(os.getenv("KNOWLEDGE_SYNC_PERIOD_SECONDS", "900"))
+    # Graph delta page cap per sync tick (backfill politeness / throttle guard).
+    KNOWLEDGE_SYNC_PAGE_CAP = int(os.getenv("KNOWLEDGE_SYNC_PAGE_CAP", "5"))
+    # Calendar backfill window (days) for calendarView/delta.
+    KNOWLEDGE_CALENDAR_BACKFILL_DAYS = int(os.getenv("KNOWLEDGE_CALENDAR_BACKFILL_DAYS", "90"))
+    # Max stored raw body size per item (PII / storage-volume guard).
+    KNOWLEDGE_MAX_BODY_CHARS = int(os.getenv("KNOWLEDGE_MAX_BODY_CHARS", "32000"))
+    # Retrieval breadth for the knowledge-answer path (merges across all sources).
+    KNOWLEDGE_RETRIEVAL_TOP_K = int(os.getenv("KNOWLEDGE_RETRIEVAL_TOP_K", "20"))
+    # Per-source staleness thresholds (seconds): a recall answer served from the KB
+    # older than this gets an "as of <time>" note and triggers a background re-sync.
+    KNOWLEDGE_STALENESS_SECONDS = {
+        "outlook_mail": 900,
+        "outlook_calendar": 900,
+        "microsoft_todo": 3600,
+        "outlook_contacts": 86400,
+        "onenote": 86400,
+    }
+    KNOWLEDGE_STALENESS_DEFAULT_SECONDS = int(os.getenv("KNOWLEDGE_STALENESS_DEFAULT_SECONDS", "3600"))
+
     # --- Feature flags ---
     GOOGLE_AUTOMATION_ENABLED = _bool("GOOGLE_AUTOMATION_ENABLED", True)
     GOOGLE_MCP_ENABLED = _bool("GOOGLE_MCP_ENABLED", False)

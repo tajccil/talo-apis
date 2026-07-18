@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.integrations.core import permission_policy as pp
 from app.integrations.core.base_connector import READ, WRITE
 from app.integrations.microsoft import mail_connector as graph
+from app.integrations.microsoft import sync_normalizers
 from app.integrations.microsoft.outlook_calendar_connector import MicrosoftConnector
 
 
@@ -16,6 +17,26 @@ class OutlookMailConnector(MicrosoftConnector):
     key = "outlook_mail"
     label = "Outlook Mail"
     service_key = "outlook_mail"
+
+    # Background knowledge sync (see app/integrations/sync). Inbox messages via
+    # Graph delta; bodyPreview (not the full body) keeps the stored volume down.
+    SYNC_SOURCES = [
+        {
+            "resource": "messages",
+            "item_type": "email",
+            "cursor_type": "delta",
+            "initial_path": "/me/mailFolders/inbox/messages/delta",
+            "select": [
+                "id", "subject", "from", "toRecipients", "ccRecipients",
+                "receivedDateTime", "isRead", "importance", "conversationId", "bodyPreview",
+            ],
+            "normalize": "sync_normalize_message",
+            "requires_scope": ["Mail.Read"],
+        },
+    ]
+
+    def sync_normalize_message(self, raw: dict) -> dict | None:
+        return sync_normalizers.normalize_message(raw)
 
     CAPABILITIES = [
         {"name": "search_messages", "mode": READ,

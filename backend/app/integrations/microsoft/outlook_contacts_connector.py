@@ -49,6 +49,29 @@ class OutlookContactsConnector(MicrosoftConnector):
                     "email": "string", "mobile_phone": "string"}},
     ]
 
+    # Background knowledge sync. Contacts are the AUTHORITATIVE seed for the
+    # cross-app Person graph — the entity linker upserts a canonical Person per
+    # contact (rich name/email/company) so later email/calendar mentions resolve
+    # to it by email.
+    SYNC_SOURCES = [
+        {
+            "resource": "contacts",
+            "item_type": "contact",
+            "cursor_type": "delta",
+            "initial_path": "/me/contacts/delta",
+            "select": [
+                "id", "displayName", "givenName", "surname",
+                "emailAddresses", "mobilePhone", "companyName", "jobTitle",
+            ],
+            "normalize": "sync_normalize_contact",
+            "requires_scope": ["Contacts.Read"],
+        },
+    ]
+
+    def sync_normalize_contact(self, raw: dict) -> dict | None:
+        from app.integrations.microsoft import sync_normalizers
+        return sync_normalizers.normalize_contact(raw)
+
     # --- read ---
     def read_list_contacts(self, params: dict) -> dict:
         data = self._graph().get(

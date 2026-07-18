@@ -63,7 +63,7 @@ def _local_date(start_time, tz) -> date | None:
 
 
 def get_daily_brief(user, date=None, tz_name: str | None = None,
-                    cache_ttl_seconds: int = 900) -> dict:
+                    cache_ttl_seconds: int = 900, include_knowledge: bool = False) -> dict:
     """Return the Daily Brief envelope for ``user`` on ``date`` (default: today).
 
     ``date`` is an optional ``YYYY-MM-DD`` string. ``tz_name`` is the user's
@@ -94,12 +94,33 @@ def get_daily_brief(user, date=None, tz_name: str | None = None,
         "travel": None,
         "greeting": None,
         "suggestions": [],
+        # Knowledge-sourced sections (unanswered emails, deadlines, follow-ups);
+        # a null placeholder so the home screen can build against it additively,
+        # populated only when the knowledge base is enabled.
+        "knowledge": None,
     }
     # Fill weather/travel/greeting/suggestions for the live day. Every leg is
     # best-effort: a missing location or an upstream error just leaves that field
     # null — the brief must never fail because an enrichment did.
     _enrich(brief, user, todays, tz, target, cache_ttl_seconds)
+    if include_knowledge:
+        _enrich_knowledge(brief, user, target)
     return brief
+
+
+def _enrich_knowledge(brief: dict, user, target) -> None:
+    """Additive knowledge sections + proactive suggestions from the knowledge
+    base. Best-effort — never fails the brief."""
+    try:
+        from app.brief import knowledge_brief
+
+        knowledge = knowledge_brief.build_knowledge_brief(user, target)
+        brief["knowledge"] = knowledge
+        for tip in knowledge.get("suggestions") or []:
+            if tip not in brief["suggestions"]:
+                brief["suggestions"].append(tip)
+    except Exception:  # noqa: BLE001
+        brief["knowledge"] = None
 
 
 def _current_weather(user, date_key: str, cache_ttl_seconds: int) -> dict | None:

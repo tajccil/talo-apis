@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from flask import Blueprint, g, jsonify, request
 
+from app.auth.password_service import verify_password
 from app.auth.session import login_required
 from app.services import erasure_service, profile_service
 
@@ -50,33 +51,28 @@ def put_profile():
 @profile_bp.delete("/erasure")
 @login_required
 def erase_account():
-    """Erase the household data for the current user (GDPR / CAT 12).
+    """Permanently erase the household data for the current user (GDPR / CAT 12).
 
-    Verified by requiring the caller to re-type their own email in the body
-    (``{"confirm_email": "<their email>"}``) — a universal confirmation that
-    works for both password and OAuth-only accounts. On success the household
-    data is hard-deleted, a non-personal audit record is written, and every
-    active session for the user is invalidated (the current token 401s
-    immediately afterward).
+    A *verified* erasure request: the caller re-confirms their identity by
+    supplying their account password in the body (``{"password": "..."}``),
+    validated with the shared ``verify_password`` helper. On success every
+    household document owned by the user is HARD-deleted (no soft-retention,
+    including children's records with a ``date_of_birth``), a single
+    non-personal audit record is written, and all active sessions are
+    invalidated (the current token 401s on its next request).
+
+    The ``User`` record itself is deliberately left in place (out of scope per
+    the issue). Pilot limitation: password re-confirmation only covers accounts
+    that have a password set — OAuth-only accounts cannot erase via this
+    endpoint yet (documented in API_DOCUMENTATION.md).
     """
     data = request.get_json(silent=True) or {}
-    confirm_email = data.get("confirm_email")
-    if not isinstance(confirm_email, str) or not confirm_email.strip():
-        return _err(
-            "confirmation_required",
-            "Re-enter your account email in 'confirm_email' to confirm erasure.",
-            400,
-        )
-    if confirm_email.strip().lower() != (g.current_user.email or "").strip().lower():
-        return _err(
-            "confirmation_mismatch",
-            "The confirmation email does not match your account email.",
-            400,
-        )
+    password = data.get("password")
+    if not isinstance(password, str) or not verify_password(g.current_user.password_hash, password):
+        return jsonify({"error": "Password verification failed."}), 403
 
-    summary = erasure_service.erase_user_data(g.current_user)
+    erasure_service.erase_user_data(g.current_user)
     return jsonify({
-        "erased": True,
-        "deleted_counts": summary["deleted_counts"],
-        "message": "Your household data has been erased and all sessions signed out.",
+        "success": True,
+        "message": "Account data erased successfully.",
     }), 200

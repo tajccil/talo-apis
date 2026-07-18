@@ -12,7 +12,7 @@ Teams online meeting -- the Graph equivalent of a Google Meet link.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from app.integrations.core import permission_policy as pp
 from app.integrations.core.base_connector import READ, WRITE, BaseConnector
@@ -55,10 +55,22 @@ def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
         body["body"] = {"contentType": "text", "content": params["description"]}
     if params.get("location") is not None:
         body["location"] = {"displayName": params["location"]}
-    if params.get("start"):
-        body["start"] = {"dateTime": params["start"], "timeZone": tz}
-    if params.get("end"):
-        body["end"] = {"dateTime": params["end"], "timeZone": tz}
+    if params.get("all_day_date"):
+        # Graph has no bare-date field like Google's {"date": ...} -- an
+        # all-day event is a normal dateTime range flagged isAllDay, with the
+        # end exclusive (start date + 1 day), per Graph's documented convention.
+        date_str = params["all_day_date"]
+        end_date_str = params.get("end_date") or date_str
+        y, mo, d = (int(x) for x in end_date_str.split("-"))
+        end_date_str = (datetime(y, mo, d) + timedelta(days=1)).strftime("%Y-%m-%d")
+        body["start"] = {"dateTime": f"{date_str}T00:00:00", "timeZone": tz}
+        body["end"] = {"dateTime": f"{end_date_str}T00:00:00", "timeZone": tz}
+        body["isAllDay"] = True
+    else:
+        if params.get("start"):
+            body["start"] = {"dateTime": params["start"], "timeZone": tz}
+        if params.get("end"):
+            body["end"] = {"dateTime": params["end"], "timeZone": tz}
     if params.get("attendees"):
         body["attendees"] = [
             {"emailAddress": {"address": e}, "type": "required"} for e in params["attendees"]
@@ -160,13 +172,13 @@ class OutlookCalendarConnector(MicrosoftConnector):
         },
         {"name": "create_event", "mode": WRITE,
          "description": "Create an Outlook calendar event. Requires approval.",
-         "params": {"title": "string", "start": "ISO8601", "end": "ISO8601",
+         "params": {"title": "string", "start": "ISO8601", "end": "ISO8601", "all_day_date": "YYYY-MM-DD",
                     "timezone": "IANA, per-event", "location": "string", "description": "string",
                     "attendees": "[email]", "recurrence": "dict (freq/interval/days_of_week/day_of_month/end)",
                     "reminder_minutes": "int (0 = off)"}},
         {"name": "create_meeting", "mode": WRITE,
          "description": "Create an Outlook event with a Microsoft Teams online meeting. Requires approval.",
-         "params": {"title": "string", "start": "ISO8601", "end": "ISO8601",
+         "params": {"title": "string", "start": "ISO8601", "end": "ISO8601", "all_day_date": "YYYY-MM-DD",
                     "timezone": "IANA, per-event", "location": "string", "description": "string",
                     "attendees": "[email]", "recurrence": "dict (freq/interval/days_of_week/day_of_month/end)",
                     "reminder_minutes": "int (0 = off)"}},
@@ -183,6 +195,30 @@ class OutlookCalendarConnector(MicrosoftConnector):
          "params": {"start": "ISO8601", "end": "ISO8601", "timezone": "IANA", "schedules": "[email] (optional)"}},
     ]
 
+    # Background knowledge sync. Uses /me/events/delta (series-master grain: one
+    # KnowledgeItem per event/series, the right unit for recall) rather than
+    # calendarView/delta, which expands a recurring series into one row per
+    # occurrence (volume explosion). Free/busy scheduling still uses the live
+    # list_events/get_schedule tools above.
+    SYNC_SOURCES = [
+        {
+            "resource": "events",
+            "item_type": "event",
+            "cursor_type": "delta",
+            "initial_path": "/me/events/delta",
+            "select": [
+                "id", "subject", "bodyPreview", "start", "end", "location",
+                "attendees", "organizer", "recurrence", "isAllDay", "type",
+            ],
+            "normalize": "sync_normalize_event",
+            "requires_scope": ["Calendars.Read"],
+        },
+    ]
+
+    def sync_normalize_event(self, raw: dict) -> dict | None:
+        from app.integrations.microsoft import sync_normalizers
+        return sync_normalizers.normalize_event(raw)
+
     # --- reads ---
     def read_list_events(self, params: dict) -> dict:
         account = pp.require_connected_service(self.user, self.service_key)
@@ -190,6 +226,14 @@ class OutlookCalendarConnector(MicrosoftConnector):
         # time_min/time_max, since the list intent's twin reuses that schema.
         start = params.get("start") or params.get("time_min")
         end = params.get("end") or params.get("time_max")
+        # Graph's /me/calendarView REQUIRES a start/end window — a call with
+        # neither (e.g. a bare "what's on my calendar") would otherwise send
+        # startDateTime=None and get a 400. Default to now .. now+7 days, matching
+        # the CAPABILITIES contract above ("default: now" / "now + 7 days").
+        if not start or not end:
+            now = datetime.now(timezone.utc)
+            start = start or now.isoformat()
+            end = end or (now + timedelta(days=7)).isoformat()
         events = graph.list_events(account, start, end)
         return {"events": events, "count": len(events)}
 

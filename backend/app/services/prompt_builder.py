@@ -11,6 +11,10 @@ from app.services.orchestrator_prompt import SYSTEM_PROMPT as _SYSTEM_PROMPT_TEM
 _CHARS_PER_TOKEN = 4
 _TOKEN_ESTIMATE_SAFETY_MARGIN = 1.15
 _RECENCY_HALF_LIFE_DAYS = 30
+# Per-source token caps for the knowledge block, so it can't starve the other
+# context tiers within the shared budget (KB dominates on a recall turn).
+_KB_CAP_PRIORITY = 8_000
+_KB_CAP_CHAT = 3_000
 
 
 def estimate_tokens(text: str) -> int:
@@ -34,7 +38,10 @@ def rank(retrieved: list[dict], now_epoch: float) -> list[dict]:
     for item in retrieved:
         age_days = max(0.0, (now_epoch - (item.get("created_at") or now_epoch)) / 86400)
         decay = 0.5 ** (age_days / _RECENCY_HALF_LIFE_DAYS)
-        combined = item.get("score", 0.0) * decay
+        # `importance_weight` defaults to 1.0, so conversation retrieval (which
+        # doesn't set it) ranks exactly as before; knowledge items pass their
+        # extracted importance to boost high-signal emails/events.
+        combined = item.get("score", 0.0) * decay * item.get("importance_weight", 1.0)
         ranked.append({**item, "combined_rank": combined})
     ranked.sort(key=lambda x: x["combined_rank"], reverse=True)
     return ranked
@@ -61,6 +68,27 @@ def _retrieved_block(retrieved: list[dict]) -> str:
     )
 
 
+def _knowledge_block(items: list[dict]) -> str:
+    """Knowledge retrieved from the user's connected apps, grouped by source so
+    cross-app answers read coherently (``[mail] "subject": summary``)."""
+    if not items:
+        return ""
+    _labels = {
+        "outlook_mail": "mail", "outlook_calendar": "calendar", "outlook_contacts": "contact",
+        "microsoft_todo": "task", "onenote": "note",
+    }
+    lines = []
+    for item in items:
+        label = _labels.get(item.get("source"), item.get("item_type") or "item")
+        title = item.get("title") or "(untitled)"
+        snippet = item.get("snippet") or ""
+        lines.append(f"- [{label}] \"{title}\": {snippet}")
+    return (
+        "## Knowledge from your connected apps (answer from these; cite the app; "
+        "say you don't have it rather than inventing)\n" + "\n".join(lines)
+    )
+
+
 def _summary_block(summary: dict | None) -> str:
     if not summary:
         return ""
@@ -81,6 +109,8 @@ def build_final_prompt(bundle: dict, token_budget: int) -> dict:
     memories = bundle.get("user_memories") or []
     retrieved = bundle.get("retrieved_conversations") or []
     summary = bundle.get("conversation_summary")
+    knowledge = bundle.get("knowledge_items") or []
+    knowledge_priority = bool(bundle.get("knowledge_priority"))
 
     used = estimate_tokens(system_prompt) + estimate_tokens(current_message)
     remaining = max(0, token_budget - used)
@@ -95,6 +125,23 @@ def build_final_prompt(bundle: dict, token_budget: int) -> dict:
         kept_recent.append(msg)
         remaining -= cost
     kept_recent.reverse()
+
+    def _fit_knowledge(cap):
+        # Per-source cap so the knowledge block can't starve the other tiers.
+        nonlocal remaining
+        budget = min(remaining, cap)
+        kept = []
+        for it in knowledge:
+            cost = estimate_tokens(f"{it.get('title', '')}: {it.get('snippet', '')}")
+            if cost > budget:
+                break
+            kept.append(it)
+            budget -= cost
+            remaining -= cost
+        return kept
+
+    # Knowledge path: KB is primary evidence, kept right after recent messages.
+    kept_knowledge = _fit_knowledge(_KB_CAP_PRIORITY) if knowledge_priority else []
 
     kept_memories = []
     for m in memories:
@@ -112,6 +159,10 @@ def build_final_prompt(bundle: dict, token_budget: int) -> dict:
         kept_retrieved.append(item)
         remaining -= cost
 
+    # Chat path: KB is supplementary, kept after conversation retrieval.
+    if not knowledge_priority:
+        kept_knowledge = _fit_knowledge(_KB_CAP_CHAT)
+
     kept_summary = None
     if summary:
         cost = estimate_tokens(summary.get("summary", ""))
@@ -120,7 +171,17 @@ def build_final_prompt(bundle: dict, token_budget: int) -> dict:
             remaining -= cost
 
     system_parts = [system_prompt]
-    for block in (_memory_block(kept_memories), _retrieved_block(kept_retrieved), _summary_block(kept_summary)):
+    if knowledge_priority:
+        ordered_blocks = (
+            _knowledge_block(kept_knowledge), _memory_block(kept_memories),
+            _retrieved_block(kept_retrieved), _summary_block(kept_summary),
+        )
+    else:
+        ordered_blocks = (
+            _memory_block(kept_memories), _retrieved_block(kept_retrieved),
+            _knowledge_block(kept_knowledge), _summary_block(kept_summary),
+        )
+    for block in ordered_blocks:
         if block:
             system_parts.append(block)
 

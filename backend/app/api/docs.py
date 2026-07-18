@@ -529,18 +529,20 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         },
     },
     ("/api/profile/erasure", "delete"): {
-        "description": "GDPR erasure (CAT 12). Verified by re-typing your account email in "
-                       "`confirm_email`. Hard-deletes the household data, writes a non-personal "
-                       "audit record, and invalidates every active session (the current token 401s "
-                       "immediately afterward). The account login itself is retained.",
+        "description": "GDPR / CAT 12 account erasure. A verified request: re-confirm your "
+                       "account password in `password`. Hard-deletes all household data "
+                       "(profile, family members — including children's records — and future "
+                       "user-owned collections), writes a single non-personal audit record, and "
+                       "invalidates every active session (the current token 401s on its next "
+                       "request). The User login record itself is retained (out of scope).",
         "requestBody": _body(
-            {"confirm_email": {"type": "string", "format": "email",
-                               "description": "Must match your account email."}},
-            ["confirm_email"],
+            {"password": {"type": "string",
+                          "description": "Your account password, re-entered to verify the request."}},
+            ["password"],
         ),
         "responses": {
-            "200": {"description": "`{erased: true, deleted_counts: {...}}`."},
-            "400": {"description": "`confirmation_required` or `confirmation_mismatch`."},
+            "200": {"description": "`{success: true, message: \"Account data erased successfully.\"}`."},
+            "403": {"description": "`{error: \"Password verification failed.\"}`."},
         },
     },
 

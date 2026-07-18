@@ -68,6 +68,26 @@ def test_structured_tool_result_emits_meta_and_done_no_chunks(client, make_user,
     assert "payload" in done_payload
 
 
+def test_structured_complete_result_is_not_persisted_as_an_empty_bubble(client, app, make_user, auth_headers):
+    """A matched, already-complete result (about to go through /execute or
+    /approve) has neither `message` nor `ask` — there's nothing to say yet.
+    Persisting it anyway would leave a blank "collecting" bubble in the
+    conversation once the real /execute result is persisted separately."""
+    headers = auth_headers(make_user())
+    cid = _create_convo(client, headers)
+    events = _stream(
+        client, headers,
+        "Create a calendar event called client meeting tomorrow at 4 pm for 1 hour.",
+        conversation_id=cid,
+    )
+    saved_payload = next(p for name, p in events if name == "saved")
+    assert saved_payload["assistant_message_id"] is None
+
+    with app.app_context():
+        msgs = list(ChatMessage.objects(conversation_id=cid).order_by("created_at"))
+    assert msgs == []
+
+
 def test_structured_done_matches_collect_endpoint_shape(client, make_user, auth_headers):
     """The `done` event's JSON must be exactly what /collect already returns
     for the identical input — no divergent shape for the streaming path."""

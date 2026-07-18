@@ -61,6 +61,41 @@ class MicrosoftTodoConnector(MicrosoftConnector):
          "params": {"task_id": "string", "list_id": "string (optional)"}},
     ]
 
+    # Background knowledge sync. To Do has no single delta feed (it's two-level:
+    # lists, then tasks per list), so this is a custom snapshot fetch — dedup via
+    # KnowledgeItem.content_hash makes re-fetching each tick idempotent.
+    SYNC_SOURCES = [
+        {
+            "resource": "tasks",
+            "item_type": "task",
+            "cursor_type": "custom",
+            "normalize": "sync_normalize_task",
+            "requires_scope": ["Tasks.Read"],
+        },
+    ]
+
+    def sync_normalize_task(self, raw: dict) -> dict | None:
+        from app.integrations.microsoft import sync_normalizers
+        return sync_normalizers.normalize_task(raw)
+
+    def sync_fetch_page(self, cfg: dict, cursor):
+        """Return (items, next_cursor, cursor_kind, done). One snapshot pass over
+        every list's tasks; each task is tagged with its ``_list_id`` for the
+        normalizer."""
+        client = self._graph()
+        lists = client.get("/me/todo/lists", params={"$top": 50}).get("value", [])
+        items = []
+        for lst in lists:
+            list_id = lst.get("id")
+            if not list_id:
+                continue
+            tasks = client.get(f"/me/todo/lists/{list_id}/tasks", params={"$top": 50}).get("value", [])
+            for task in tasks:
+                tagged = dict(task)
+                tagged["_list_id"] = list_id
+                items.append(tagged)
+        return items, None, "timestamp", True
+
     def _resolve_list_id(self, list_id: str | None) -> str:
         if list_id:
             return list_id

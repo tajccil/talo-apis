@@ -41,6 +41,38 @@ class GmailConnector(GoogleConnector):
          "scopes": ["https://www.googleapis.com/auth/gmail.send"]},
     ]
 
+    # Background knowledge sync (custom snapshot fetch — Gmail has no delta feed
+    # wired here; dedup via KnowledgeItem.content_hash makes each tick idempotent).
+    SYNC_SOURCES = [
+        {
+            "resource": "messages",
+            "item_type": "email",
+            "cursor_type": "custom",
+            "normalize": "sync_normalize_message",
+            "requires_scope": ["gmail.readonly"],
+        },
+    ]
+
+    def sync_normalize_message(self, raw: dict) -> dict | None:
+        from app.integrations.google import sync_normalizers
+        return sync_normalizers.normalize_message(raw)
+
+    def sync_fetch_page(self, cfg: dict, cursor):
+        """Return (items, next_cursor, cursor_kind, done). Recent inbox messages
+        with metadata headers (From/To/Cc/Subject/Date) + snippet + labels."""
+        svc = self._service()
+        resp = svc.users().messages().list(userId="me", maxResults=25).execute()
+        items = []
+        for ref in resp.get("messages", []):
+            msg = (
+                svc.users().messages()
+                .get(userId="me", id=ref["id"], format="metadata",
+                     metadataHeaders=["From", "To", "Cc", "Subject", "Date"])
+                .execute()
+            )
+            items.append(msg)
+        return items, None, "timestamp", True
+
     # --- helpers ---
     def _summarize(self, msg: dict) -> dict:
         headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}

@@ -198,6 +198,13 @@ function fromStored(m: StoredMessage): ChatMessage {
   if (m.kind === "result") {
     return { role: "assistant", kind: "result", text: m.text || "", result: m.result ?? undefined };
   }
+  // A pending question (an unanswered "Google or Microsoft?" or an in-progress
+  // slot-filling ask) carries its full CollectResponse on `result` so
+  // loadConversation can restore `flow` from it — see applyCollectResult's
+  // persistMessage calls for "clarify_provider" and the `!data.complete` case.
+  if (m.kind === "collecting" && m.result) {
+    return { role: "assistant", kind: "collecting", flow: m.result as CollectResponse };
+  }
   // A context-aware reply's retrieval debug info is stored on `result` itself
   // (see collect_service._persist_assistant_turn) — restore it on reload so
   // the reference chip still shows after a refresh, not just live.
@@ -347,6 +354,47 @@ const mapsHeadlineFrom = (result: unknown): string | null => {
   return null;
 };
 
+// A calendar/mail/places read normally becomes a bordered list (see
+// eventsFrom/messagesFrom/placesFrom). This turns the same data into one
+// plain sentence instead, so the reply reads like a normal chat message
+// rather than a boxed card — checked before summaryFrom/mapsHeadlineFrom so
+// weather/geocode (which have no list shape) keep using those unchanged.
+const sentenceFromResult = (result: unknown): string | null => {
+  const events = eventsFrom(result);
+  if (events) {
+    if (events.length === 0) return "Nothing on your calendar for that.";
+    if (events.length === 1) {
+      const e = events[0];
+      const when = formatEventWhen(e);
+      return `You have ${e.summary || "an event"}${when ? ` at ${when}` : ""}.`;
+    }
+    const titles = events.map((e) => {
+      const when = formatEventWhen(e);
+      return `${e.summary || "an event"}${when ? ` at ${when}` : ""}`;
+    });
+    return `You have ${events.length} things: ${join(titles)}.`;
+  }
+  const messages = messagesFrom(result);
+  if (messages) {
+    if (messages.length === 0) return "No emails matched.";
+    if (messages.length === 1) {
+      const m = messages[0];
+      return `You have an email from ${fromName(m.from)}: ${m.subject || "(no subject)"}.`;
+    }
+    const shown = messages.slice(0, 5).map((m) => `${m.subject || "(no subject)"} from ${fromName(m.from)}`);
+    const more = messages.length > 5 ? `, and ${messages.length - 5} more` : "";
+    return `You have ${messages.length} emails: ${join(shown)}${more}.`;
+  }
+  const places = placesFrom(result);
+  if (places) {
+    if (places.length === 0) return "No places found.";
+    const names = places.slice(0, 5).map((p) => p.name || "Unnamed place");
+    const more = places.length > 5 ? `, and ${places.length - 5} more` : "";
+    return `Found ${places.length} place${places.length === 1 ? "" : "s"}: ${join(names)}${more}.`;
+  }
+  return null;
+};
+
 // "Alice Doe <a@x.com>" -> "Alice Doe"; a bare address stays as-is.
 const fromName = (from?: string): string => {
   if (!from) return "(unknown sender)";
@@ -432,27 +480,10 @@ function speakableText(m: ChatMessage): string {
       return m.text;
     case "collecting":
       return m.flow.ask || (m.flow.questions || []).map((q) => q.question).join(" ");
-    case "result": {
-      const events = eventsFrom(m.result);
-      if (events) {
-        if (events.length === 0) return "Nothing on your calendar for that time.";
-        const list = events
-          .slice(0, 5)
-          .map((e) => `${e.summary || "untitled"} at ${formatEventWhen(e)}`)
-          .join("; ");
-        return `${m.text} You have ${events.length} ${events.length === 1 ? "event" : "events"}: ${list}.`;
-      }
-      const messages = messagesFrom(m.result);
-      if (messages) {
-        if (messages.length === 0) return "You have no matching emails.";
-        const list = messages
-          .slice(0, 5)
-          .map((e) => `${e.subject || "no subject"} from ${fromName(e.from)}`)
-          .join("; ");
-        return `${m.text} You have ${messages.length} ${messages.length === 1 ? "email" : "emails"}: ${list}.`;
-      }
+    // m.text is already a full natural sentence for both reads (sentenceFromResult)
+    // and writes (the backend's own summary) — nothing to append.
+    case "result":
       return m.text;
-    }
     case "progress": {
       const done = m.run.tasks.filter((t) => t.status === "done").length;
       return `${done} of ${m.run.tasks.length} steps done.`;
@@ -551,9 +582,9 @@ export default function AutomationChat() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, busy]);
 
-  // Restore the previous conversation's uploaded files on load: the files persist
-  // on the server (folder + DB), so after a reload or container restart we fetch
-  // them back and show the chips/thumbnails again.
+  // Restore the previous conversation on load — its messages (so a browser
+  // refresh doesn't just show an empty composer) and its uploaded files (which
+  // persist on the server independently of the in-memory transcript).
   useEffect(() => {
     let stored: string | null = null;
     try {
@@ -564,8 +595,15 @@ export default function AutomationChat() {
     if (!stored) return;
     setConversationId(stored);
     api
-      .get<{ attachments: Attachment[] }>(`/api/chat/conversations/${stored}/attachments`)
-      .then((data) => setAttachments(data.attachments || []))
+      .get<{ messages: StoredMessage[] }>(`/api/chat/conversations/${stored}/messages`)
+      .then((data) => {
+        const restored = (data.messages || []).map(fromStored);
+        setMessages(restored);
+        // See loadConversation — a pending "collecting" question (last message)
+        // must resume, not silently reset, across a refresh.
+        const last = restored[restored.length - 1];
+        setFlow(last && last.role === "assistant" && last.kind === "collecting" ? last.flow : null);
+      })
       .catch((err: any) => {
         // The conversation no longer exists (e.g. it was deleted) — drop the stale id.
         if (err?.status === 404) {
@@ -576,6 +614,12 @@ export default function AutomationChat() {
           }
           setConversationId(null);
         }
+      });
+    api
+      .get<{ attachments: Attachment[] }>(`/api/chat/conversations/${stored}/attachments`)
+      .then((data) => setAttachments(data.attachments || []))
+      .catch(() => {
+        /* best-effort: the messages fetch above already handles a deleted conversation */
       });
   }, []);
 
@@ -592,6 +636,11 @@ export default function AutomationChat() {
     setAttachments([]);
     setUploading(false);
     setSidebarOpen(false);
+    // Without this, a run paused on a missing detail (awaiting_input) from the
+    // PREVIOUS conversation kept swallowing every message typed into the new
+    // one as an answer to that old, unrelated question — "New chat" looked
+    // fresh but silently stayed stuck.
+    setAwaitingInput(null);
     // Start a fresh conversation next time; previously uploaded files stay stored
     // on the server under the old conversation, they're just no longer shown here.
     try {
@@ -616,9 +665,23 @@ export default function AutomationChat() {
     setInput("");
     setAttachments([]);
     setSidebarOpen(false);
+    // A run paused on a missing detail belongs to whatever conversation was
+    // active before this switch — carrying it over would misroute the first
+    // message typed here as an answer to that other conversation's question.
+    // Orchestration run state isn't fetched here, so there's nothing to
+    // restore it from; clearing is the only safe default (same as `flow`
+    // above for a last message that isn't itself a pending question).
+    setAwaitingInput(null);
     try {
       const data = await api.get<{ messages: StoredMessage[] }>(`/api/chat/conversations/${id}/messages`);
-      setMessages((data.messages || []).map(fromStored));
+      const restored = (data.messages || []).map(fromStored);
+      setMessages(restored);
+      // A pending "collecting" question (clarify_provider or an in-progress
+      // slot-filling ask) survives the switch instead of being silently reset —
+      // only meaningful when it's the LAST message (nothing else pushes ahead
+      // of an unanswered question).
+      const last = restored[restored.length - 1];
+      setFlow(last && last.role === "assistant" && last.kind === "collecting" ? last.flow : null);
       setConversationId(id);
       try {
         localStorage.setItem(CONV_KEY, id);
@@ -759,7 +822,7 @@ export default function AutomationChat() {
     attachment_ids?: string[];
     user_location?: { lat: number; lng: number; accuracy?: number };
     timezone?: string;
-  }): Promise<{ data: CollectResponse; streamed: boolean }> {
+  }): Promise<{ data: CollectResponse; hasBubble: boolean; persisted: boolean }> {
     let res: Response;
     try {
       res = await fetch("/api/automation/chat/stream", {
@@ -807,7 +870,20 @@ export default function AutomationChat() {
           ),
         );
       } else if (event === "done") {
-        return { data: data as CollectResponse, streamed: streamingIndex >= 0 };
+        // Two independent questions, previously conflated into one `streamed`
+        // flag (a real bug): whether the backend already persisted this turn
+        // server-side (true whenever a `conversation_id` was given, regardless
+        // of whether any prose was actually chunked — see `_persist_assistant_turn`),
+        // and whether a bubble already exists in the UI to patch rather than
+        // push (true only when a "chunk" event actually arrived — a structured,
+        // non-prose reply like a live tool-routed read, "collecting", or
+        // clarify_provider never streams chunks, so no bubble was ever created
+        // for it here even though the backend fully resolved and stored it).
+        // Conflating them made every structured reply on an existing
+        // conversation silently vanish: `alreadyPersisted` was true (cid was
+        // set) so the caller assumed a chunk-grown bubble already existed and
+        // only tried to patch the (unrelated, previous-turn) last bubble.
+        return { data: data as CollectResponse, hasBubble: streamingIndex >= 0, persisted: !!body.conversation_id };
       } else if (event === "error") {
         throw Object.assign(new Error(data.message || "Something went wrong generating a reply."), {
           status: 500,
@@ -891,14 +967,36 @@ export default function AutomationChat() {
     data: CollectResponse,
     cid: string | null,
     prevFlow: CollectResponse | null,
-    opts: { alreadyPersisted?: boolean } = {},
+    opts: { hasBubble?: boolean; persisted?: boolean } = {},
   ) {
-    // When this turn came back over the streaming endpoint, the backend has
-    // already persisted the assistant's turn itself (see streamCollect) — the
-    // client must not persist it again here. The one exception is the final
-    // "auto-run" branch below: that result only exists once /execute or
-    // /approve actually runs, which the streaming endpoint never sees.
-    const alreadyPersisted = !!opts.alreadyPersisted;
+    // Two independent questions (previously conflated into one
+    // `alreadyPersisted` flag — see streamCollect's `done` handler):
+    // - `persisted`: the backend already saved this turn server-side (true
+    //   whenever this came from the streaming endpoint with a conversation_id
+    //   — see streamCollect), so the client must not call persistMessage again.
+    // - `hasBubble`: a "chunk" event actually grew a placeholder bubble for
+    //   this turn already, so a structured result should patch it in place
+    //   rather than push a new one. A structured, non-prose reply (collecting,
+    //   clarify_provider, a live tool-routed read/"both_providers_result",
+    //   connect-needed) never streams chunks, so this is false even when
+    //   `persisted` is true — the bubble still needs to be pushed here.
+    const hasBubble = !!opts.hasBubble;
+    const persisted = !!opts.persisted;
+
+    if (!data.matched && data.reply === "clarify_provider") {
+      // A pending "Google or Microsoft?" question — carries its own `state`
+      // (see collect_service._route_by_connection) that must round-trip on
+      // the next turn instead of being dropped, or "both"/"google"/etc. just
+      // re-asks the same question forever. Rendered and persisted exactly
+      // like the `!data.complete` "collecting" case below so it also survives
+      // a refresh or switching conversations and back (see fromStored/loadConversation).
+      setFlow(data);
+      push({ role: "assistant", kind: "collecting", flow: data });
+      if (cid && !persisted) {
+        persistMessage(cid, "assistant", { kind: "collecting", text: data.message, result: data });
+      }
+      return;
+    }
 
     if (!data.matched) {
       // Not an automation: the backend classifies it as small talk (greeting,
@@ -911,7 +1009,7 @@ export default function AutomationChat() {
       // The retrieved-context chip data only arrives with the final `done`
       // event though, so patch it onto that already-rendered bubble (always
       // the last message — nothing else pushes while a turn is in flight).
-      if (alreadyPersisted) {
+      if (hasBubble) {
         // The chip data (retrieved-context references + follow-up suggestions)
         // only arrives with the final `done` event, so patch it onto the bubble
         // the `chunk` events already grew (always the last message).
@@ -952,16 +1050,16 @@ export default function AutomationChat() {
         retrievedContext: data.retrieved_context?.length ? data.retrieved_context : undefined,
         suggestions: data.suggestions?.length ? data.suggestions : undefined,
       });
-      if (cid) persistMessage(cid, "assistant", { kind: "text", text });
+      if (cid && !persisted) persistMessage(cid, "assistant", { kind: "text", text });
       return;
     }
 
     if (!data.complete) {
       setFlow(data);
       push({ role: "assistant", kind: "collecting", flow: data });
-      if (cid && !alreadyPersisted) {
+      if (cid && !persisted) {
         const ask = data.ask || data.message || (data.questions || []).map((q) => q.question).join(" ");
-        persistMessage(cid, "assistant", { kind: "text", text: ask });
+        persistMessage(cid, "assistant", { kind: "collecting", text: ask, result: data });
       }
       return;
     }
@@ -972,7 +1070,7 @@ export default function AutomationChat() {
       const service = data.service_label || "account";
       const warnText = `This needs ${service} connected — open the Dashboard to connect it, then try again.`;
       push({ role: "assistant", kind: "text", tone: "warn", text: warnText });
-      if (cid && !alreadyPersisted) persistMessage(cid, "assistant", { kind: "text", text: warnText });
+      if (cid && !persisted) persistMessage(cid, "assistant", { kind: "text", text: warnText });
       return;
     }
 
@@ -1000,11 +1098,14 @@ export default function AutomationChat() {
     // unrelated later message that happens to re-match the same tool name
     // would silently reuse this finished action's fields and re-run it.
     setFlow(outcome.chat_state !== undefined ? ({ matched: true, state: outcome.chat_state } as CollectResponse) : null);
-    // For reads, prefer a backend-provided plain-English summary (e.g. weather)
-    // as the spoken/headline line so the user never sees a raw JSON dump. For
-    // writes, prefer the backend's own summary (shared with every other client,
-    // e.g. the MCP server) and fall back to the local wording only if it's absent.
-    const readText = summaryFrom(outcome.result) || mapsHeadlineFrom(outcome.result) || "Here's what I found.";
+    // For reads, compose one plain sentence — a list-shaped result (events/
+    // mail/places) first, then a backend-provided summary (e.g. weather), then
+    // a maps headline — so the user never sees a raw JSON dump. For writes,
+    // prefer the backend's own summary (shared with every other client, e.g.
+    // the MCP server) and fall back to the local wording only if it's absent.
+    const readText =
+      sentenceFromResult(outcome.result) || summaryFrom(outcome.result) || mapsHeadlineFrom(outcome.result)
+      || "Here's what I found.";
     const resultText = isWrite ? outcome.summary || describeAction(data.intent, data.payload) : readText;
     // Writes show only the plain-language line; reads show their data.
     const resultData = isWrite ? undefined : outcome.result;
@@ -1076,7 +1177,12 @@ export default function AutomationChat() {
     if (!text || busy) return;
 
     const prevFlow = flow;
-    const carryState = prevFlow && prevFlow.matched ? prevFlow.state : null;
+    // A pending "Google or Microsoft?" question (matched: false, reply:
+    // "clarify_provider") must still carry its state into this next turn —
+    // otherwise the backend has no memory of the question it just asked and
+    // "both"/"google"/etc. just re-triggers the same prompt forever.
+    const carryState =
+      prevFlow && (prevFlow.matched || prevFlow.reply === "clarify_provider") ? prevFlow.state : null;
     const sentAttachments = attachments;
     push({ role: "user", kind: "text", text, attachments: sentAttachments.length ? sentAttachments : undefined });
     setInput("");
@@ -1153,14 +1259,14 @@ export default function AutomationChat() {
     try {
       // Send a recent fix if we already have one; otherwise ask only when the
       // backend says the query actually needs "here" (below).
-      let { data, streamed } = await runCollect(cachedLocation());
+      let { data, hasBubble, persisted } = await runCollect(cachedLocation());
 
       // The query referenced the user's location and we have none yet: trigger
       // the browser permission prompt, then retry the same message with coords.
       if (!data.matched && data.reply === "needs_location") {
         try {
           const loc = await requestLocation();
-          ({ data, streamed } = await runCollect(loc));
+          ({ data, hasBubble, persisted } = await runCollect(loc));
         } catch (geoErr) {
           push({
             role: "assistant",
@@ -1172,7 +1278,7 @@ export default function AutomationChat() {
         }
       }
 
-      await applyCollectResult(data, cid, prevFlow, { alreadyPersisted: streamed });
+      await applyCollectResult(data, cid, prevFlow, { hasBubble, persisted });
     } catch (e: any) {
       push({
         role: "assistant",
@@ -1322,7 +1428,8 @@ export default function AutomationChat() {
 
                   {m.kind === "result" && (
                     <>
-                      <ResultCard text={m.text} result={m.result} />
+                      <span>{m.text}</span>
+                      <DirectionsPreview result={m.result} />
                       {isLast && !busy && (
                         <SuggestionChips items={m.suggestions} onPick={send} disabled={busy} />
                       )}
@@ -1544,6 +1651,68 @@ const STEP_ICON: Record<OrchTask["status"], string> = {
   awaiting_input: "❓",
 };
 
+// Renders a completed orchestrator task's actual result (the events, emails,
+// places, ...) — not just the struck-through step line. Reuses the same result
+// parsers as ResultCard so a multi-task run shows real content per step.
+function StepResult({ result }: { result?: unknown }) {
+  const events = eventsFrom(result);
+  const messages = messagesFrom(result);
+  const places = placesFrom(result);
+  const summary = summaryFrom(result);
+  if (events) {
+    return events.length === 0 ? (
+      <p className="muted small">No events.</p>
+    ) : (
+      <ul className="event-list">
+        {events.map((e, i) => (
+          <li key={e.id || i} className="event-row">
+            <span className="event-when">{formatEventWhen(e)}</span>
+            <span className="event-title">{e.summary || "(no title)"}</span>
+            {e.location && <span className="event-loc">{e.location}</span>}
+            {e.hangout_link && (
+              <a className="event-link" href={e.hangout_link} target="_blank" rel="noreferrer">Join</a>
+            )}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  if (messages) {
+    return messages.length === 0 ? (
+      <p className="muted small">No emails matched.</p>
+    ) : (
+      <ul className="email-list">
+        {messages.map((mail, i) => (
+          <li key={mail.id || i} className="email-row">
+            <div className="email-line">
+              <span className="email-from">{fromName(mail.from)}</span>
+              <span className="email-date">{fmtMailDate(mail.date)}</span>
+            </div>
+            <div className="email-subject">{mail.subject || "(no subject)"}</div>
+            {mail.snippet && <div className="email-snippet">{mail.snippet}</div>}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  if (places) {
+    return places.length === 0 ? (
+      <p className="muted small">No places found.</p>
+    ) : (
+      <ul className="place-list">
+        {places.map((p, i) => (
+          <li key={p.place_id || i} className="place-row">
+            <span className="place-name">{p.name || "Unnamed place"}</span>
+            {p.address && <span className="place-address">{p.address}</span>}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  if (summary) return <p className="result-text small">{summary}</p>;
+  return null;
+}
+
 function StepsCard({
   run,
   onConfirm,
@@ -1569,122 +1738,31 @@ function StepsCard({
           {(t.status === "failed" || t.status === "skipped") && t.error && (
             <span className="step-error">{t.error}</span>
           )}
+          {t.status === "done" && (
+            <div className="step-result">
+              <StepResult result={t.result} />
+            </div>
+          )}
         </div>
       ))}
     </div>
   );
 }
 
-function ResultCard({ text, result }: { text: string; result?: unknown }) {
-  const events = eventsFrom(result);
-  const messages = messagesFrom(result);
-  const places = placesFrom(result);
+// Directions still gets its map image alongside the plain-text sentence —
+// that's a genuinely useful visual, not the bordered "card" look this replaced.
+function DirectionsPreview({ result }: { result?: unknown }) {
   const directions = directionsFrom(result);
-  const geocode = reverseGeocodeFrom(result);
-  const summary = summaryFrom(result);
-  // A sentence with no list under it — a completed write ("Added a Google Meet …")
-  // or a summarised read (weather, reverse geocode) — reads as a normal reply.
-  // The green banner is only a heading for the calendar/email/places/directions
-  // cards that follow it.
-  const sentenceOnly = !events && !messages && !places && !directions
-    && (result === undefined || !!summary || !!geocode);
+  if (!directions?.static_map_path) return null;
   return (
-    <div className="turn">
-      {sentenceOnly ? (
-        <p className="result-text">{text}</p>
-      ) : (
-        <div className="banner ok small">{text}</div>
-      )}
-      {events ? (
-        events.length === 0 ? (
-          <p className="muted small">Nothing on your calendar for that time.</p>
-        ) : (
-          <ul className="event-list">
-            {events.map((e, i) => (
-              <li key={e.id || i} className="event-row">
-                <span className="event-when">{formatEventWhen(e)}</span>
-                <span className="event-title">{e.summary || "(no title)"}</span>
-                {e.location && <span className="event-loc">{e.location}</span>}
-                {e.hangout_link && (
-                  <a className="event-link" href={e.hangout_link} target="_blank" rel="noreferrer">
-                    Join
-                  </a>
-                )}
-              </li>
-            ))}
-          </ul>
-        )
-      ) : messages ? (
-        messages.length === 0 ? (
-          <p className="muted small">No emails matched.</p>
-        ) : (
-          <ul className="email-list">
-            {messages.map((mail, i) => (
-              <li key={mail.id || i} className="email-row">
-                <div className="email-line">
-                  <span className="email-from">{fromName(mail.from)}</span>
-                  <span className="email-date">{fmtMailDate(mail.date)}</span>
-                </div>
-                <div className="email-subject">{mail.subject || "(no subject)"}</div>
-                {mail.snippet && <div className="email-snippet">{mail.snippet}</div>}
-              </li>
-            ))}
-          </ul>
-        )
-      ) : places ? (
-        places.length === 0 ? (
-          <p className="muted small">No places found.</p>
-        ) : (
-          <ul className="place-list">
-            {places.map((p, i) => (
-              <li key={p.place_id || i} className="place-row">
-                <span className="place-name">{p.name || "Unnamed place"}</span>
-                {p.address && <span className="place-address">{p.address}</span>}
-                {typeof p.rating === "number" && <span className="place-rating">★ {p.rating.toFixed(1)}</span>}
-              </li>
-            ))}
-          </ul>
-        )
-      ) : directions ? (
-        <div className="directions-card">
-          <div className="directions-route">
-            <span>{directions.origin || "Origin"}</span>
-            <span aria-hidden="true"> → </span>
-            <span>{directions.destination || "Destination"}</span>
-          </div>
-          <div className="directions-meta muted small">
-            {[
-              directions.distance_km !== undefined ? `${directions.distance_km} km` : null,
-              directions.duration_text || null,
-              directions.traffic_aware ? "live traffic" : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </div>
-          {directions.stops && directions.stops.length > 0 && (
-            <div className="directions-stops muted small">Via {directions.stops.join(", ")}</div>
-          )}
-          {directions.static_map_path && (
-            // Enabling the Static Maps API is an external Google Cloud Console
-            // step; hide the broken-image icon gracefully until it's on.
-            <img
-              className="static-map"
-              src={directions.static_map_path}
-              alt="Route map"
-              loading="lazy"
-              onError={(e) => {
-                (e.currentTarget as HTMLImageElement).style.display = "none";
-              }}
-            />
-          )}
-        </div>
-      ) : geocode || summary ? (
-        // The headline banner already shows this plain-English summary/address;
-        // just suppress the raw JSON dump for summarised reads (weather, geocode).
-        null
-      ) : result !== undefined ? (
-        <div className="preview"><pre className="json">{JSON.stringify(result, null, 2)}</pre></div>
-      ) : null}
-    </div>
+    <img
+      className="static-map"
+      src={directions.static_map_path}
+      alt="Route map"
+      loading="lazy"
+      onError={(e) => {
+        (e.currentTarget as HTMLImageElement).style.display = "none";
+      }}
+    />
   );
 }

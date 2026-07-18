@@ -101,7 +101,7 @@ services:
   worker:
     build: ./backend
     restart: unless-stopped
-    command: celery -A app.tasks.celery_app.celery worker -Q llm,default --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
+    command: celery -A app.tasks.celery_app.celery worker -Q llm,default,sync --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
     env_file:
       - ./backend/.env
     environment:
@@ -112,6 +112,30 @@ services:
       FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
     volumes:
       - uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  # Celery beat: the scheduler that periodically dispatches the knowledge-sync
+  # dispatch task (app.tasks.enqueue_due_syncs) so connected mailboxes/calendars
+  # actually get polled. Without this process running, the beat_schedule defined
+  # in app/tasks/celery_app.py is inert.
+  beat:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery beat --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://${MONGO_USER:?set MONGO_USER}:${MONGO_PASSWORD:?set MONGO_PASSWORD}@db:27017/automation_hub?authSource=admin
+      QDRANT_URL: "${QDRANT_URL:-http://qdrant:6333}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6380/0}"
+      GOOGLE_ALLOWED_ORIGINS: "${GOOGLE_ALLOWED_ORIGINS:-https://${DOMAIN}}"
+      FRONTEND_URL: "${FRONTEND_URL:-https://${DOMAIN}}"
     depends_on:
       db:
         condition: service_healthy

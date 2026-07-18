@@ -60,6 +60,43 @@ class OneNoteConnector(MicrosoftConnector):
          "params": {"title": "string", "content": "string", "section_id": "string (optional)"}},
     ]
 
+    # Background knowledge sync. OneNote has no delta feed, so this is an
+    # incremental timestamp-watermark fetch: pages modified since the stored
+    # cursor (their max lastModifiedDateTime).
+    SYNC_SOURCES = [
+        {
+            "resource": "pages",
+            "item_type": "note",
+            "cursor_type": "custom",
+            "normalize": "sync_normalize_page",
+            "requires_scope": ["Notes.Read"],
+        },
+    ]
+
+    def sync_normalize_page(self, raw: dict) -> dict | None:
+        from app.integrations.microsoft import sync_normalizers
+        return sync_normalizers.normalize_page(raw)
+
+    def sync_fetch_page(self, cfg: dict, cursor):
+        """Return (items, next_cursor, cursor_kind, done). Pages newer than the
+        stored ISO watermark; the new watermark is the max lastModifiedDateTime
+        seen this pass."""
+        data = self._graph().get(
+            "/me/onenote/pages",
+            params={"$select": _PAGE_SELECT, "$orderby": "lastModifiedDateTime desc", "$top": 100},
+        ).get("value", [])
+        watermark = cursor
+        newest = watermark
+        items = []
+        for page in data:
+            lm = page.get("lastModifiedDateTime")
+            if watermark and lm and lm <= watermark:
+                continue
+            items.append(page)
+            if lm and (newest is None or lm > newest):
+                newest = lm
+        return items, newest, "timestamp", True
+
     # --- read ---
     def read_list_notebooks(self, params: dict) -> dict:
         data = self._graph().get("/me/onenote/notebooks", params={"$top": 50})

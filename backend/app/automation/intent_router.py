@@ -164,6 +164,48 @@ _RULES = [
 ]
 
 
+# Recall/aggregate questions answered from the synced knowledge base rather than
+# a live connector call. Deterministic floor under the (optional) LLM router —
+# see collect_service._detect_tool. Deliberately recall-shaped so they never
+# steal an action ("send…", "cancel…") or a live "latest" lookup.
+# Mail/message words (recall about email, across any connected provider).
+_MAILWORD = r"(mail|mails|e-?mail|e-?mails|message|messages|inbox|correspondence)"
+
+_KNOWLEDGE_PATTERNS = [
+    # Person/topic recall.
+    re.compile(r"\bwhat did .+ (ask|say|send|want|need|request|tell)", re.I),
+    re.compile(r"\b(show|tell) me everything about .+", re.I),
+    re.compile(r"\beverything (about|regarding|on) .+", re.I),
+    re.compile(r"\bhave i heard (back )?from .+", re.I),
+    re.compile(r"\bwhat.* did i (get|receive) from .+", re.I),
+    re.compile(r"\bsummar(ise|ize) .*(emails?|messages?|conversations?|threads?|meetings?) (with|from) .+", re.I),
+    re.compile(r"\bwhen did .+ (email|message|write|contact|send|mention)", re.I),
+    re.compile(r"\bremind me what .+ (said|asked|sent|wanted)", re.I),
+    re.compile(r"\bcatch me up on .+", re.I),
+    re.compile(r"\bwhat do i know about .+", re.I),
+    # Mail/message recall (answer WITH context from the knowledge base). Anchored
+    # on interrogative/recall lead-ins so they never match an action such as
+    # "send an email to Sarah".
+    re.compile(rf"\bwhat\b.*\b{_MAILWORD}\b", re.I),          # "what mails/emails do I have"
+    re.compile(rf"\b(show|list|read|summar(ise|ize))\b.*\bmy\b.*\b{_MAILWORD}\b", re.I),  # "show my emails"
+    re.compile(rf"\b{_MAILWORD}\b.*\bfrom\b .+", re.I),        # "messages from Microsoft"
+    re.compile(r"\bwhat do i have from\b .+", re.I),           # "what do I have from Microsoft"
+]
+
+# "Latest/newest/refresh"-style cues mean the user wants live data — never answer
+# those from the (possibly stale) knowledge base.
+_LATEST_CUES = re.compile(r"\b(latest|newest|just now|right now|any new|refresh|unread)\b", re.I)
+
+
+def knowledge_query_match(text: str) -> bool:
+    """True when the message is a recall/aggregate question best answered from the
+    knowledge base (and carries no explicit 'latest' cue)."""
+    text = text or ""
+    if _LATEST_CUES.search(text):
+        return False
+    return any(p.search(text) for p in _KNOWLEDGE_PATTERNS)
+
+
 def _clean_location(raw: str) -> str | None:
     return location.clean_place_text(raw)
 

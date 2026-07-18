@@ -41,6 +41,25 @@ from app.models.conversation import Conversation
 from app.models.conversation_embedding import ConversationEmbedding
 from app.models.conversation_summary import ConversationSummary
 from app.models.ios_synced_event import IosSyncedEvent
+from app.models.knowledge_item import (
+    ITEM_CONTACT,
+    ITEM_EMAIL,
+    ITEM_EVENT,
+    ITEM_NOTE,
+    ITEM_TASK,
+    KnowledgeItem,
+)
+from app.models.sync_state import (
+    CURSOR_DELTA,
+    CURSOR_NEXT,
+    CURSOR_TIMESTAMP,
+    PHASE_BACKFILL,
+    PHASE_DELTA,
+    STATUS_BACKFILLING,
+    STATUS_SYNCING,
+    STATUS_THROTTLED,
+    SyncState,
+)
 from app.models.token_lock import TokenLock
 from app.models.orchestration_run import (
     RUN_AWAITING_CONFIRMATION,
@@ -69,6 +88,17 @@ from app.models.family_member import (
     FamilyMember,
 )
 from app.models.profile import DEFAULT_COUNTRY_CODE, DEFAULT_LOCALE, Profile
+from app.models.person import (
+    ORIGIN_CALENDAR,
+    ORIGIN_CONTACT,
+    ORIGIN_EMAIL,
+    ORIGIN_MENTION,
+    STATUS_MERGED,
+    Person,
+)
+from app.models.project import Project
+from app.models.organisation import Organisation
+from app.models.entity_link import EntityLink
 from app.models.user import User
 from app.models.user_location import UserLocation
 from app.models.user_memory import (
@@ -102,6 +132,30 @@ __all__ = [
     "IosSyncedEvent",
     "ConversationSummary",
     "ConversationEmbedding",
+    "KnowledgeItem",
+    "ITEM_EMAIL",
+    "ITEM_EVENT",
+    "ITEM_CONTACT",
+    "ITEM_TASK",
+    "ITEM_NOTE",
+    "SyncState",
+    "Person",
+    "ORIGIN_CONTACT",
+    "ORIGIN_EMAIL",
+    "ORIGIN_CALENDAR",
+    "ORIGIN_MENTION",
+    "STATUS_MERGED",
+    "Project",
+    "Organisation",
+    "EntityLink",
+    "STATUS_BACKFILLING",
+    "STATUS_SYNCING",
+    "STATUS_THROTTLED",
+    "PHASE_BACKFILL",
+    "PHASE_DELTA",
+    "CURSOR_DELTA",
+    "CURSOR_NEXT",
+    "CURSOR_TIMESTAMP",
     "UserMemory",
     "SOURCE_EXTRACTED",
     "SOURCE_MANUAL",

@@ -630,6 +630,15 @@ def microsoft_oauth_callback():
         expires_in=tokens.get("expires_in"),
     )
 
+    # Kick off an initial knowledge backfill for the newly-connected service(s).
+    # Best-effort and feature-gated — never block or fail the OAuth redirect.
+    try:
+        from app.tasks import sync_queue
+
+        sync_queue.enqueue_initial_sync(user)
+    except Exception:  # noqa: BLE001
+        log.warning("microsoft connect: initial knowledge sync enqueue failed", exc_info=True)
+
     return_to = state.get("return_to")
     if is_mobile_return(return_to) and _origin_allowed(return_to):
         return redirect_to_client(return_to, connected="microsoft")

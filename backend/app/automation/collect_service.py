@@ -8,6 +8,8 @@ import threading
 from datetime import datetime
 from typing import Callable
 
+from flask import current_app
+
 try:
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover
@@ -23,6 +25,7 @@ from app.automation import (
     gmail_query,
     intent_router,
     intent_schemas,
+    knowledge_reply,
     llm_extractor,
     location as location_mod,
     slot_filler,
@@ -34,7 +37,7 @@ from app.integrations.core import permission_policy as pp
 from app.integrations.core import scope_registry
 from app.models.chat_message import CONTENT_TEXT, ROLE_ASSISTANT, MessageContent
 from app.models.conversation import Conversation
-from app.services import chat_message_service, post_turn_service
+from app.services import chat_message_service, freshness_service, post_turn_service
 
 log = logging.getLogger(__name__)
 
@@ -110,13 +113,19 @@ for _g, _m, _gs, _ms in _PROVIDER_TWINS:
 
 # Words that name the provider explicitly, used only to disambiguate when BOTH
 # providers are connected (or to name the provider in a connect prompt).
+_BOTH_CUES = ("both", "either", "each one", "each account", "both accounts", "both of them")
 _MICROSOFT_CUES = ("outlook", "microsoft", "office 365", "o365", "via outlook",
                    "hotmail", "teams", "entra", "live.com")
 _GOOGLE_CUES = ("gmail", "google", "google mail", "google account", "via google", "hangout")
 
 
 def _provider_cue(message: str) -> str | None:
+    """"both"/"either" is checked first: a reply like "use both google and
+    microsoft" must resolve to "both", not false-match "google" as if it named
+    a single provider."""
     low = (message or "").lower()
+    if any(cue in low for cue in _BOTH_CUES):
+        return "both"
     if any(cue in low for cue in _MICROSOFT_CUES):
         return "microsoft"
     if any(cue in low for cue in _GOOGLE_CUES):
@@ -127,14 +136,20 @@ def _provider_cue(message: str) -> str | None:
 def _route_by_connection(user, tool: str | None, message: str):
     """Point a provider-neutral tool at the connected provider.
 
-    Returns ``(tool, ask_provider)``. ``ask_provider`` is True only when BOTH
-    providers are connected for this intent and the message gives no cue -- the
-    caller then asks which to use instead of guessing. Unpaired tools (maps,
-    weather, OneNote, Teams) pass through unchanged.
+    Returns ``(tool, ask_provider, provider)``. ``provider`` is
+    ``"google"``/``"microsoft"``/``"both"``/``None`` -- the caller uses it to
+    run a read twin against both connectors when it's ``"both"``. ``ask_provider``
+    is True only for a WRITE twin with both providers connected and no cue --
+    running a send/create against both would duplicate a real action, so a
+    single explicit choice is required there. A READ twin with no cue instead
+    defaults straight to ``"both"`` (checking is free to run against both and
+    label the source; nothing is duplicated) -- the user never has to pick just
+    to see their calendar/mail. Unpaired tools (maps, weather, OneNote, Teams)
+    pass through unchanged.
     """
     entry = _TWIN_BY_TOOL.get(tool)
     if not entry:
-        return tool, False
+        return tool, False, None
     google_tool, ms_tool = entry["google"], entry["microsoft"]
 
     google_ok = pp.has_service(user, entry["google_service"])
@@ -143,22 +158,69 @@ def _route_by_connection(user, tool: str | None, message: str):
     if google_ok and ms_ok:
         cue = _provider_cue(message)
         if cue == "microsoft":
-            return ms_tool, False
+            return ms_tool, False, "microsoft"
         if cue == "google":
-            return google_tool, False
-        return tool, True  # ambiguous -> ask
+            return google_tool, False, "google"
+        if cue == "both":
+            return tool, False, "both"
+        # No cue at all: a read defaults to "both" (safe, nothing to duplicate);
+        # a write still needs an explicit single provider chosen.
+        spec = tool_registry.get_spec(tool)
+        if spec and spec.mode == "read":
+            return tool, False, "both"
+        return tool, True, None  # ambiguous write -> ask
     if ms_ok:
-        return ms_tool, False
+        return ms_tool, False, "microsoft"
     if google_ok:
-        return google_tool, False
+        return google_tool, False, "google"
     # Neither connected: honour an explicit cue so the connect prompt names the
     # provider the user actually asked for; otherwise leave the tool unchanged.
     cue = _provider_cue(message)
     if cue == "microsoft":
-        return ms_tool, False
+        return ms_tool, False, "microsoft"
     if cue == "google":
-        return google_tool, False
-    return tool, False
+        return google_tool, False, "google"
+    return tool, False, cue
+
+
+def _summarize_read(result: dict) -> str:
+    """One short plain-language fragment for a raw connector read result, used
+    only by the "both" merge below (the frontend does its own, richer version
+    of this for the normal single-provider path via `sentenceFromResult`)."""
+    if not isinstance(result, dict):
+        return "nothing to show."
+    events = result.get("events")
+    if isinstance(events, list):
+        if not events:
+            return "nothing on the calendar."
+        if len(events) == 1:
+            return f"{events[0].get('summary') or 'an event'}."
+        titles = ", ".join((e.get("summary") or "an event") for e in events[:5])
+        return f"{len(events)} events — {titles}."
+    messages = result.get("messages")
+    if isinstance(messages, list):
+        if not messages:
+            return "no matching emails."
+        if len(messages) == 1:
+            return f"{messages[0].get('subject') or '(no subject)'}."
+        subjects = ", ".join((m.get("subject") or "(no subject)") for m in messages[:5])
+        return f"{len(messages)} emails — {subjects}."
+    return "checked, nothing notable to report."
+
+
+def _run_both_providers(user, entry: dict, payload: dict) -> str:
+    """Run a read twin against both connected providers with the same compiled
+    payload, tagging each half of the merged reply by source."""
+    parts = []
+    for label, tool_name in (("Google", entry["google"]), ("Microsoft", entry["microsoft"])):
+        try:
+            result = tool_registry.run_read(user, tool_name, payload)
+        except Exception:  # noqa: BLE001 - one provider failing must never break the other
+            log.warning("collect: 'both' read failed for %s", tool_name, exc_info=True)
+            parts.append(f"{label}: I couldn't check that right now.")
+            continue
+        parts.append(f"{label}: {_summarize_read(result)}")
+    return " ".join(parts)
 
 
 def current_time(config, tz_name: str | None = None) -> datetime:
@@ -174,8 +236,15 @@ def detect_tool_for_text(config, text: str, history: str | None = None) -> str |
 
 
 def route_tool_for_provider(user, tool: str | None, text: str):
-    """Public wrapper around ``_route_by_connection`` for the orchestrator."""
-    return _route_by_connection(user, tool, text)
+    """Public wrapper around ``_route_by_connection`` for the orchestrator.
+
+    Keeps the orchestrator's original ``(tool, ask_provider)`` shape -- it has
+    no "both" merge/resume support (that's chat-only, see the ``clarify_provider``
+    handling in ``_collect_impl``), so a "both" cue is treated as ambiguous here,
+    exactly as it was before "both" existed: unresolved -> ask.
+    """
+    tool, ask_provider, provider = _route_by_connection(user, tool, text)
+    return tool, ask_provider or provider == "both"
 
 
 def extract_fields_for_task(config, schema, collected: dict, message: str,
@@ -255,6 +324,17 @@ def _detect_tool(config, message: str, history: str | None = None,
     Calendar rules run first, then the keyword router, then the LLM. May return
     an intent name where intents share a tool — see ``intent_schemas.resolve``.
     """
+    # Recall/aggregate questions ("what did Sarah ask me yesterday?", "everything
+    # about John", "what emails do I have from Microsoft") are answered from the
+    # knowledge base, not a live connector. Checked FIRST so the calendar
+    # classifier's broad "what do I have …" rule can't hijack a mail/recall query
+    # into an empty-calendar answer. The patterns are recall-anchored (never match
+    # an action like "send an email"), and the whole path is gated on
+    # KNOWLEDGE_SYNC_ENABLED so it's inert until the feature is on.
+    knowledge_enabled = bool(config.get("KNOWLEDGE_SYNC_ENABLED"))
+    if knowledge_enabled and intent_router.knowledge_query_match(message):
+        return "knowledge_query"
+
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
         return _demote_meet(cal_tool, message)
@@ -265,6 +345,11 @@ def _detect_tool(config, message: str, history: str | None = None,
 
     if llm_extractor.is_enabled(config):
         llm = llm_extractor.route(config, message, tool_registry.catalog(), history=history, now=now)
+        # The LLM may also route a recall question to the knowledge base via the
+        # `knowledge_query` sentinel (not a registry tool, so accept it before the
+        # get_spec guard that would otherwise drop it) — same feature gate.
+        if knowledge_enabled and llm and llm.get("tool") == "knowledge_query":
+            return "knowledge_query"
         if llm and llm.get("tool") and tool_registry.get_spec(llm["tool"]):
             tool = llm["tool"]
 
@@ -273,6 +358,25 @@ def _detect_tool(config, message: str, history: str | None = None,
         return _demote_meet(override, message)
 
     return tool
+
+
+def _answer_from_knowledge(config, user, conversation_id, message, on_chunk):
+    """Answer a recall question from the cross-app knowledge base. Returns
+    ``(answer_or_None, debug)``. Also fires a best-effort background re-sync of
+    any stale sources so the next answer is fresher (the answer itself is served
+    immediately from the KB — never blocked on a live fetch)."""
+    if on_chunk is not None:
+        answer, debug = knowledge_reply.stream_reply(config, user, conversation_id, message, on_chunk)
+    else:
+        answer, debug = knowledge_reply.reply(config, user, conversation_id, message)
+    if answer:
+        try:
+            stale = freshness_service.stale_sources(config, user)
+            if stale:
+                freshness_service.trigger_resync(user, stale)
+        except Exception:  # noqa: BLE001 — freshness is best-effort
+            pass
+    return answer, debug
 
 
 def _seed_from_router(message: str, tool: str, schema: intent_schemas.IntentSchema) -> dict:
@@ -844,13 +948,19 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         carried_schema and pending_conflict
         and carried_schema.intent == pending_conflict.get("intent")
     )
+    # A "Google or Microsoft?" prompt (see `_route_by_connection` below) has no
+    # schema/intent yet -- that's *why* it asked -- so it can't be tracked via
+    # `carried_schema` like the other resumptions above; `pending_provider`
+    # (stashed on `calendar_context`) is its own minimal state instead.
+    pending_provider = calendar_context.get("pending_provider")
+    resuming_provider = bool(pending_provider and not carried_schema)
     mid_collection = bool(carried_schema and (not carried_complete or resuming_resolution or resuming_conflict))
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
     # routing, which would misfire (a content question isn't a Gmail search).
     # Skipped while mid-way through collecting details for another action.
-    if not mid_collection:
+    if not mid_collection and not resuming_provider:
         target = conversation_context.attachment_query_target(message, user, conversation_id)
         if target is not None:
             reply = attachment_qa.answer(config, target, message, history=history_text)
@@ -861,7 +971,55 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "referenced_attachment": target.to_public_dict(),
             }
 
-    if mid_collection:
+    if resuming_provider:
+        cue = _provider_cue(message)
+        if cue is None:
+            # Not an answer to the prompt at all (e.g. a brand new, unrelated
+            # request) -- drop the stale question and let normal routing below
+            # treat this message as fresh, exactly like `resuming_conflict` does.
+            calendar_context.pop("pending_provider", None)
+            resuming_provider = False
+        else:
+            base_tool = pending_provider.get("tool")
+            original_message = pending_provider.get("message") or message
+            entry = _TWIN_BY_TOOL.get(base_tool)
+            if cue == "both" and entry and tool_registry.get_spec(base_tool) \
+                    and tool_registry.get_spec(base_tool).mode != "read":
+                # Can't safely duplicate a write (send/create) across both
+                # accounts -- ask again, this time only for a single provider.
+                calendar_context["pending_provider"] = {"tool": base_tool, "message": original_message}
+                return {
+                    "matched": False, "reply": "clarify_provider",
+                    "message": "I can't send or create on both accounts at once — which one "
+                               "should I use, Google or Microsoft?",
+                    "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+                    "referenced_attachment": referenced,
+                }
+            calendar_context.pop("pending_provider", None)
+            if cue == "both" and entry:
+                calendar_context["both_providers_tool"] = base_tool
+                tool = base_tool
+            elif entry:
+                tool = entry["microsoft"] if cue == "microsoft" else entry["google"]
+            else:
+                tool = base_tool
+            message = original_message
+            schema = intent_schemas.resolve(tool) if tool else None
+            if schema is None:
+                # base_tool came from a real twin, so this shouldn't happen --
+                # never dead-end silently if it somehow does.
+                return {"matched": False, "reply": "offtopic",
+                        "message": "Sorry, I lost track of that — could you ask again?",
+                        "referenced_attachment": referenced}
+            collected, asked = {}, []
+            if schema.extractor not in ("calendar", "none"):
+                collected = _seed_from_router(message, tool, schema)
+            if schema.tool in _RESOLVE_TOOLS:
+                collected = calendar_flow.seed_from_calendar_context(collected, calendar_context, schema.tool)
+
+    if resuming_provider:
+        pass  # schema/collected/asked already built above
+    elif mid_collection:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
         if resuming_conflict:
             resolution = conflict_check.interpret_reply(message, pending_conflict)
@@ -897,14 +1055,101 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 # up whatever new information the message actually contains; the
                 # conflict check re-runs naturally against the new proposed time.
                 calendar_context.pop("pending_conflict", None)
+        elif not resuming_resolution:
+            # The one mid-collection sub-case with no existing signal that the
+            # new message might be unrelated (resuming_conflict/resolution are
+            # narrow, structured replies to a specific prompt). The user may
+            # have abandoned this request and started a different one entirely
+            # (e.g. mid-way through "add an event", asking "what do i have on
+            # my calendar today" instead of a time) -- checked with the same
+            # free, deterministic calendar-intent classifier `_detect_tool`
+            # checks first (no LLM), so only a confident classification can
+            # override the pending question. Deliberately NOT also falling
+            # back to the general keyword router here (unlike `_detect_tool`'s
+            # own fresh-message path): it's coarse enough to false-match a
+            # genuine answer -- "client meeting" supplying an event's title
+            # matched a meeting-related tool during testing -- so only the
+            # precise, calendar-specific classifier is trusted to override an
+            # in-progress question.
+            #
+            # This check runs regardless of whether extraction below would
+            # also find something: a calendar-list QUESTION like "...today"
+            # still contains an extractable date ("today"), so gating this on
+            # "extraction found nothing" would silently treat it as answering
+            # the pending question instead of recognizing the topic switch --
+            # exactly the reported bug.
+            switch_tool = _demote_meet(calendar_flow.classify_calendar_intent(message), message)
+            if switch_tool and switch_tool != schema.tool:
+                # Confirmed switch -- route this turn fresh, mirroring the
+                # `else:` branch below (route by connection, resolve schema,
+                # seed collected) instead of continuing the stale schema.
+                switch_tool = _fallback_tool_for_unconnected_tasks(user, switch_tool, message)
+                switch_tool, switch_ask_provider, switch_provider = _route_by_connection(user, switch_tool, message)
+                if switch_provider == "both":
+                    switch_spec = tool_registry.get_spec(switch_tool)
+                    if switch_spec and switch_spec.mode == "read":
+                        calendar_context["both_providers_tool"] = switch_tool
+                    else:
+                        switch_ask_provider = True
+                if switch_ask_provider:
+                    calendar_context["pending_provider"] = {"tool": switch_tool, "message": message}
+                    clarify_message = (
+                        "I can't send or create on both accounts at once — which one should I "
+                        "use, Google or Microsoft?"
+                        if switch_provider == "both" else
+                        "You have both Google and Microsoft connected. Which should I use "
+                        "for this — Google or Microsoft?"
+                    )
+                    return {"matched": False, "reply": "clarify_provider",
+                            "message": clarify_message,
+                            "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+                            "referenced_attachment": referenced}
+                new_schema = intent_schemas.resolve(switch_tool) if switch_tool else None
+                if new_schema is not None:
+                    schema, collected, asked = new_schema, {}, []
+                    if schema.extractor not in ("calendar", "none"):
+                        collected = _seed_from_router(message, switch_tool, schema)
+                    if schema.tool in _RESOLVE_TOOLS:
+                        collected = calendar_flow.seed_from_calendar_context(
+                            collected, calendar_context, schema.tool,
+                        )
+                # else: classified tool didn't resolve to a real schema (shouldn't
+                # happen) -- schema/collected/asked stay as the carried ones,
+                # extracted normally at the shared tail below.
     else:
         tool = _detect_tool(config, message, history=history_text, now=now)
+        # Knowledge-answer path: recall questions answer from the cross-app
+        # knowledge base (a terminal, non-tool reply like the smalltalk fallback
+        # below — never injected into slot-filling). On empty/failed KB answer,
+        # fall through to normal routing.
+        if tool == "knowledge_query":
+            answer, kdebug = _answer_from_knowledge(config, user, conversation_id, message, on_chunk)
+            if answer:
+                return {"matched": False, "reply": "knowledge_reply", "message": answer,
+                        "referenced_attachment": referenced, **kdebug}
+            tool = None
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
-        tool, ask_provider = _route_by_connection(user, tool, message)
+        tool, ask_provider, provider = _route_by_connection(user, tool, message)
+        if provider == "both":
+            spec_check = tool_registry.get_spec(tool)
+            if spec_check and spec_check.mode == "read":
+                calendar_context["both_providers_tool"] = tool
+            else:
+                # Can't safely duplicate a write (send/create) across both
+                # accounts -- ask for a single provider instead of guessing.
+                ask_provider = True
         if ask_provider:
+            calendar_context["pending_provider"] = {"tool": tool, "message": message}
+            clarify_message = (
+                "I can't send or create on both accounts at once — which one should I use, "
+                "Google or Microsoft?"
+                if provider == "both" else
+                "You have both Google and Microsoft connected. Which should I use "
+                "for this — Google or Microsoft?"
+            )
             return {"matched": False, "reply": "clarify_provider",
-                    "message": "You have both Google and Microsoft connected. Which should I use "
-                               "for this — Google or Microsoft?",
+                    "message": clarify_message,
+                    "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
                     "referenced_attachment": referenced}
         # A bare refinement like "yesterday" or "unread" right after an email
         # search should continue that search, not fall through to the off-topic
@@ -1151,6 +1396,19 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         if resolved:
             payload = resolved
 
+    # "Both" was requested for a read twin (calendar/mail/etc): run it against
+    # both connectors with the SAME compiled payload and merge, instead of the
+    # normal single-tool handoff to /execute (which only ever calls one).
+    both_tool = calendar_context.pop("both_providers_tool", None)
+    if both_tool == schema.tool:
+        entry = _TWIN_BY_TOOL.get(schema.tool)
+        if entry:
+            return {
+                "matched": False, "reply": "both_providers_result",
+                "message": _run_both_providers(user, entry, payload),
+                "referenced_attachment": referenced,
+            }
+
     collected.pop("_conflict_ack", None)
     base.update({
         "complete": True,
@@ -1176,16 +1434,23 @@ def _persist_assistant_turn(user, convo: Conversation, result: dict) -> str | No
     additionally has its ``retrieved_context``/``memory_used`` debug info stored
     in ``result``, read back verbatim by the retrieval-transparency endpoint —
     a recomputation later could disagree with what was actually used.
+
+    A ``matched: True, complete: True`` result has neither ``message`` nor
+    ``ask`` — there's nothing to say yet, the client is about to call
+    ``/execute``/``/approve`` and persist THAT turn's real text separately —
+    so it's skipped here rather than saving an empty placeholder bubble.
     """
     try:
         matched = bool(result.get("matched"))
         text = result.get("message") or result.get("ask") or ""
+        if matched and not text:
+            return None
         kind = "collecting" if matched else "text"
         contents = [MessageContent(type=CONTENT_TEXT, text=text)] if text else []
         # Keep the retrieval-transparency debug AND the follow-up suggestions on
         # the stored prose reply, so both the reference chips and the suggestion
         # chips come back on reload rather than only appearing live.
-        extras = {k: result[k] for k in ("retrieved_context", "memory_used", "suggestions") if k in result}
+        extras = {k: result[k] for k in ("retrieved_context", "memory_used", "knowledge_used", "suggestions") if k in result}
         stored_result = result if matched else (extras or None)
         message, _linked = chat_message_service.append_message(
             user, convo, ROLE_ASSISTANT, text=text, kind=kind,
@@ -1237,13 +1502,24 @@ def stream_reply(user, config, message: str, state: dict | None,
     def on_chunk(delta: str) -> None:
         q.put(("chunk", delta))
 
+    # Connector code several layers down (token_manager, crypto, base_connector)
+    # reads Flask's ``current_app`` directly rather than a passed-in config, so
+    # the worker thread needs its own application context pushed -- it has none
+    # by default, unlike the request thread this generator runs on. Without
+    # this, every connector read/write silently raises "Working outside of
+    # application context", which the broad excepts around each connector call
+    # (e.g. `_run_both_providers`) swallow into a generic "I couldn't check
+    # that right now." for every provider.
+    app = current_app._get_current_object()
+
     def worker() -> None:
         try:
-            holder["result"] = collect(
-                user, config, message, state, conversation_id=conversation_id,
-                user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
-                client_ip=client_ip, on_chunk=on_chunk,
-            )
+            with app.app_context():
+                holder["result"] = collect(
+                    user, config, message, state, conversation_id=conversation_id,
+                    user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
+                    client_ip=client_ip, on_chunk=on_chunk,
+                )
         except Exception as exc:  # noqa: BLE001 — never let a worker crash hang the stream
             log.exception("stream_reply: collect() failed")
             holder["error"] = str(exc)

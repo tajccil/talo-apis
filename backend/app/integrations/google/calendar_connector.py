@@ -167,6 +167,34 @@ class CalendarConnector(GoogleConnector):
          "params": {"event_id": "string", "calendar_id": "string=primary"}},
     ]
 
+    # Background knowledge sync (custom snapshot fetch). singleEvents=False keeps
+    # the series-master grain — one KnowledgeItem per event/series, not one per
+    # occurrence (matching the Outlook decision). Idempotent via content_hash.
+    SYNC_SOURCES = [
+        {
+            "resource": "events",
+            "item_type": "event",
+            "cursor_type": "custom",
+            "normalize": "sync_normalize_event",
+            "requires_scope": ["calendar.events"],
+        },
+    ]
+
+    def sync_normalize_event(self, raw: dict) -> dict | None:
+        from app.integrations.google import sync_normalizers
+        return sync_normalizers.normalize_event(raw)
+
+    def sync_fetch_page(self, cfg: dict, cursor):
+        """Return (items, next_cursor, cursor_kind, done). Recent events from the
+        primary calendar at series-master grain (singleEvents=False)."""
+        svc = self._service()
+        resp = (
+            svc.events()
+            .list(calendarId="primary", maxResults=50, singleEvents=False, orderBy="updated")
+            .execute()
+        )
+        return resp.get("items", []), None, "timestamp", True
+
     def _build_event_body(self, params: dict) -> dict:
         body: dict = {}
         if params.get("title") is not None:

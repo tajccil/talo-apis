@@ -257,6 +257,11 @@ body {
 .step-running .step-icon { animation: blink 1.2s infinite ease-in-out; }
 .step-awaiting_confirmation .step-icon { color: var(--warn); }
 .step-error { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+/* A completed step's actual result (events/emails/...) drops onto its own full
+   line below the step summary; it must NOT inherit the summary's line-through. */
+.step-result { flex-basis: 100%; padding-left: 26px; }
+.step-result .event-list, .step-result .email-list, .step-result .place-list { margin: 2px 0 0; }
+.step-result, .step-result * { text-decoration: none; }
 .step-confirm { display: flex; gap: 6px; flex: 0 0 auto; }
 .step-confirm .btn { padding: 4px 10px; font-size: 12px; }
 .chip:hover { background: #f3f4f8; }
