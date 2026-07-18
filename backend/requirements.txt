@@ -25,6 +25,10 @@ mcp==1.2.0
 # Vector search (long-term memory / cross-conversation retrieval)
 qdrant-client==1.18.0
 
+# DOCX text extraction for attachment reading (Gemini has no inline path for
+# this zipped-XML format, unlike PDF/images/plain text -- see vision.py).
+python-docx==1.1.2
+
 # Async job queue: offload blocking Gemini/LLM work off HTTP workers onto a
 # separate Celery worker pool (Redis broker + result backend + pub/sub for
 # streaming). Degrades to inline execution when Redis is unreachable.

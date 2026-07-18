@@ -1,13 +1,17 @@
-"""Gmail connector. Reads are safe; create_draft and send_message are writes
-that require an explicit preview + approval before execution.
+"""Gmail connector. Strictly read-only -- no send/draft/reply/forward/delete/
+archive/spam/label/contact-creation capability exists here by design (see
+US "intelligent read-only email assistant"). Outlook Mail's independent
+send/draft capability is untouched; only Gmail's concrete capability is gone.
 """
 from __future__ import annotations
 
 import base64
-from email.message import EmailMessage
+import os
+import tempfile
 
-from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
+from app.integrations.core.base_connector import READ, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
+from app.integrations.google.sync_normalizers import message_body_and_attachments
 
 
 class GmailConnector(GoogleConnector):
@@ -24,21 +28,19 @@ class GmailConnector(GoogleConnector):
         {"name": "list_unread", "mode": READ,
          "description": "List unread emails.",
          "params": {"max_results": "int <= 25"}},
+        {"name": "list_drafts", "mode": READ,
+         "description": "List Gmail drafts (does not create or send one).",
+         "params": {"max_results": "int <= 25"}},
         {"name": "read_message", "mode": READ,
-         "description": "Read one email's headers and plain-text body.",
+         "description": "Read one email's headers, plain-text/HTML body, and attachment metadata.",
          "params": {"message_id": "string"}},
-        {"name": "create_draft", "mode": WRITE,
-         "description": "Create a Gmail draft (does NOT send). Requires approval.",
-         "params": {"to": "string", "subject": "string", "body": "string"},
-         # Beyond the readonly scope that makes Gmail count as "connected" —
-         # a connection made before compose/send were requested, or with
-         # those boxes unchecked at consent, would otherwise only be caught
-         # by a raw provider 403 at execute time.
-         "scopes": ["https://www.googleapis.com/auth/gmail.compose"]},
-        {"name": "send_message", "mode": WRITE,
-         "description": "Send an email. Requires explicit approval.",
-         "params": {"to": "string", "subject": "string", "body": "string"},
-         "scopes": ["https://www.googleapis.com/auth/gmail.send"]},
+        {"name": "read_thread", "mode": READ,
+         "description": "Read an entire Gmail thread -- every message, including replies and quoted content.",
+         "params": {"thread_id": "string"}},
+        {"name": "get_attachment", "mode": READ,
+         "description": "Download one attachment's bytes to a temp file so its content can be read.",
+         "params": {"message_id": "string", "attachment_id": "string",
+                    "filename": "string (optional)", "mime_type": "string (optional)"}},
     ]
 
     # Background knowledge sync (custom snapshot fetch — Gmail has no delta feed
@@ -58,18 +60,16 @@ class GmailConnector(GoogleConnector):
         return sync_normalizers.normalize_message(raw)
 
     def sync_fetch_page(self, cfg: dict, cursor):
-        """Return (items, next_cursor, cursor_kind, done). Recent inbox messages
-        with metadata headers (From/To/Cc/Subject/Date) + snippet + labels."""
+        """Return (items, next_cursor, cursor_kind, done). Recent inbox messages,
+        full body included (not just metadata/snippet) so the knowledge base can
+        embed/search the actual content, not only the subject line -- see
+        sync_normalizers.normalize_message. Same one-HTTP-call-per-message cost
+        as a metadata-only fetch, just a larger response payload."""
         svc = self._service()
         resp = svc.users().messages().list(userId="me", maxResults=25).execute()
         items = []
         for ref in resp.get("messages", []):
-            msg = (
-                svc.users().messages()
-                .get(userId="me", id=ref["id"], format="metadata",
-                     metadataHeaders=["From", "To", "Cc", "Subject", "Date"])
-                .execute()
-            )
+            msg = svc.users().messages().get(userId="me", id=ref["id"], format="full").execute()
             items.append(msg)
         return items, None, "timestamp", True
 
@@ -101,25 +101,10 @@ class GmailConnector(GoogleConnector):
             items.append(self._summarize(msg))
         return {"query": query, "messages": items, "count": len(items)}
 
-    def _extract_body(self, payload: dict) -> str:
-        mime = payload.get("mimeType", "")
-        data = payload.get("body", {}).get("data")
-        if data and mime.startswith("text/plain"):
-            return base64.urlsafe_b64decode(data.encode("ascii")).decode("utf-8", errors="replace")
-        for part in payload.get("parts", []) or []:
-            text = self._extract_body(part)
-            if text:
-                return text
-        return ""
-
-    def _build_raw(self, to: str, subject: str, body: str) -> str:
-        if not to:
-            raise IntegrationError("'to' is required.")
-        message = EmailMessage()
-        message["To"] = to
-        message["Subject"] = subject or ""
-        message.set_content(body or "")
-        return base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    # Body/attachment extraction (``_walk_payload``/HTML-fallback logic) lives
+    # in sync_normalizers.py and is shared with the background sync path
+    # (normalize_message) via ``message_body_and_attachments`` -- one
+    # implementation, not two.
 
     # --- read handlers ---
     def read_search_messages(self, params: dict) -> dict:
@@ -128,6 +113,11 @@ class GmailConnector(GoogleConnector):
     def read_list_unread(self, params: dict) -> dict:
         return self._list("is:unread", params.get("max_results", 10))
 
+    def read_list_drafts(self, params: dict) -> dict:
+        # Gmail's own "in:drafts" search operator, same as typing it into the
+        # Gmail search bar -- no separate drafts() resource needed for listing.
+        return self._list("in:drafts", params.get("max_results", 10))
+
     def read_read_message(self, params: dict) -> dict:
         message_id = params.get("message_id")
         if not message_id:
@@ -135,47 +125,57 @@ class GmailConnector(GoogleConnector):
         svc = self._service()
         msg = svc.users().messages().get(userId="me", id=message_id, format="full").execute()
         summary = self._summarize(msg)
-        summary["body"] = self._extract_body(msg.get("payload", {}))
+        body_text, body_html, attachments = message_body_and_attachments(msg.get("payload", {}))
+        summary["body"] = body_text
+        summary["body_html"] = body_html
+        summary["attachments"] = attachments
         return summary
 
-    # --- write previews ---
-    def preview_create_draft(self, params: dict) -> dict:
-        return {
-            "summary": "Create a Gmail draft (will not be sent)",
-            "to": params.get("to"),
-            "subject": params.get("subject"),
-            "body": params.get("body"),
-        }
+    def read_read_thread(self, params: dict) -> dict:
+        """The whole conversation -- every message in the thread, each with
+        its own body/attachments, so a reply/quoted-message chain reads as a
+        single answer instead of only the newest message."""
+        thread_id = params.get("thread_id")
+        if not thread_id:
+            raise IntegrationError("'thread_id' is required.")
+        svc = self._service()
+        thread = svc.users().threads().get(userId="me", id=thread_id, format="full").execute()
+        messages = []
+        for msg in thread.get("messages", []):
+            summary = self._summarize(msg)
+            body_text, body_html, attachments = message_body_and_attachments(msg.get("payload", {}))
+            summary["body"] = body_text
+            summary["body_html"] = body_html
+            summary["attachments"] = attachments
+            messages.append(summary)
+        return {"thread_id": thread_id, "messages": messages, "count": len(messages)}
 
-    def preview_send_message(self, params: dict) -> dict:
-        return {
-            "summary": "Send an email",
-            "to": params.get("to"),
-            "subject": params.get("subject"),
-            "body": params.get("body"),
-            "warning": "Approving this will send a real email immediately.",
-        }
-
-    # --- write executes ---
-    def execute_create_draft(self, params: dict) -> dict:
-        raw = self._build_raw(params.get("to"), params.get("subject"), params.get("body"))
-        draft = self._service().users().drafts().create(
-            userId="me", body={"message": {"raw": raw}}
+    def read_get_attachment(self, params: dict) -> dict:
+        """Download one attachment's bytes to a temp file and return where it
+        landed, so the caller can hand the path to the attachment-reading
+        pipeline (PDF/DOCX/TXT/CSV/Markdown/image) -- fetched only when a
+        specific attachment is actually needed, never pre-downloaded in bulk."""
+        message_id = params.get("message_id")
+        attachment_id = params.get("attachment_id")
+        if not message_id or not attachment_id:
+            raise IntegrationError("'message_id' and 'attachment_id' are required.")
+        svc = self._service()
+        att = svc.users().messages().attachments().get(
+            userId="me", messageId=message_id, id=attachment_id
         ).execute()
+        data = att.get("data")
+        if not data:
+            raise IntegrationError("Attachment data unavailable.")
+        padded = data + "=" * (-len(data) % 4)
+        raw_bytes = base64.urlsafe_b64decode(padded)
+        filename = params.get("filename") or "attachment"
+        suffix = os.path.splitext(filename)[1]
+        fd, path = tempfile.mkstemp(suffix=suffix, prefix="gmail_att_")
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
         return {
-            "status": "draft_created",
-            "draft_id": draft.get("id"),
-            "message_id": draft.get("message", {}).get("id"),
-            "_audit": {"status": "draft_created", "to": params.get("to")},
-        }
-
-    def execute_send_message(self, params: dict) -> dict:
-        raw = self._build_raw(params.get("to"), params.get("subject"), params.get("body"))
-        sent = self._service().users().messages().send(
-            userId="me", body={"raw": raw}
-        ).execute()
-        return {
-            "status": "sent",
-            "message_id": sent.get("id"),
-            "_audit": {"status": "sent", "to": params.get("to")},
+            "file_path": path,
+            "filename": filename,
+            "content_type": params.get("mime_type") or "application/octet-stream",
+            "size": len(raw_bytes),
         }

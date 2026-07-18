@@ -7,7 +7,7 @@ time a message is appended so the sidebar can list most-recent first.
 """
 from __future__ import annotations
 
-from mongoengine import DateTimeField, Document, StringField
+from mongoengine import DateTimeField, DictField, Document, StringField
 
 from app.models.types import utcnow
 
@@ -24,6 +24,14 @@ class Conversation(Document):
     # conversation. Once set, provider-neutral routing reuses it instead of
     # re-asking "Google or Microsoft?" every time (see collect_service).
     preferred_provider = StringField(choices=("google", "microsoft"))
+    # The Gmail search/read results most recently shown in this conversation
+    # (``{"results": [{"message_id", "thread_id", "subject", "from", "date"},
+    # ...]}``), newest-first. Stored server-side (like ``preferred_provider``)
+    # rather than in the client-carried ``state`` dict, since a synthesised
+    # email answer is a terminal ``matched: false`` reply and the frontend only
+    # round-trips ``state`` forward for ``matched: true`` turns -- see
+    # app.automation.email_flow / collect_service._recall_email_context.
+    email_context = DictField()
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 

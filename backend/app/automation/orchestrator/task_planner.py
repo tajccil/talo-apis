@@ -71,6 +71,28 @@ def build_tasks(user, config, items: list[dict], history: str | None = None,
             continue
 
         tool, _ask_provider = collect_service.route_tool_for_provider(user, tool, summary, preferred=preferred)
+
+        # Gmail is strictly read-only -- see the matching guard in
+        # collect_service._collect_impl for why the schema/routing entry still
+        # exists (Outlook Mail's send twin is derived from it), and for why
+        # `tool_registry.get_spec("gmail_send_message")` returning None makes
+        # the normal `spec and not pp.has_service(...)` check below a silent
+        # no-op rather than a "not connected" failure. Handle both outcomes
+        # explicitly here instead of falling through to that.
+        if tool == "gmail_send_message":
+            if pp.has_service(user, "gmail"):
+                tasks.append(_new_task(
+                    summary, intent="send_email", tool=tool, status="failed",
+                    error="Gmail is connected read-only here — I can't send or draft from it. "
+                          "Connect Outlook Mail if you'd like to send email from there.",
+                ))
+            else:
+                tasks.append(_new_task(
+                    summary, intent="send_email", tool=tool, status="failed",
+                    error="Gmail isn't connected yet — connect it from the Dashboard, then try again.",
+                ))
+            continue
+
         schema = intent_schemas.for_tool(tool) if tool else None
 
         if schema is None:

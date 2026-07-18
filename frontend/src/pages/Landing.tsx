@@ -218,7 +218,7 @@ export default function Landing() {
         <div className="permissions">
           <h3>What you can connect</h3>
           <ul>
-            <li><b>Gmail</b> — search and read email, draft messages (sending needs approval).</li>
+            <li><b>Gmail</b> — search, read, and summarise email and attachments. Read-only: no sending, drafting, replying, or forwarding.</li>
             <li><b>Contacts</b> — search contacts (create/edit/delete needs approval).</li>
             <li><b>Calendar</b> — see events and free/busy (create/cancel needs approval).</li>
             <li><b>Tasks</b> — see tasks (create/complete/delete needs approval).</li>

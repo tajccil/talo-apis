@@ -910,6 +910,12 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[], extractor="calendar_list",
     ),
     IntentSchema(
+        # Gmail itself is read-only (see gmail_connector.py) and never executes
+        # this -- collect_service._route_by_connection intercepts a resolved
+        # `gmail_send_message` before it ever reaches the connector. This entry
+        # must stay regardless: `_MS_TWINS` below derives Outlook Mail's own,
+        # independent send capability from this exact schema at import time, so
+        # deleting it would silently break Outlook-only send too.
         intent="send_email", tool="gmail_send_message", mode="write",
         fields=[
             Field("to", "Who should receive the email?", "email_list", "name@example.com"),
@@ -920,19 +926,6 @@ _SCHEMAS: list[IntentSchema] = [
             Requirement("to", ("to",), "Who should receive the email?", "email_list", "name@example.com"),
             Requirement("subject", ("subject",), "What subject should I use?", "text", "Deployment update"),
             Requirement("body", ("body",), "What should the email say?", "textarea", "Write the message body"),
-        ],
-    ),
-    IntentSchema(
-        intent="create_draft", tool="gmail_create_draft", mode="write",
-        fields=[
-            Field("to", "Who should the draft be addressed to?", "email_list", "name@example.com"),
-            Field("subject", "What subject should I use?", "text", "Deployment update"),
-            Field("body", "What should the draft say?", "textarea", "Write the message body"),
-        ],
-        requirements=[
-            Requirement("to", ("to",), "Who should the draft be addressed to?", "email_list", "name@example.com"),
-            Requirement("subject", ("subject",), "What subject should I use?", "text", "Deployment update"),
-            Requirement("body", ("body",), "What should the draft say?", "textarea", "Write the message body"),
         ],
     ),
     IntentSchema(
@@ -958,6 +951,11 @@ _SCHEMAS: list[IntentSchema] = [
     ),
     IntentSchema(
         intent="list_unread", tool="gmail_list_unread", mode="read", fields=[], requirements=[],
+    ),
+    IntentSchema(
+        # Lists the Drafts folder (read) -- distinct from the old "create a
+        # draft" write intent, which no longer exists for Gmail.
+        intent="list_drafts", tool="gmail_list_drafts", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
         # List Google Tasks. Defaults to the "@default" task list — no required

@@ -177,14 +177,26 @@ def classify_calendar_intent(message: str) -> str | None:
     if is_meet_request(low) and not email_context:
         return "meet_create_meeting"
 
+    # "invite <Name>" ("invite Taj", "invite Nidhi tomorrow at 4pm") is itself a
+    # create verb -- but bare "invite" is deliberately NOT in CREATE_WORDS below,
+    # since "invite"/"invited"/"invitation" also show up as plain NOUNS in mail
+    # phrasing ("meeting invites in my inbox", "emails I was invited to"), which
+    # must keep routing to Gmail search, not calendar creation. The distinguishing
+    # signal is a NAME right after the cue word -- reuse the same precise
+    # extractor attendee_resolution's own trigger uses, so both agree on what
+    # counts as "this names someone to invite" instead of maintaining two
+    # separate heuristics.
+    invites_someone = bool(slot_filler.extract_attendee_name_hint(message, []))
+
     # A create verb decides the intent: "add"/"book"/"schedule" is a write, so as
     # long as there is any scheduling cue (a calendar noun, a meet/sync synonym, a
     # misspelled "calender", or a clock time) build the event -- never read it back.
-    create_verb = any(w in low for w in CREATE_WORDS)
+    create_verb = any(w in low for w in CREATE_WORDS) or invites_someone
     if create_verb and not email_context and (
         any(n in low for n in CALENDAR_NOUNS)
         or any(n in low for n in CALENDAR_NOUN_CUES)
         or _TIME_OF_DAY.search(low)
+        or invites_someone  # "invite Taj" alone is calendar intent even with no noun/time yet
     ):
         return "calendar_create_event"
 
@@ -487,8 +499,12 @@ _UPDATE_EXEC_TOOLS = ("calendar_update_event", "outlook_calendar_update_event")
 _CANCEL_EXEC_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
 
 
-def _event_from_execute_result(params: dict, result: dict) -> dict:
-    """Reconstruct a memory-shaped event from a write connector's result."""
+def _event_from_execute_result(params: dict, result: dict, tool: str = "") -> dict:
+    """Reconstruct a memory-shaped event from a write connector's result.
+
+    ``provider`` is derived from the tool name so a later status check
+    ("did you invite Jagan?") knows which connector's get_event to call.
+    """
     return {
         "id": result.get("event_id") or params.get("event_id"),
         "summary": result.get("title") or params.get("title"),
@@ -497,6 +513,7 @@ def _event_from_execute_result(params: dict, result: dict) -> dict:
         "location": params.get("location"),
         "hangout_link": result.get("hangout_link") or result.get("html_link"),
         "calendar_id": params.get("calendar_id") or "primary",
+        "provider": "microsoft" if (tool or "").startswith("outlook_") else "google",
     }
 
 
@@ -536,7 +553,7 @@ def enrich_execute_response(
     if tool in _CREATE_TOOLS or tool in _UPDATE_EXEC_TOOLS or tool in _CANCEL_EXEC_TOOLS:
         from app.automation import event_resolution
         ctx = calendar_context_from_state(prior_state)
-        event = _event_from_execute_result(params, result)
+        event = _event_from_execute_result(params, result, tool)
         if not event.get("id"):
             return None
         if tool in _CREATE_TOOLS:

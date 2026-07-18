@@ -42,11 +42,12 @@ SERVICES: dict[str, ServiceDefinition] = {
         key="gmail",
         label="Gmail",
         provider=GOOGLE,
-        description="Search and read email, create drafts. Sending requires explicit approval.",
+        description="Search, read, and summarise email and attachments. Strictly read-only -- "
+                    "no sending, drafting, replying, forwarding, deleting, or label changes.",
         requires_oauth=True,
-        scopes=[f"{_BASE}gmail.readonly", f"{_BASE}gmail.compose", f"{_BASE}gmail.send"],
+        scopes=[f"{_BASE}gmail.readonly"],
         google_apis=["Gmail API"],
-        notes="gmail.* are RESTRICTED scopes; public launch needs Google verification + CASA.",
+        notes="gmail.readonly is a RESTRICTED scope; public launch needs Google verification + CASA.",
     ),
     "contacts": ServiceDefinition(
         key="contacts",

@@ -151,6 +151,10 @@ class CalendarConnector(GoogleConnector):
         {"name": "find_free_time", "mode": READ,
          "description": "Free/busy lookup across calendars.",
          "params": {"time_min": "ISO8601", "time_max": "ISO8601", "calendar_ids": "[string]"}},
+        {"name": "get_event", "mode": READ,
+         "description": "Fetch one event by id, including its live attendee list and "
+                        "each attendee's RSVP status (used to verify an invite went out).",
+         "params": {"event_id": "string", "calendar_id": "string=primary"}},
         {"name": "create_event", "mode": WRITE,
          "description": "Create a calendar event (optionally with a Meet link). Requires approval.",
          "params": {"title": "string", "start": "ISO8601", "end": "ISO8601", "all_day_date": "YYYY-MM-DD",
@@ -256,6 +260,30 @@ class CalendarConnector(GoogleConnector):
             "attendees": e.get("attendees"),
         } for e in resp.get("items", [])]
         return {"events": events, "count": len(events)}
+
+    def read_get_event(self, params: dict) -> dict:
+        """One event by id, with its live attendees + RSVP status. Normalizes
+        attendees to ``[{"email","response_status"}]`` (matching Outlook's
+        get_event) so status_verification can check invites provider-agnostically."""
+        event_id = params.get("event_id")
+        if not event_id:
+            raise IntegrationError("'event_id' is required.")
+        e = self._service().events().get(
+            calendarId=params.get("calendar_id", "primary"), eventId=event_id,
+        ).execute()
+        return {
+            "id": e.get("id"),
+            "summary": e.get("summary"),
+            "start": e.get("start"),
+            "end": e.get("end"),
+            "location": e.get("location"),
+            "hangout_link": e.get("hangoutLink"),
+            "status": e.get("status"),  # "confirmed" | "cancelled"
+            "attendees": [
+                {"email": (a.get("email") or "").lower(), "response_status": a.get("responseStatus")}
+                for a in (e.get("attendees") or [])
+            ],
+        }
 
     def read_find_free_time(self, params: dict) -> dict:
         time_min = params.get("time_min")
@@ -378,7 +406,10 @@ class CalendarConnector(GoogleConnector):
             calendarId=params.get("calendar_id", "primary"),
             body=body,
             conferenceDataVersion=conf_version,
-            sendUpdates="none",
+            # "all" so attendees actually receive a real invite email --
+            # matches execute_cancel_event's existing "all" and Outlook's
+            # equivalent (Graph sends invites by default with no suppression).
+            sendUpdates="all",
         ).execute()
         return {
             "status": "created",
@@ -396,7 +427,9 @@ class CalendarConnector(GoogleConnector):
             calendarId=params.get("calendar_id", "primary"),
             eventId=params["event_id"],
             body=self._build_event_body(params),
-            sendUpdates="none",
+            # "all" so a newly-added/changed attendee actually gets notified --
+            # see execute_create_event's identical comment.
+            sendUpdates="all",
         ).execute()
         return {
             "status": "updated",

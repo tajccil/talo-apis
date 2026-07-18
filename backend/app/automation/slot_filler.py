@@ -87,6 +87,24 @@ def resolve_date(text, now: datetime | None = None) -> str | None:
     if iso:
         return iso
 
+    # Bare ordinal with no month ("the 25th", "on the 3rd") -> the nearest
+    # occurrence of that day-of-month (this month if it hasn't passed, else the
+    # next month that has such a day). Requires the st/nd/rd/th suffix so a bare
+    # number is never mistaken for a date.
+    m = re.search(r"\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b", s)
+    if m:
+        dom = int(m.group(1))
+        if 1 <= dom <= 31:
+            for offset in range(0, 13):
+                y = today.year + (today.month - 1 + offset) // 12
+                mth = (today.month - 1 + offset) % 12 + 1
+                try:
+                    cand = date(y, mth, dom)
+                except ValueError:
+                    continue
+                if offset > 0 or cand >= today:
+                    return cand.isoformat()
+
     # Numeric d/m or d/m/y (assume day-first; fall back to month-first if invalid).
     m = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", s)
     if m:
@@ -257,6 +275,42 @@ def is_decline(message: str) -> bool:
     """
     text = _CONJUNCTIONS.sub(" ", _EMAIL_RE.sub(" ", message or ""))
     return bool(_DECLINE.match(text.strip()))
+
+
+# "invite Taj", "book a meeting with Taj Shaik", "add Bob" -- a bare NAME (no
+# @) named as an attendee, captured only after one of these cue words so a
+# capitalized word elsewhere in the sentence isn't mistaken for a name.
+_ATTENDEE_NAME_RE = re.compile(
+    r"\b(?:invite|invited|add|include|with)\s+([A-Z][A-Za-z.'\-]*(?:\s+[A-Z][A-Za-z.'\-]*){0,3})",
+)
+
+
+def extract_attendee_name_hint(message: str, asked: list[str] | None = None) -> str | None:
+    """A bare attendee NAME mentioned in ``message`` -- either after an
+    invite-cue word ("invite Taj Shaik", "with Bob"), or, when the attendees
+    question was just asked, the whole reply itself ("Taj"). ``None`` when
+    the message already carries a real email address (``find_emails`` handles
+    that case) or is a decline ("no", "that's everyone") -- there's no name to
+    resolve in either case.
+    """
+    if find_emails(message):
+        return None
+    text = (message or "").strip()
+    if not text:
+        return None
+    m = _ATTENDEE_NAME_RE.search(message)
+    if m:
+        words = m.group(1).split()
+        # The greedy capitalized run can pick up a following clause-start word
+        # that also happens to be capitalized ("with Taj Tomorrow at 4pm") --
+        # trim those off the end rather than treating them as part of the name.
+        while words and _CLAUSE_START.match(words[-1]):
+            words.pop()
+        hint = " ".join(words).strip()
+        return hint or None
+    if asked and "attendees" in asked and not is_decline(text):
+        return text
+    return None
 
 
 # Phrases that begin a date/time/duration/attendee clause; the title ends here.

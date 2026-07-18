@@ -17,6 +17,7 @@ from app.automation import (
     calendar_flow,
     collect_service,
     conversation_context,
+    email_flow,
     execution_policy,
     intent_router,
     intent_schemas,
@@ -400,12 +401,21 @@ def execute():
     """Read tools run now; write tools return a preview requiring approval."""
     data = request.get_json(silent=True) or {}
     tool = data.get("tool")
-    params = data.get("params") or {}
+    params = dict(data.get("params") or {})
+    # An internal marker riding along on the compiled payload (see
+    # collect_service.py, right after schema.compile()) -- never a real
+    # connector param, popped off before dispatch.
+    trim_mail_list = bool(params.pop("_mail_list_trim", False))
     confirmed = bool(data.get("confirmed", False))
     prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
     outcome = execution_policy.run(g.current_user, tool, params, confirmed=confirmed)
+    if trim_mail_list and tool in ("gmail_search_messages", "outlook_mail_search_messages"):
+        result = outcome.get("result")
+        if isinstance(result, dict) and isinstance(result.get("messages"), list):
+            result["messages"] = email_flow.trim_for_listing(result["messages"])
+            result["display"] = "mail_list"
     chat_state = calendar_flow.enrich_execute_response(
         tool, params, outcome.get("result"), prior_state,
     )

@@ -17,11 +17,15 @@ except Exception:  # pragma: no cover
 
 from app.automation import (
     attachment_qa,
+    attendee_resolution,
     calendar_flow,
     chat_reply,
     conflict_check,
     conversation_context,
+    daily_overview,
+    email_flow,
     event_resolution,
+    free_time,
     gmail_query,
     intent_router,
     intent_schemas,
@@ -30,6 +34,7 @@ from app.automation import (
     location as location_mod,
     slot_filler,
     smalltalk,
+    status_verification,
     tool_registry,
     vision,
 )
@@ -157,6 +162,34 @@ def _remember_provider(conversation_id, provider) -> None:
         pass
 
 
+def _recall_email_context(conversation_id) -> dict | None:
+    """The Gmail search/read results most recently shown in this conversation
+    (``{"results": [...]}``), or ``None``. Read-only; never raises. See
+    ``app.automation.email_flow`` for why this lives server-side on the
+    Conversation document rather than the client-carried ``state`` dict."""
+    if not conversation_id:
+        return None
+    try:
+        conv = Conversation.objects(id=conversation_id).only("email_context").first()
+        return conv.email_context if conv and conv.email_context else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remember_email_context(conversation_id, results: list[dict]) -> None:
+    """Persist the compact result list a Gmail search/read just showed, so a
+    later "open the latest one" / "summarise the attachment" resolves without
+    re-asking which email is meant. Best-effort; never raises."""
+    if not conversation_id or not results:
+        return
+    try:
+        Conversation.objects(id=conversation_id).update_one(
+            set__email_context={"results": results},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _route_by_connection(user, tool: str | None, message: str, preferred: str | None = None):
     """Point a provider-neutral tool at the connected provider.
 
@@ -209,10 +242,28 @@ def _route_by_connection(user, tool: str | None, message: str, preferred: str | 
     return tool, False, cue
 
 
+def _event_title_and_time(event: dict) -> str:
+    """"HH:MM — Title" for one event -- Google's and Outlook's calendar
+    connectors normalize to two different shapes (``summary``/``start:
+    {dateTime|date}`` vs ``title``/``start_time``), so read whichever fields
+    the connector that produced this event actually filled in."""
+    title = event.get("summary") or event.get("title") or "an event"
+    start = event.get("start")
+    raw_when = (start.get("dateTime") or start.get("date") or "") if isinstance(start, dict) \
+        else (event.get("start_time") or "")
+    when = raw_when[11:16] if "T" in raw_when else None
+    return f"{when} — {title}" if when else title
+
+
 def _summarize_read(result: dict) -> str:
     """One short plain-language fragment for a raw connector read result, used
     only by the "both" merge below (the frontend does its own, richer version
-    of this for the normal single-provider path via `sentenceFromResult`)."""
+    of this for the normal single-provider path via `sentenceFromResult`).
+
+    Lists every event/message in full -- never truncated to a handful plus a
+    bare count, since this is exactly the "both providers connected" path
+    where dropping half the day's events would be most misleading.
+    """
     if not isinstance(result, dict):
         return "nothing to show."
     events = result.get("events")
@@ -220,16 +271,26 @@ def _summarize_read(result: dict) -> str:
         if not events:
             return "nothing on the calendar."
         if len(events) == 1:
-            return f"{events[0].get('summary') or 'an event'}."
-        titles = ", ".join((e.get("summary") or "an event") for e in events[:5])
+            return f"{_event_title_and_time(events[0])}."
+        titles = "; ".join(_event_title_and_time(e) for e in events)
         return f"{len(events)} events — {titles}."
     messages = result.get("messages")
     if isinstance(messages, list):
         if not messages:
+            # Explain what was searched rather than a bare "nothing found" —
+            # the richer sender-diagnostic phrasing (email_flow.no_match_message)
+            # lives in the single-provider deep-read path; this "both
+            # providers, no cue" merge only has the compiled query string here.
+            query = (result.get("query") or "").strip()
+            if query and query != "in:inbox":
+                return f'no emails matched "{query}".'
             return "no matching emails."
         if len(messages) == 1:
-            return f"{messages[0].get('subject') or '(no subject)'}."
-        subjects = ", ".join((m.get("subject") or "(no subject)") for m in messages[:5])
+            m = messages[0]
+            return f"{m.get('subject') or '(no subject)'} from {m.get('from') or 'unknown'}."
+        subjects = "; ".join(
+            f"{m.get('subject') or '(no subject)'} from {m.get('from') or 'unknown'}" for m in messages
+        )
         return f"{len(messages)} emails — {subjects}."
     return "checked, nothing notable to report."
 
@@ -362,6 +423,20 @@ def _detect_tool(config, message: str, history: str | None = None,
     knowledge_enabled = bool(config.get("KNOWLEDGE_SYNC_ENABLED"))
     if knowledge_enabled and intent_router.knowledge_query_match(message):
         return "knowledge_query"
+
+    # "did you send it?" / "did you invite Jagan?" / "is it done?" re-checks the
+    # LIVE calendar for the last event we touched — checked BEFORE the calendar
+    # classifier so "did you create the meeting" isn't mis-routed to a NEW create.
+    if status_verification.is_status_check(message):
+        return "status_check"
+
+    # A broad daily-overview question ("what do I have today") merges calendar
+    # events AND tasks (see daily_overview.py) -- checked BEFORE the calendar
+    # classifier below, whose own bare "what do i have"/"what do we have"
+    # phrase match would otherwise win first and mis-route straight to a
+    # calendar-only answer.
+    if daily_overview.is_overview_request(message):
+        return "daily_overview"
 
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
@@ -523,6 +598,14 @@ def _build_state(intent: str, collected: dict, asked: list, calendar_context: di
 
 _CANCEL_TOOLS = ("calendar_cancel_event", "outlook_calendar_cancel_event")
 _RESOLVE_TOOLS = _CANCEL_TOOLS + ("calendar_update_event", "outlook_calendar_update_event")
+
+# Tools that invite attendees -- a bare name typed for any of these needs
+# resolving to a real email (see attendee_resolution.py) before it's ever
+# treated as a literal address.
+_ATTENDEE_HINT_TOOLS = (
+    "calendar_create_event", "meet_create_meeting",
+    "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+)
 
 # Calendar write tools whose collected date/time must pass the past/duration
 # sanity checks before we compile a payload (create/meet/reminder share the
@@ -892,6 +975,164 @@ def _attach_followups(user, config, message: str, conversation_id, result) -> No
         log.exception("collect: follow-up suggestion generation failed")
 
 
+def _route_detected_tool(user, config, message: str, tool: str | None, conversation_id,
+                          calendar_context: dict, carried_schema, carried_collected: dict,
+                          carried_asked: list, history_text: str | None, now: datetime,
+                          referenced, on_chunk) -> dict | tuple:
+    """Given an already-classified ``tool`` (a real tool name, an intent name,
+    the ``knowledge_query``/``daily_overview`` sentinels, or ``None``), run the
+    exact same routing a brand-new message gets: knowledge-base recall, the
+    daily-overview merge, the unconnected-Tasks fallback, Google/Microsoft
+    provider routing (including the Gmail-read-only guard and the ask-provider
+    clarification), the search-refinement carry-over, and smalltalk/off-topic
+    handling.
+
+    Returns a terminal response dict (the caller should return it as-is), or
+    ``(schema, collected, asked)`` for the caller to continue with at the
+    shared extraction/completion tail.
+
+    Extracted so that a pending suggestion's "this reply doesn't answer me"
+    branch (see ``pending_conflict``/``pending_attendee_confirm`` in
+    ``_collect_impl``) can treat a genuinely new, unrelated message with the
+    exact same fidelity a brand-new turn gets -- the user's latest intent
+    always outranks a pending suggestion.
+    """
+    # Knowledge-answer path: recall questions answer from the cross-app
+    # knowledge base (a terminal, non-tool reply like the smalltalk fallback
+    # below — never injected into slot-filling). On empty/failed KB answer,
+    # fall through to normal routing.
+    if tool == "knowledge_query":
+        answer, kdebug = _answer_from_knowledge(config, user, conversation_id, message, on_chunk)
+        if answer:
+            return {"matched": False, "reply": "knowledge_reply", "message": answer,
+                    "referenced_attachment": referenced, **kdebug}
+        tool = None
+    if tool == "daily_overview":
+        answer = daily_overview.build_answer(user, now, daily_overview.resolve_overview_date(message, now))
+        return {"matched": False, "reply": "daily_overview", "message": answer,
+                "referenced_attachment": referenced}
+    if tool == "status_check":
+        answer = status_verification.verify_last_event(user, calendar_context, message)
+        return {"matched": False, "reply": "status_check", "message": answer,
+                "referenced_attachment": referenced}
+    tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
+    tool, ask_provider, provider = _route_by_connection(
+        user, tool, message, preferred=_recall_provider(conversation_id))
+    # Remember a concrete provider choice so this conversation never re-asks.
+    _remember_provider(conversation_id, provider)
+    # Gmail is strictly read-only (see gmail_connector.py) -- it no longer
+    # registers a send_message capability at all, so tool_registry.get_spec
+    # returns None for it, which would otherwise make the normal
+    # `connector_key = spec.connector_key if spec else None` /
+    # `"connected": ... if connector_key else True` logic below wrongly
+    # report "connected" and slot-fill a request nothing can ever execute.
+    # The `send_email` schema/routing itself stays intact only so Outlook
+    # Mail's independently-derived twin keeps working (see
+    # intent_schemas.py) -- handle both outcomes explicitly here, before
+    # any of that downstream logic runs. Only fires once Gmail is
+    # DEFINITIVELY the resolved provider (`provider == "google"`, which
+    # `_route_by_connection` only returns when Gmail is connected, or
+    # explicitly named while unconnected) -- everything else (ambiguous
+    # "which provider?", a "both" cue, or nothing connected and no cue at
+    # all) must fall through to the normal routing/field-collection below
+    # exactly like every other tool, instead of guessing this means Gmail.
+    if tool == "gmail_send_message" and provider == "google":
+        if pp.has_service(user, "gmail"):
+            return {"matched": False, "reply": "gmail_read_only",
+                    "message": "Gmail is connected read-only here — I can't send or draft "
+                               "from it. Connect Outlook Mail if you'd like to send email "
+                               "from there.",
+                    "referenced_attachment": referenced}
+        return {"matched": False, "reply": "not_connected",
+                "message": "Gmail isn't connected yet — connect it from the Dashboard, "
+                           "then try again.",
+                "referenced_attachment": referenced}
+    if provider == "both":
+        spec_check = tool_registry.get_spec(tool)
+        if spec_check and spec_check.mode == "read":
+            calendar_context["both_providers_tool"] = tool
+        else:
+            # Can't safely duplicate a write (send/create) across both
+            # accounts -- ask for a single provider instead of guessing.
+            ask_provider = True
+    if ask_provider:
+        calendar_context["pending_provider"] = {"tool": tool, "message": message}
+        clarify_message = (
+            "I can't send or create on both accounts at once — which one should I use, "
+            "Google or Microsoft?"
+            if provider == "both" else
+            "You have both Google and Microsoft connected. Which should I use "
+            "for this — Google or Microsoft?"
+        )
+        return {"matched": False, "reply": "clarify_provider",
+                "message": clarify_message,
+                "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+                "referenced_attachment": referenced}
+    # A bare refinement like "yesterday" or "unread" right after an email
+    # search should continue that search, not fall through to the off-topic
+    # reply. (The router can't classify "yesterday" on its own.)
+    if (
+        tool is None
+        and carried_schema is not None
+        and carried_schema.intent == "search_emails"
+        and gmail_query.is_search_refinement(message)
+    ):
+        tool = carried_schema.tool
+    schema = intent_schemas.resolve(tool) if tool else None
+    if schema is None:
+        # No tool matched (deterministic tool-routing above stays authoritative
+        # and always runs first). We deliberately do NOT auto-send earlier
+        # uploads here: an unrelated later message ("what's the weather?") must
+        # never pull in a previously-attached file. A follow-up that genuinely
+        # needs an earlier file resolves through the explicit-reference path
+        # (attachment_query_target, keyword/content-cue gated) above; broader
+        # relevance-gated retrieval of past attachments is a later phase.
+        chat = smalltalk.reply(message)
+        if chat["kind"] == "acknowledgment":
+            # A bare "no"/"ok"/"never mind" with nothing pending -- close the
+            # loop deterministically rather than spending an uncertain LLM
+            # call on it. Text is config-driven (see CHAT_ACKNOWLEDGMENT_REPLY
+            # in config.py), never hard-coded here.
+            chat = {**chat, "message": config.get("CHAT_ACKNOWLEDGMENT_REPLY")}
+        if chat["kind"] == "offtopic" and chat_reply.is_enabled(config):
+            # Give the model a real, memory-aware shot at this before the
+            # static refusal — the ONE call site where long-term memory /
+            # cross-conversation retrieval actually reaches Gemini (e.g.
+            # "we discussed OAuth yesterday" should pull that conversation
+            # in rather than getting a blanket "I can't help with that").
+            # Deterministic tool-routing above is untouched either way.
+            if on_chunk is not None:
+                context_answer, retrieval_debug = chat_reply.stream_reply(
+                    config, user, conversation_id, message, on_chunk,
+                )
+            else:
+                context_answer, retrieval_debug = chat_reply.reply(config, user, conversation_id, message)
+            if context_answer:
+                return {"matched": False, "reply": "context_reply", "message": context_answer,
+                        "referenced_attachment": referenced, **retrieval_debug}
+
+        if on_chunk is not None:
+            # Smalltalk replies are static, pre-written strings — there is no
+            # Gemini call to stream, so "streaming" is simulated by chunking
+            # the known text word-by-word, purely for a consistent typing UX.
+            for word in chat["message"].split(" "):
+                on_chunk(word + " ")
+        return {"matched": False, "reply": chat["kind"], "message": chat["message"],
+                "referenced_attachment": referenced}
+    same_intent = carried_schema is not None and schema.intent == carried_schema.intent
+    if same_intent:
+        collected, asked = carried_collected, carried_asked
+    else:
+        collected, asked = {}, []
+        if schema.extractor not in ("calendar", "none"):
+            collected = _seed_from_router(message, tool, schema)
+        if schema.tool in _RESOLVE_TOOLS:
+            collected = calendar_flow.seed_from_calendar_context(
+                collected, calendar_context, schema.tool,
+            )
+    return schema, collected, asked
+
+
 def _collect_impl(user, config, message: str, state: dict | None, now: datetime | None = None,
                   conversation_id: str | None = None, user_location: dict | None = None,
                   attachment_ids: list | None = None, timezone: str | None = None,
@@ -954,6 +1195,23 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "message": _attachment_unreadable_message(referenced),
                 "referenced_attachment": referenced}
 
+    # A follow-up about a Gmail result already shown THIS conversation ("open
+    # the latest one", "what are the notes?", "summarise the attachment")
+    # resolves from server-side conversation memory instead of re-asking which
+    # email is meant -- mirrors the attachment-reference handling just above,
+    # but for email (which isn't stored locally, so it can't use the same
+    # DB-backed `recent_attachments` lookup). Skipped when THIS message
+    # attached its own new file (handled above) so a fresh upload always wins.
+    if not attached_objs:
+        prior_email = email_flow.resolve_referenced_email(
+            message, _recall_email_context(conversation_id),
+        )
+        if prior_email and prior_email.get("message_id"):
+            answer = email_flow.answer_with_content(config, user, message, prior_email["message_id"])
+            if answer:
+                return {"matched": False, "reply": "email_reply", "message": answer,
+                        "referenced_attachment": referenced}
+
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
     carried_complete = bool(carried_schema and carried_schema.is_complete(carried_collected))
@@ -982,7 +1240,19 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # (stashed on `calendar_context`) is its own minimal state instead.
     pending_provider = calendar_context.get("pending_provider")
     resuming_provider = bool(pending_provider and not carried_schema)
-    mid_collection = bool(carried_schema and (not carried_complete or resuming_resolution or resuming_conflict))
+    # An "is this who you meant?" / numbered-candidate prompt for a meeting
+    # invite (see attendee_resolution.py) is schema-complete already -- that's
+    # *why* it paused, same reasoning as pending_conflict above -- so it needs
+    # its own resumption flag rather than falling through as a fresh message.
+    pending_attendee_confirm = calendar_context.get("pending_attendee_confirm")
+    resuming_attendee_confirm = bool(
+        carried_schema and pending_attendee_confirm
+        and carried_schema.intent == pending_attendee_confirm.get("intent")
+    )
+    mid_collection = bool(
+        carried_schema
+        and (not carried_complete or resuming_resolution or resuming_conflict or resuming_attendee_confirm)
+    )
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
@@ -1011,8 +1281,13 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             base_tool = pending_provider.get("tool")
             original_message = pending_provider.get("message") or message
             entry = _TWIN_BY_TOOL.get(base_tool)
-            if cue == "both" and entry and tool_registry.get_spec(base_tool) \
-                    and tool_registry.get_spec(base_tool).mode != "read":
+            # Use the IntentSchema's mode, not tool_registry.get_spec(base_tool)
+            # -- gmail_send_message has no registered capability any more
+            # (Gmail is read-only), so get_spec returns None for it and would
+            # silently fall through as if this were a safe read twin instead
+            # of re-asking for a single provider before a write.
+            base_schema = intent_schemas.for_tool(base_tool) if base_tool else None
+            if cue == "both" and entry and base_schema and base_schema.mode != "read":
                 # Can't safely duplicate a write (send/create) across both
                 # accounts -- ask again, this time only for a single provider.
                 calendar_context["pending_provider"] = {"tool": base_tool, "message": original_message}
@@ -1081,11 +1356,72 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 collected["_conflict_ack"] = True
                 calendar_context.pop("pending_conflict", None)
             else:
-                # Not an answer to the prompt at all (e.g. "make it 6pm instead") --
-                # drop the stale prompt and let normal field extraction below pick
-                # up whatever new information the message actually contains; the
-                # conflict check re-runs naturally against the new proposed time.
+                # Not a recognized conflict-resolution reply -- the user's
+                # latest intent always outranks a pending suggestion (see the
+                # "Conversation Management" spec): check for a genuinely new,
+                # unrelated request before assuming this is a same-topic
+                # refinement of the paused event. A same-tool refinement
+                # ("make it 6pm instead") is deliberately NOT treated as a
+                # switch (`switch_tool != schema.tool` below) -- it falls
+                # through exactly as before, letting normal field extraction
+                # pick up whatever new info the message contains; the
+                # conflict check re-runs naturally against the new time.
                 calendar_context.pop("pending_conflict", None)
+                switch_tool = _detect_tool(config, message, history=history_text, now=now)
+                if switch_tool and switch_tool != schema.tool:
+                    result = _route_detected_tool(
+                        user, config, message, switch_tool, conversation_id, calendar_context,
+                        carried_schema, carried_collected, list(state.get("asked") or []),
+                        history_text, now, referenced, on_chunk,
+                    )
+                    if isinstance(result, dict):
+                        return result
+                    schema, collected, asked = result
+        elif resuming_attendee_confirm:
+            outcome = attendee_resolution.interpret_reply(message, pending_attendee_confirm)
+            action = outcome["action"]
+            if action in ("confirm", "select", "typed_email"):
+                existing = list(collected.get("attendees") or [])
+                email = outcome["email"]
+                if email and email not in existing:
+                    existing.append(email)
+                collected["attendees"] = existing
+                calendar_context.pop("pending_attendee_confirm", None)
+            elif action == "reject":
+                calendar_context.pop("pending_attendee_confirm", None)
+                return {
+                    "matched": False, "reply": "attendee_rejected",
+                    "message": "No problem — please type their email address directly.",
+                    "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                    "referenced_attachment": referenced,
+                }
+            else:  # unclear
+                # Not a recognized confirm/pick reply -- the user's latest
+                # intent always outranks a pending suggestion: check for a
+                # genuinely new, unrelated request before re-asking. "yes"/
+                # "no"/a number/a typed email are all handled above already,
+                # so this only ever runs for text that answers neither.
+                switch_tool = _detect_tool(config, message, history=history_text, now=now)
+                if switch_tool and switch_tool != schema.tool:
+                    calendar_context.pop("pending_attendee_confirm", None)
+                    result = _route_detected_tool(
+                        user, config, message, switch_tool, conversation_id, calendar_context,
+                        carried_schema, carried_collected, list(state.get("asked") or []),
+                        history_text, now, referenced, on_chunk,
+                    )
+                    if isinstance(result, dict):
+                        return result
+                    schema, collected, asked = result
+                else:
+                    # Genuinely unclear, and not a recognized new intent
+                    # either -- only now is it correct to re-ask the same
+                    # prompt rather than silently dropping it.
+                    return {
+                        "matched": False, "reply": "attendee_confirm",
+                        "message": pending_attendee_confirm["prompt"],
+                        "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                        "referenced_attachment": referenced,
+                    }
         elif not resuming_resolution:
             # The one mid-collection sub-case with no existing signal that the
             # new message might be unrelated (resuming_conflict/resolution are
@@ -1151,104 +1487,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 # extracted normally at the shared tail below.
     else:
         tool = _detect_tool(config, message, history=history_text, now=now)
-        # Knowledge-answer path: recall questions answer from the cross-app
-        # knowledge base (a terminal, non-tool reply like the smalltalk fallback
-        # below — never injected into slot-filling). On empty/failed KB answer,
-        # fall through to normal routing.
-        if tool == "knowledge_query":
-            answer, kdebug = _answer_from_knowledge(config, user, conversation_id, message, on_chunk)
-            if answer:
-                return {"matched": False, "reply": "knowledge_reply", "message": answer,
-                        "referenced_attachment": referenced, **kdebug}
-            tool = None
-        tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
-        tool, ask_provider, provider = _route_by_connection(
-            user, tool, message, preferred=_recall_provider(conversation_id))
-        # Remember a concrete provider choice so this conversation never re-asks.
-        _remember_provider(conversation_id, provider)
-        if provider == "both":
-            spec_check = tool_registry.get_spec(tool)
-            if spec_check and spec_check.mode == "read":
-                calendar_context["both_providers_tool"] = tool
-            else:
-                # Can't safely duplicate a write (send/create) across both
-                # accounts -- ask for a single provider instead of guessing.
-                ask_provider = True
-        if ask_provider:
-            calendar_context["pending_provider"] = {"tool": tool, "message": message}
-            clarify_message = (
-                "I can't send or create on both accounts at once — which one should I use, "
-                "Google or Microsoft?"
-                if provider == "both" else
-                "You have both Google and Microsoft connected. Which should I use "
-                "for this — Google or Microsoft?"
-            )
-            return {"matched": False, "reply": "clarify_provider",
-                    "message": clarify_message,
-                    "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
-                    "referenced_attachment": referenced}
-        # A bare refinement like "yesterday" or "unread" right after an email
-        # search should continue that search, not fall through to the off-topic
-        # reply. (The router can't classify "yesterday" on its own.)
-        if (
-            tool is None
-            and carried_schema is not None
-            and carried_schema.intent == "search_emails"
-            and gmail_query.is_search_refinement(message)
-        ):
-            tool = carried_schema.tool
-        schema = intent_schemas.resolve(tool) if tool else None
-        if schema is None:
-            # No tool matched (deterministic tool-routing above stays authoritative
-            # and always runs first). We deliberately do NOT auto-send earlier
-            # uploads here: an unrelated later message ("what's the weather?") must
-            # never pull in a previously-attached file. A follow-up that genuinely
-            # needs an earlier file resolves through the explicit-reference path
-            # (attachment_query_target, keyword/content-cue gated) above; broader
-            # relevance-gated retrieval of past attachments is a later phase.
-            chat = smalltalk.reply(message)
-            if chat["kind"] == "acknowledgment":
-                # A bare "no"/"ok"/"never mind" with nothing pending -- close the
-                # loop deterministically rather than spending an uncertain LLM
-                # call on it. Text is config-driven (see CHAT_ACKNOWLEDGMENT_REPLY
-                # in config.py), never hard-coded here.
-                chat = {**chat, "message": config.get("CHAT_ACKNOWLEDGMENT_REPLY")}
-            if chat["kind"] == "offtopic" and chat_reply.is_enabled(config):
-                # Give the model a real, memory-aware shot at this before the
-                # static refusal — the ONE call site where long-term memory /
-                # cross-conversation retrieval actually reaches Gemini (e.g.
-                # "we discussed OAuth yesterday" should pull that conversation
-                # in rather than getting a blanket "I can't help with that").
-                # Deterministic tool-routing above is untouched either way.
-                if on_chunk is not None:
-                    context_answer, retrieval_debug = chat_reply.stream_reply(
-                        config, user, conversation_id, message, on_chunk,
-                    )
-                else:
-                    context_answer, retrieval_debug = chat_reply.reply(config, user, conversation_id, message)
-                if context_answer:
-                    return {"matched": False, "reply": "context_reply", "message": context_answer,
-                            "referenced_attachment": referenced, **retrieval_debug}
-
-            if on_chunk is not None:
-                # Smalltalk replies are static, pre-written strings — there is no
-                # Gemini call to stream, so "streaming" is simulated by chunking
-                # the known text word-by-word, purely for a consistent typing UX.
-                for word in chat["message"].split(" "):
-                    on_chunk(word + " ")
-            return {"matched": False, "reply": chat["kind"], "message": chat["message"],
-                    "referenced_attachment": referenced}
-        same_intent = carried_schema is not None and schema.intent == carried_schema.intent
-        if same_intent:
-            collected, asked = carried_collected, list(state.get("asked") or [])
-        else:
-            collected, asked = {}, []
-            if schema.extractor not in ("calendar", "none"):
-                collected = _seed_from_router(message, tool, schema)
-            if schema.tool in _RESOLVE_TOOLS:
-                collected = calendar_flow.seed_from_calendar_context(
-                    collected, calendar_context, schema.tool,
-                )
+        result = _route_detected_tool(
+            user, config, message, tool, conversation_id, calendar_context,
+            carried_schema, carried_collected, list(state.get("asked") or []),
+            history_text, now, referenced, on_chunk,
+        )
+        if isinstance(result, dict):
+            return result
+        schema, collected, asked = result
 
     spec = tool_registry.get_spec(schema.tool)
     connector_key = spec.connector_key if spec else None
@@ -1261,6 +1507,34 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     updates = _extract(config, schema, collected, asked, message, now, history=history_text)
     collected = _merge(collected, updates)
 
+    # A bare attendee NAME ("invite Taj", "book a meeting with Taj") needs
+    # resolving to a real email before it can go anywhere near the connector --
+    # short-circuit here, before the normal missing-field question below ever
+    # gets a chance to just ask for an email address outright. Skipped when
+    # this very turn is already the answer to a pending confirm/pick prompt
+    # (handled above) -- extracting a fresh hint from that same reply text
+    # would be wrong. Re-fires correctly for each additional invitee during
+    # the "anyone else?" round below, since extract_attendee_name_hint itself
+    # returns None once the message already carries a literal email instead.
+    if schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm:
+        hint = slot_filler.extract_attendee_name_hint(message, asked)
+        if hint:
+            outcome = attendee_resolution.resolve_hint(user, hint)
+            if outcome["status"] == attendee_resolution.NEEDS_CONFIRM:
+                prompt = attendee_resolution.build_prompt(hint, outcome["candidates"])
+                calendar_context["pending_attendee_confirm"] = {
+                    "intent": schema.intent, "hint": hint,
+                    "candidates": outcome["candidates"], "prompt": prompt,
+                }
+                return {
+                    "matched": False, "reply": "attendee_confirm", "message": prompt,
+                    "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                    "referenced_attachment": referenced,
+                }
+            # NEEDS_EMAIL: fall through -- the schema's own "attendees"
+            # question re-asks naturally below since collected["attendees"]
+            # is still blank, exactly like today's behavior.
+
     # The optional "anyone else?" round closes only on an explicit decline. Any
     # other reply re-asks: completing here books the meeting and emails everyone
     # invited, which is far worse than one more question.
@@ -1271,7 +1545,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # "unread from Amazon") into real Gmail operators. Without this the whole
     # sentence is used as a literal full-text query and matches nothing.
     if schema.tool == "gmail_search_messages":
-        collected["query"] = gmail_query.build_gmail_query(message, now)
+        collected["query"] = gmail_query.build_gmail_query(message, now, user=user)
 
     if _resolve_here(schema, collected, message, user_location,
                      config=config, client_ip=client_ip) == "needs_location":
@@ -1301,12 +1575,32 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
-        ask = llm_extractor.phrase_question(
-            config, schema.intent, questions, collected, message, history=history_text, now=now,
-        )
+        missing_fields = [q["field"] for q in questions]
+        ask = None
+        # A create/meet request missing ONLY the time (a date is already
+        # known) gets real free-time gaps computed from the calendar instead
+        # of a generic "what time should it start?" -- never a random
+        # suggested hour (US: "Free Time Assistant"). Falls back to the
+        # normal question when not connected, the read fails, or the day is
+        # entirely free/packed (nothing useful to say beyond the plain ask).
+        if (
+            schema.tool in _TIME_VALIDATED_TOOLS
+            and "startTime" in missing_fields
+            and collected.get("startDate")
+            and base["connected"]
+        ):
+            gaps = free_time.compute_free_windows(
+                user, _provider_for_tool(schema.tool), collected["startDate"], now.tzinfo,
+            )
+            if gaps is not None:
+                ask = free_time.phrase_free_windows(gaps)
+        if ask is None:
+            ask = llm_extractor.phrase_question(
+                config, schema.intent, questions, collected, message, history=history_text, now=now,
+            )
         base.update({
             "complete": False,
-            "missing_fields": [q["field"] for q in questions],
+            "missing_fields": missing_fields,
             "questions": questions,
             "ask": ask,
             "state": _build_state(schema.intent, collected, next_asked, calendar_context),
@@ -1343,6 +1637,16 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     now_tzinfo = getattr(now, "tzinfo", None)
     now_tz_name = now_tzinfo.key if ZoneInfo is not None and isinstance(now_tzinfo, ZoneInfo) else None
     payload = schema.compile(collected, now, now_tz_name or config.get("DEFAULT_TIMEZONE"))
+
+    # An unscoped "what are my mails"/"show me my inbox" listing gets the clean
+    # {from, subject}-only shape, not the richer per-message payload a narrower
+    # search (sender, unread, invoices, ...) still needs. `/execute` is a
+    # separate HTTP call that never sees this original message text, so a
+    # marker riding along on the compiled payload (popped off before dispatch,
+    # see api/automation.py's execute()) is the only channel available --
+    # same leading-underscore-internal-key convention as `_conflict_ack`.
+    if schema.tool in ("gmail_search_messages", "outlook_mail_search_messages") and gmail_query.is_broad_mail_listing(message):
+        payload["_mail_list_trim"] = True
 
     # TALO's job is to understand the existing schedule before creating
     # something new, not to create blindly -- look at what's already on the
@@ -1437,6 +1741,35 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             return base
         if resolved:
             payload = resolved
+
+    # A fresh "check emails from Taj" / "what does the Gemini email say" style
+    # question wants CONTENT, not just a list of subjects: search now (instead
+    # of deferring to the client's normal /execute call) and synthesise a
+    # direct answer from the best match's body + attachments. Only Gmail
+    # (single-provider) is deep-read-aware for now -- the "both providers"
+    # merge path just below keeps its existing plain-list behaviour.
+    if schema.tool == "gmail_search_messages" and email_flow.wants_deep_read(message):
+        search_result = email_flow.search(user, payload.get("query", ""), max_results=5)
+        if search_result and search_result.get("messages"):
+            results = email_flow.email_context_results(search_result["messages"])
+            _remember_email_context(conversation_id, results)
+            answer = email_flow.answer_with_content(config, user, message, results[0]["message_id"])
+            if answer:
+                return {"matched": False, "reply": "email_reply", "message": answer,
+                        "referenced_attachment": referenced}
+        elif search_result is not None:
+            # A genuine zero-result search -- explain what was searched
+            # instead of a bare "nothing found" (the spec's requested phrasing).
+            hint = gmail_query.extract_sender_hint(message)
+            if hint:
+                from app.services.sender_resolution_service import resolve_person_candidates
+                candidates = resolve_person_candidates(user, hint)
+                names = [c["name"] for c in candidates if c.get("name")] or None
+                no_match_text = email_flow.no_match_message(hint, names)
+            else:
+                no_match_text = "No emails matched your search."
+            return {"matched": False, "reply": "email_reply", "message": no_match_text,
+                    "referenced_attachment": referenced}
 
     # "Both" was requested for a read twin (calendar/mail/etc): run it against
     # both connectors with the SAME compiled payload and merge, instead of the

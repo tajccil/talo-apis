@@ -223,7 +223,7 @@ def test_summary_names_the_thing_the_time_and_the_people():
     )
     assert text == (
         "Brilliant! I've set up your Google Meet “Project sync” on Friday, 10 July "
-        "from 4:00 pm to 5:00 pm with alice@example.com and bob@example.com. "
+        "from 4:00 pm to 5:00 pm and sent an invite to alice@example.com and bob@example.com. "
         "Everyone invited has the link: https://meet.google.com/abc-defg-hij"
     )
 

@@ -272,6 +272,13 @@ const messagesFrom = (result: unknown): MailMessage[] | null => {
   return Array.isArray(messages) ? (messages as MailMessage[]) : null;
 };
 
+// A broad "what are my mails" listing (see gmail_query.is_broad_mail_listing
+// backend-side) is tagged `display: "mail_list"` and trimmed to {from,subject}
+// only -- shown as a clean structured list (MailListView) instead of the
+// usual truncated prose sentence.
+const isMailList = (result: unknown): boolean =>
+  (result as { display?: unknown })?.display === "mail_list";
+
 // A ready-to-display sentence some read tools return (e.g. weather), so the
 // user sees plain English instead of a raw JSON blob.
 const summaryFrom = (result: unknown): string | null => {
@@ -376,7 +383,12 @@ const sentenceFromResult = (result: unknown): string | null => {
   }
   const messages = messagesFrom(result);
   if (messages) {
-    if (messages.length === 0) return "No emails matched.";
+    if (messages.length === 0) {
+      const query = (result as { query?: unknown })?.query;
+      const q = typeof query === "string" && query.trim() && query.trim() !== "in:inbox"
+        ? ` for "${query}"` : "";
+      return `No emails matched${q}.`;
+    }
     if (messages.length === 1) {
       const m = messages[0];
       return `You have an email from ${fromName(m.from)}: ${m.subject || "(no subject)"}.`;
@@ -1428,7 +1440,11 @@ export default function AutomationChat() {
 
                   {m.kind === "result" && (
                     <>
-                      <span>{m.text}</span>
+                      {isMailList(m.result) ? (
+                        <MailListView messages={messagesFrom(m.result) || []} />
+                      ) : (
+                        <span>{m.text}</span>
+                      )}
                       <DirectionsPreview result={m.result} />
                       {isLast && !busy && (
                         <SuggestionChips items={m.suggestions} onPick={send} disabled={busy} />
@@ -1650,6 +1666,25 @@ const STEP_ICON: Record<OrchTask["status"], string> = {
   awaiting_confirmation: "⚠",
   awaiting_input: "❓",
 };
+
+// The clean {from, subject}-only list for a broad "what are my mails" turn —
+// every message shown in full, no snippet/date/truncation (unlike the normal
+// prose sentence path, which caps at 5 + "and N more").
+function MailListView({ messages }: { messages: MailMessage[] }) {
+  if (messages.length === 0) return <p className="muted small">No emails matched.</p>;
+  return (
+    <ul className="email-list">
+      {messages.map((mail, i) => (
+        <li key={mail.id || i} className="email-row">
+          <div className="email-line">
+            <span className="email-from">{fromName(mail.from)}</span>
+          </div>
+          <div className="email-subject">{mail.subject || "(no subject)"}</div>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 // Renders a completed orchestrator task's actual result (the events, emails,
 // places, ...) — not just the struck-through step line. Reuses the same result

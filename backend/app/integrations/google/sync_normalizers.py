@@ -13,8 +13,74 @@ Output dict shape (identical contract to the Microsoft normalizers):
 """
 from __future__ import annotations
 
+import base64
+import html as _html
+import re
 from datetime import datetime, timezone
 from email.utils import getaddresses, parseaddr
+
+# Cap the body text embedded/searched at sync time -- a full transcript isn't
+# needed for semantic recall, and keeps Qdrant payloads/embedding calls bounded.
+_MAX_EMBEDDED_BODY_CHARS = 4000
+
+
+def _html_to_text(markup: str) -> str:
+    """A minimal, dependency-free HTML-to-text fallback for HTML-only emails
+    (no text/plain part). Not a real renderer -- just enough to embed/search
+    readable prose instead of raw markup. Shared with gmail_connector.py's
+    live message-reading path so there's one implementation, not two."""
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", markup, flags=re.I | re.S)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p>", "\n\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = _html.unescape(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _walk_message_payload(payload: dict, out: dict) -> None:
+    """Recursively collect the first text/plain part, the first text/html
+    part, and every attachment's metadata from a Gmail message payload -- one
+    walk handles multipart/mixed (body + attachments) and
+    multipart/alternative (plain + html) trees alike. An attachment part is
+    identified by having ``body.attachmentId`` (real inline body parts carry
+    their bytes directly in ``body.data`` instead). Shared by the live
+    message-read path (gmail_connector.py) and the background sync path
+    (normalize_message below) so there's exactly one implementation."""
+    mime = payload.get("mimeType", "")
+    body = payload.get("body") or {}
+    attachment_id = body.get("attachmentId")
+    if attachment_id:
+        out["attachments"].append({
+            "attachment_id": attachment_id,
+            "filename": payload.get("filename") or "",
+            "mime_type": mime,
+            "size": body.get("size", 0),
+        })
+    else:
+        data = body.get("data")
+        if data and mime.startswith("text/plain") and not out["text"]:
+            out["text"] = base64.urlsafe_b64decode(data.encode("ascii")).decode("utf-8", errors="replace")
+        elif data and mime.startswith("text/html") and not out["html"]:
+            out["html"] = base64.urlsafe_b64decode(data.encode("ascii")).decode("utf-8", errors="replace")
+    for part in payload.get("parts", []) or []:
+        _walk_message_payload(part, out)
+
+
+def extract_message_content(payload: dict) -> dict:
+    """``{"text": str, "html": str, "attachments": [...]}`` for a Gmail
+    message payload."""
+    out = {"text": "", "html": "", "attachments": []}
+    _walk_message_payload(payload, out)
+    return out
+
+
+def message_body_and_attachments(payload: dict) -> tuple[str, str | None, list[dict]]:
+    """(body_text, body_html_or_None, attachments) -- body_text prefers the
+    plain-text part, falling back to a stripped-down rendering of the HTML
+    part for HTML-only emails."""
+    content = extract_message_content(payload)
+    body_text = content["text"] or (_html_to_text(content["html"]) if content["html"] else "")
+    return body_text, (content["html"] or None), content["attachments"]
 
 
 def _addr(pair) -> dict | None:
@@ -63,13 +129,24 @@ def _join(*parts) -> str:
 
 
 def normalize_message(raw: dict) -> dict | None:
-    """Raw Gmail ``messages.get`` (format=metadata) → normalized item."""
+    """Raw Gmail ``messages.get`` (format=full) → normalized item.
+
+    Embeds the full plain-text body (capped, see _MAX_EMBEDDED_BODY_CHARS),
+    not just the short snippet -- same one-HTTP-call-per-message cost as
+    before (the sync fetch already needs ``format=full`` to get attachment
+    metadata for anything else), just a larger response payload. Attachment
+    CONTENT is deliberately never extracted/embedded here -- that stays a
+    live, on-demand read (see email_flow.py) rather than a per-sync-tick cost.
+    """
     if not isinstance(raw, dict) or not raw.get("id"):
         return None
     h = _headers(raw)
     sender = _parse_one(h.get("from"))
     subject = h.get("subject") or "(no subject)"
     snippet = raw.get("snippet") or ""
+    payload = raw.get("payload") or {}
+    body_text, _body_html, attachments = message_body_and_attachments(payload)
+    embedded_body = (body_text or snippet)[:_MAX_EMBEDDED_BODY_CHARS]
     ts = _epoch_ms_to_iso(raw.get("internalDate"))
     return {
         "source_id": raw["id"],
@@ -77,13 +154,14 @@ def normalize_message(raw: dict) -> dict | None:
         "item_type": "email",
         "item_timestamp": ts,
         "title": subject,
-        "text": _join(subject, snippet),
+        "text": _join(subject, embedded_body),
         "raw": {
             "from": sender,
             "to": _parse_many(h.get("to")),
             "cc": _parse_many(h.get("cc")),
             "subject": subject,
             "snippet": snippet,
+            "has_attachments": bool(attachments),
             "received_at": ts,
             "thread_id": raw.get("threadId"),
             "is_read": "UNREAD" not in (raw.get("labelIds") or []),

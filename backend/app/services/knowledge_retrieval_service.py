@@ -26,9 +26,15 @@ from app.services.vector_search_service import vector_search_service
 
 log = logging.getLogger(__name__)
 
-# Words in the query that scope retrieval to one source (hard filter).
+# Words in the query that scope retrieval to one (or more) sources (hard
+# filter). Mail-word cues map to a LIST of both mail sources -- Gmail and
+# Outlook Mail -- so "what emails do I have" doesn't silently exclude every
+# Gmail-sourced item the way a single "outlook_mail" value used to.
+# vector_search_service._match() already turns a list value into a MatchAny
+# (OR) filter, so no other signature changes are needed for this.
 _SOURCE_CUES = {
-    "email": "outlook_mail", "emails": "outlook_mail", "mail": "outlook_mail", "inbox": "outlook_mail",
+    "email": ["outlook_mail", "gmail"], "emails": ["outlook_mail", "gmail"],
+    "mail": ["outlook_mail", "gmail"], "inbox": ["outlook_mail", "gmail"],
     "meeting": "outlook_calendar", "meetings": "outlook_calendar", "calendar": "outlook_calendar",
     "event": "outlook_calendar", "events": "outlook_calendar",
     "note": "onenote", "notes": "onenote", "onenote": "onenote",
@@ -37,7 +43,7 @@ _SOURCE_CUES = {
 }
 
 
-def _source_filter(query: str) -> str | None:
+def _source_filter(query: str) -> str | list[str] | None:
     lowered = query.lower()
     for cue, source in _SOURCE_CUES.items():
         if re.search(rf"\b{re.escape(cue)}\b", lowered):

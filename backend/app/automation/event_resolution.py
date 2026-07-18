@@ -97,6 +97,7 @@ def _slim_event(event: dict | None) -> dict | None:
         "location": event.get("location"),
         "hangout_link": event.get("hangout_link") or event.get("html_link"),
         "calendar_id": event.get("calendar_id") or "primary",
+        "provider": event.get("provider"),
     }
 
 

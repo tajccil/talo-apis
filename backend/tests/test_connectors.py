@@ -57,41 +57,10 @@ def test_gmail_search_reads_and_audits_without_body(app, make_user, connect_acco
 
 
 # ---------------- Gmail (per-action scope pre-flight) ----------------
-def test_gmail_send_blocked_before_any_api_call_when_send_scope_missing(app, make_user, connect_account):
-    """A Gmail connection granted only readonly (+compose) — e.g. the user
-    unchecked the send box at consent, or connected before this scope was
-    added — must be caught here, BEFORE ever calling Google, instead of the
-    user composing a whole email only to hit a raw provider 403."""
-    from app.integrations.google.gmail_connector import GmailConnector
-
-    user = make_user()
-    connect_account(user, [
-        "https://www.googleapis.com/auth/gmail.readonly",
-        "https://www.googleapis.com/auth/gmail.compose",
-    ])
-
-    def _must_not_be_called(self):
-        raise AssertionError("Gmail API must not be reached when the send scope is missing")
-
-    connector = GmailConnector(user)
-    connector._service = _must_not_be_called.__get__(connector)
-
-    with pytest.raises(MissingScopeError) as excinfo:
-        connector.execute_approved_action("send_message", {"to": "a@b.com", "subject": "hi", "body": "hi"}, confirmed=True)
-    assert "permission" in str(excinfo.value).lower()
-
-
-def test_gmail_create_draft_blocked_when_compose_scope_missing(app, make_user, connect_account):
-    from app.integrations.google.gmail_connector import GmailConnector
-
-    user = make_user()
-    connect_account(user, ["https://www.googleapis.com/auth/gmail.readonly"])
-    connector = GmailConnector(user)
-
-    with pytest.raises(MissingScopeError):
-        connector.prepare_write_action("create_draft", {"to": "a@b.com", "subject": "hi", "body": "hi"})
-
-
+# Gmail is strictly read-only now (see gmail_connector.py) -- there is no
+# send/create_draft capability left to scope-gate, so the two tests that used
+# to live here (blocked-send-without-scope, blocked-draft-without-scope) are
+# gone, not skipped. Read-only-with-partial-scopes coverage continues below.
 def test_gmail_read_action_unaffected_by_missing_write_scopes(app, make_user, connect_account, monkeypatch):
     """Read actions have no `scopes` override on their capability, so a
     readonly-only connection must keep working exactly as before — the
@@ -119,14 +88,18 @@ def test_gmail_read_action_unaffected_by_missing_write_scopes(app, make_user, co
 def test_google_403_insufficient_scope_becomes_friendly_missing_scope_error(app, make_user, connect_account, monkeypatch):
     """Safety net: even if a scope gap slips past the pre-flight check (e.g.
     a scope revoked externally after being granted), Google's raw 403 text
-    must translate into an actionable reconnect message, not leak verbatim."""
+    must translate into an actionable reconnect message, not leak verbatim.
+
+    Uses Calendar's create_event (a generic connector-level concern, not
+    Gmail-specific) since Gmail no longer has any write action to exercise
+    this against -- it's strictly read-only now."""
     from googleapiclient.errors import HttpError
     from httplib2 import Response
 
-    from app.integrations.google.gmail_connector import GmailConnector
+    from app.integrations.google.calendar_connector import CalendarConnector
 
     user = make_user()
-    connect_account(user, scope_registry.scopes_for("gmail"))
+    connect_account(user, scope_registry.scopes_for("calendar"))
 
     def _raise(self):
         raise HttpError(
@@ -134,11 +107,12 @@ def test_google_403_insufficient_scope_becomes_friendly_missing_scope_error(app,
             b'{"error": {"message": "Request had insufficient authentication scopes."}}',
         )
 
-    connector = GmailConnector(user)
+    connector = CalendarConnector(user)
     connector._service = _raise.__get__(connector)
 
+    params = {"title": "Sync", "start": "2026-06-24T09:00:00Z", "end": "2026-06-24T09:30:00Z"}
     with pytest.raises(MissingScopeError) as excinfo:
-        connector.execute_approved_action("send_message", {"to": "a@b.com", "subject": "hi", "body": "hi"}, confirmed=True)
+        connector.execute_approved_action("create_event", params, confirmed=True)
     message = str(excinfo.value).lower()
     assert "insufficient authentication scopes" not in message
     assert "reconnect" in message or "permission" in message

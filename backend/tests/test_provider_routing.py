@@ -187,8 +187,14 @@ def test_clarify_provider_carries_state_for_next_turn(app, make_user):
 
 def test_read_with_no_cue_merges_on_the_first_turn(app, make_user, monkeypatch):
     """Since Fix 1, a read never asks which provider to use — the very first
-    "what do I have today" (no prior turn, no "both" ever said) must already
-    merge both accounts and label the source, in one turn."""
+    "what's on my calendar today" (no prior turn, no "both" ever said) must
+    already merge both accounts and label the source, in one turn.
+
+    Deliberately NOT the bare "what do I have today" phrasing here -- that now
+    routes to the merged calendar+tasks daily-overview answer instead (see
+    daily_overview.py), a separate, later feature that supersedes this
+    message for exercising the both-providers-calendar-only merge path.
+    """
     user = make_user()
     _connect_google(user, "calendar")
     _connect_ms(user, "outlook_calendar")
@@ -197,11 +203,59 @@ def test_read_with_no_cue_merges_on_the_first_turn(app, make_user, monkeypatch):
         return {"events": [{"summary": "Standup" if name == "calendar_list_events" else "1:1 with Sam"}]}
 
     monkeypatch.setattr(collect_service.tool_registry, "run_read", fake_run_read)
-    result = collect_service.collect(user, app.config, "what do I have today", state={})
+    result = collect_service.collect(user, app.config, "what's on my calendar today", state={})
     assert result["matched"] is False
     assert result["reply"] == "both_providers_result"
     assert "Standup" in result["message"]
     assert "1:1 with Sam" in result["message"]
+
+
+def test_both_providers_merge_lists_every_event_no_truncation(app, make_user, monkeypatch):
+    """_summarize_read used to cap at the first 5 titles + a bare count
+    ("and N more") -- the one place in the codebase that violated "always
+    list everything." Six Google events must all appear, with their times."""
+    user = make_user()
+    _connect_google(user, "calendar")
+    _connect_ms(user, "outlook_calendar")
+
+    google_events = [
+        {"summary": f"Event {i}", "start": {"dateTime": f"2026-07-18T{9 + i:02d}:00:00+00:00"}}
+        for i in range(6)
+    ]
+
+    def fake_run_read(_user, name, _params):
+        return {"events": google_events if name == "calendar_list_events" else []}
+
+    monkeypatch.setattr(collect_service.tool_registry, "run_read", fake_run_read)
+    result = collect_service.collect(user, app.config, "what's on my calendar today", state={})
+    assert result["reply"] == "both_providers_result"
+    for i in range(6):
+        assert f"Event {i}" in result["message"]
+    assert "more" not in result["message"].lower()
+
+
+def test_both_providers_merge_lists_every_mail_no_truncation(app, make_user, monkeypatch):
+    """"unread emails" (gmail_list_unread), not a gmail_search_messages
+    phrasing -- avoids the separate single-provider deep-read interception
+    (email_flow.wants_deep_read), which is a different feature from the
+    both-providers merge this test targets."""
+    user = make_user()
+    _connect_google(user, "gmail")
+    _connect_ms(user, "outlook_mail")
+
+    google_messages = [
+        {"subject": f"Subject {i}", "from": f"sender{i}@x.com"} for i in range(6)
+    ]
+
+    def fake_run_read(_user, name, _params):
+        return {"query": "in:inbox", "messages": google_messages if name == "gmail_list_unread" else []}
+
+    monkeypatch.setattr(collect_service.tool_registry, "run_read", fake_run_read)
+    result = collect_service.collect(user, app.config, "unread emails", state={})
+    assert result["reply"] == "both_providers_result"
+    for i in range(6):
+        assert f"Subject {i}" in result["message"]
+    assert "more" not in result["message"].lower()
 
 
 def test_both_reply_not_allowed_for_a_write_asks_again(app, make_user):

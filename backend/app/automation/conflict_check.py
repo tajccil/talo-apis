@@ -55,7 +55,7 @@ def classify_priority(title: str) -> tuple[int, str]:
 
 # --- time parsing ------------------------------------------------------------
 
-def _parse_event_dt(node, tzinfo) -> datetime | None:
+def parse_event_dt(node, tzinfo) -> datetime | None:
     """A Google/Outlook event's start/end -- ``{"dateTime": "..."}`` or
     ``{"date": "..."}`` for all-day -- as an aware datetime in ``tzinfo``."""
     if not isinstance(node, dict):
@@ -77,18 +77,18 @@ def _parse_event_dt(node, tzinfo) -> datetime | None:
     return None
 
 
-def _is_all_day(node) -> bool:
+def is_all_day(node) -> bool:
     return isinstance(node, dict) and bool(node.get("date")) and not node.get("dateTime")
 
 
-def _fmt_time(dt: datetime) -> str:
+def fmt_time(dt: datetime) -> str:
     hour12 = dt.hour % 12 or 12
     minute = f":{dt.minute:02d}" if dt.minute else ""
     return f"{hour12}{minute} {'AM' if dt.hour < 12 else 'PM'}"
 
 
 def _fmt_range(start: datetime, end: datetime) -> str:
-    return f"{_fmt_time(start)} to {_fmt_time(end)}"
+    return f"{fmt_time(start)} to {fmt_time(end)}"
 
 
 def _bulleted(lead: str, options: list[dict]) -> str:
@@ -124,6 +124,35 @@ def _nearest_free_slot(
     if search_end - cursor >= duration:
         return cursor, cursor + duration
     return None
+
+
+def free_gaps(
+    busy: list[tuple[datetime, datetime]], window_start: datetime, window_end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    """Every open gap in ``busy`` (sorted, possibly overlapping) within
+    [window_start, window_end] -- the same interval-merge ``_nearest_free_slot``
+    uses, generalized to return ALL gaps instead of stopping at the first one
+    long enough for a given duration. Used by ``free_time.py`` to present real
+    availability ("You're available 8am-3pm and 5pm-11pm") instead of a
+    generic "what time?" question."""
+    merged: list[list[datetime]] = []
+    for b_start, b_end in sorted(busy):
+        if merged and b_start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b_end)
+        else:
+            merged.append([b_start, b_end])
+
+    gaps: list[tuple[datetime, datetime]] = []
+    cursor = window_start
+    for b_start, b_end in merged:
+        if b_start > cursor:
+            gaps.append((cursor, min(b_start, window_end)))
+        cursor = max(cursor, b_end)
+        if cursor >= window_end:
+            break
+    if cursor < window_end:
+        gaps.append((cursor, window_end))
+    return [(s, e) for s, e in gaps if e > s]
 
 
 # --- the check itself ---------------------------------------------------------
@@ -172,10 +201,10 @@ def check(user, provider: str, payload: dict, tzinfo) -> dict | None:
 
     timed_events = []
     for e in events or []:
-        if _is_all_day(e.get("start")):
+        if is_all_day(e.get("start")):
             continue
-        e_start = _parse_event_dt(e.get("start"), tzinfo)
-        e_end = _parse_event_dt(e.get("end"), tzinfo)
+        e_start = parse_event_dt(e.get("start"), tzinfo)
+        e_end = parse_event_dt(e.get("end"), tzinfo)
         if e_start and e_end:
             timed_events.append({**e, "_start": e_start, "_end": e_end})
 
@@ -224,7 +253,7 @@ def check(user, provider: str, payload: dict, tzinfo) -> dict | None:
             "kind": "duplicate",
             "message": (
                 f"It looks like you already have a similar event (\"{duplicates[0].get('summary')}\") "
-                f"scheduled today at {_fmt_time(duplicates[0]['_start'])}. Should I create another one anyway?"
+                f"scheduled today at {fmt_time(duplicates[0]['_start'])}. Should I create another one anyway?"
             ),
             "options": [
                 {"id": "proceed", "label": "Yes, create it anyway"},
@@ -270,9 +299,9 @@ def check(user, provider: str, payload: dict, tzinfo) -> dict | None:
 
     # 4) Unusual hour / day -- confirm intent, never block.
     if new_start.hour >= _LATE_NIGHT_HOUR:
-        return _confirm_intent("late_night", f"That's quite late — {_fmt_time(new_start)}. Is this intentional?", new_start, new_end)
+        return _confirm_intent("late_night", f"That's quite late — {fmt_time(new_start)}. Is this intentional?", new_start, new_end)
     if new_start.hour < _EARLY_MORNING_HOUR:
-        return _confirm_intent("early_morning", f"I noticed this is very early — {_fmt_time(new_start)}. Would you still like me to schedule it?", new_start, new_end)
+        return _confirm_intent("early_morning", f"I noticed this is very early — {fmt_time(new_start)}. Would you still like me to schedule it?", new_start, new_end)
     if new_start.weekday() >= 5 and new_rank in (2, 3):  # Sat/Sun + client/work-ish
         return _confirm_intent("weekend", "This falls on the weekend. Would you still like to schedule it?", new_start, new_end)
 

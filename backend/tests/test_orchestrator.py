@@ -82,11 +82,28 @@ def _connect_google(connect_account, user, *service_keys):
     connect_account(user, scopes)
 
 
+def _connect_microsoft(user, *service_keys):
+    """Gmail is read-only now (see gmail_connector.py), so tests that need a
+    generic WRITE mail task to exercise orchestrator mechanics (dependency
+    ordering, confirmation flow, upstream-context passing) use Outlook Mail
+    instead -- `connect_account` only ever creates a Google-provider row, so
+    this builds a Microsoft one directly, mirroring test_outlook_mail.py."""
+    from app.integrations.core import crypto, scope_registry
+    from app.models import ConnectedAccount
+    scopes = [s for key in service_keys for s in scope_registry.scopes_for(key)]
+    return ConnectedAccount(
+        user_id=str(user.id), provider="microsoft", provider_account_id="ms-oid-test",
+        granted_scopes=scopes, connection_status="active",
+        encrypted_refresh_token=crypto.encrypt("rt"),
+    ).save()
+
+
 # --- Task Planner -----------------------------------------------------------
 
 def test_task_planner_routes_and_seeds_from_entities(app, make_user, connect_account):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
 
     items = [
         {
@@ -104,7 +121,7 @@ def test_task_planner_routes_and_seeds_from_entities(app, make_user, connect_acc
     assert tasks[0]["collected"]["title"] == "Standup"
     assert tasks[0]["status"] == "pending"
 
-    assert tasks[1]["tool"] == "gmail_send_message"
+    assert tasks[1]["tool"] == "outlook_mail_send_message"
     assert tasks[1]["collected"]["to"] == ["john@example.com"]
     assert tasks[1]["collected"]["subject"] == "Standup notes"
 
@@ -121,7 +138,7 @@ def test_task_planner_fails_unconnected_service_immediately(app, make_user):
 
 def test_dependency_rules_orders_mail_after_meeting():
     tasks = [
-        {"id": "a", "tool": "gmail_send_message", "depends_on": []},
+        {"id": "a", "tool": "outlook_mail_send_message", "depends_on": []},
         {"id": "b", "tool": "meet_create_meeting", "depends_on": []},
         {"id": "c", "tool": "weather_current", "depends_on": []},  # unrelated, no dependency
     ]
@@ -137,14 +154,15 @@ def test_confirmation_registry_flags_cancel_and_delete_only():
     assert confirmation_registry.is_sensitive("outlook_calendar_cancel_event")
     assert confirmation_registry.is_sensitive("tasks_delete_task")
     assert not confirmation_registry.is_sensitive("calendar_create_event")
-    assert not confirmation_registry.is_sensitive("gmail_send_message")
+    assert not confirmation_registry.is_sensitive("outlook_mail_send_message")
 
 
 # --- Engine: end-to-end dependency + context passing ------------------------
 
 def test_engine_runs_dependent_task_with_upstream_meeting_link(app, make_user, connect_account, fake_connectors):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
 
     fake_connectors["meet"] = {
         "create_meeting": lambda p: {
@@ -156,7 +174,7 @@ def test_engine_runs_dependent_task_with_upstream_meeting_link(app, make_user, c
         },
     }
     sent = {}
-    fake_connectors["gmail"] = {
+    fake_connectors["outlook_mail"] = {
         "send_message": lambda p: (sent.update(p) or {"status": "sent", "message_id": "M1"}),
     }
 
@@ -178,10 +196,10 @@ def test_engine_runs_dependent_task_with_upstream_meeting_link(app, make_user, c
     # happens in this same advance() call since independent/ready tasks run
     # together — but mail_send depends on meeting_create, so it needed a
     # second round.
-    assert run.status != RUN_DONE or by_tool["gmail_send_message"]["status"] == TASK_DONE
+    assert run.status != RUN_DONE or by_tool["outlook_mail_send_message"]["status"] == TASK_DONE
     run = engine.advance(user, app.config, run)
     by_tool = {t["tool"]: t for t in run.tasks}
-    assert by_tool["gmail_send_message"]["status"] == TASK_DONE
+    assert by_tool["outlook_mail_send_message"]["status"] == TASK_DONE
     assert run.status == RUN_DONE
 
     # The real point of this test: the email actually carries the upstream
@@ -253,14 +271,15 @@ def test_engine_confirm_approve_then_executes(app, make_user, connect_account, f
 
 def test_engine_failed_task_skips_dependents_but_not_siblings(app, make_user, connect_account, fake_connectors):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
     fake_connectors["weather"] = {"current": lambda p: {"summary": "Sunny", "temp_c": 25}}
 
     def boom(_params):
         raise IntegrationError("Meet is down for maintenance.")
 
     fake_connectors["meet"] = {"create_meeting": boom}
-    fake_connectors["gmail"] = {"send_message": lambda p: {"status": "sent", "message_id": "M1"}}
+    fake_connectors["outlook_mail"] = {"send_message": lambda p: {"status": "sent", "message_id": "M1"}}
 
     tasks = task_planner.build_tasks(user, app.config, [
         {"summary": "create a video call meeting tomorrow at 4pm for 30 minutes titled Standup with john@example.com",
@@ -277,7 +296,7 @@ def test_engine_failed_task_skips_dependents_but_not_siblings(app, make_user, co
 
     by_tool = {t["tool"]: t for t in run.tasks}
     assert by_tool["meet_create_meeting"]["status"] == TASK_FAILED
-    assert by_tool["gmail_send_message"]["status"] == TASK_SKIPPED
+    assert by_tool["outlook_mail_send_message"]["status"] == TASK_SKIPPED
     assert by_tool["weather_current"]["status"] == TASK_DONE  # independent — unaffected
     assert run.status == RUN_DONE
 
@@ -301,7 +320,8 @@ def _meet_missing_invitee_run(user, app):
 
 def test_engine_pauses_for_missing_invitee_instead_of_failing(app, make_user, connect_account, fake_connectors):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
 
     run = _meet_missing_invitee_run(user, app)
 
@@ -312,13 +332,14 @@ def test_engine_pauses_for_missing_invitee_instead_of_failing(app, make_user, co
     assert meet["questions"] and "field" in meet["questions"][0]
     assert "invite" in (meet.get("ask") or "").lower()
     # The dependent email must NOT be failed/skipped while we wait — it stays pending.
-    email = next(t for t in run.tasks if t["tool"] == "gmail_send_message")
+    email = next(t for t in run.tasks if t["tool"] == "outlook_mail_send_message")
     assert email["status"] not in (TASK_FAILED, TASK_SKIPPED)
 
 
 def test_engine_provide_input_fills_gap_keeps_context_and_runs_dependent(app, make_user, connect_account, fake_connectors):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
 
     created = {}
     fake_connectors["meet"] = {
@@ -328,7 +349,7 @@ def test_engine_provide_input_fills_gap_keeps_context_and_runs_dependent(app, ma
         }),
     }
     sent = {}
-    fake_connectors["gmail"] = {
+    fake_connectors["outlook_mail"] = {
         "send_message": lambda p: (sent.update(p) or {"status": "sent", "message_id": "M1"}),
     }
 
@@ -346,13 +367,14 @@ def test_engine_provide_input_fills_gap_keeps_context_and_runs_dependent(app, ma
     assert "sara@acme.com" in created["attendees"]
     # And the dependent email ran off the now-completed meeting.
     run = engine.advance(user, app.config, run)
-    assert {t["tool"]: t["status"] for t in run.tasks}["gmail_send_message"] == TASK_DONE
+    assert {t["tool"]: t["status"] for t in run.tasks}["outlook_mail_send_message"] == TASK_DONE
     assert run.status == RUN_DONE
 
 
 def test_engine_provide_input_still_missing_asks_only_for_remainder(app, make_user, connect_account, fake_connectors):
     user = make_user()
-    _connect_google(connect_account, user, "meet", "gmail")
+    _connect_google(connect_account, user, "meet")
+    _connect_microsoft(user, "outlook_mail")
 
     run = _meet_missing_invitee_run(user, app)
     meet_id = next(t for t in run.tasks if t["tool"] == "meet_create_meeting")["id"]

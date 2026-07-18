@@ -21,14 +21,14 @@ import re
 # the tools exposed by ``intent_router``.
 CAPABILITIES = (
     "I can add calendar events, set up Google Meet meetings, check what's on your "
-    "schedule, send emails or save drafts, find messages, manage tasks and "
-    "contacts, and look up the weather or directions."
+    "schedule, search and read your email (including attachments), manage tasks "
+    "and contacts, and look up the weather or directions."
 )
 
 _GREETING_REPLY = (
     'Hello! 👋 Lovely to see you. I\'m your personal assistant — just tell me '
-    'what you\'d like to sort out, like "pop a swim in for tomorrow", "send an '
-    'email", or "what have I got on today?".'
+    'what you\'d like to sort out, like "pop a swim in for tomorrow", "check my '
+    'unread emails", or "what have I got on today?".'
 )
 _THANKS_REPLY = "You're very welcome! 😊 Is there anything else I can help you with?"
 _FAREWELL_REPLY = "Cheerio! 👋 Do pop back whenever you need a hand with anything."
@@ -38,8 +38,8 @@ _HOWAREYOU_REPLY = (
 )
 _CAPABILITIES_REPLY = (
     "Happy to help! " + CAPABILITIES + " Just tell me what you'd like to do — "
-    'for example "add something to my calendar", "send an email", or "what have '
-    'I got on today?".'
+    'for example "add something to my calendar", "what emails do I have from '
+    'Taj", or "what have I got on today?".'
 )
 _OFFTOPIC_REPLY = (
     "I'm ever so sorry, I can't help with that one — I look after your calendar, "
@@ -50,8 +50,8 @@ _OFFTOPIC_REPLY = (
 # Features that work without a server API key (Google-account/OAuth based), used
 # when an API-key feature (Maps/Weather) isn't configured on this server.
 _AVAILABLE_FEATURES = (
-    "I can check your calendar and add events, set up Google Meet meetings, send "
-    "emails or save drafts, find your messages, and manage your tasks and contacts."
+    "I can check your calendar and add events, set up Google Meet meetings, "
+    "search and read your email, and manage your tasks and contacts."
 )
 # Friendly names for the API-key services that can be turned off server-side.
 _FEATURE_NAMES = {"maps": "Maps and directions", "weather": "Weather lookups"}

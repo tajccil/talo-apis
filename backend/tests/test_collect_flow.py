@@ -303,7 +303,9 @@ def test_list_events_tomorrow_extracts_the_date(client, make_user, auth_headers)
     headers = auth_headers(make_user())
     tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
     day_after = (_app_today(client) + timedelta(days=2)).isoformat()
-    r = _collect(client, headers, "what do I have tomorrow")
+    # A calendar-scoped phrasing stays list_events (a bare "what do I have
+    # tomorrow" is now the merged daily overview — see test_daily_overview).
+    r = _collect(client, headers, "what's on my calendar tomorrow")
     assert r["intent"] == "list_events"
     assert r["complete"] is True
     assert r["payload"]["time_min"][:10] == tomorrow

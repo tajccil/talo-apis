@@ -14,7 +14,9 @@ from app.automation import gmail_query, location
 # (keywords -> tool). First match wins per phrase; multiple suggestions returned.
 _RULES = [
     (("unread",), "gmail_list_unread"),
-    (("draft",), "gmail_create_draft"),
+    # "draft" now lists the Drafts folder (read-only) -- Gmail has no
+    # compose/create-draft capability any more.
+    (("draft",), "gmail_list_drafts"),
     # Email send/search must beat the single-word "agenda" calendar-read rule
     # below -- "email the meeting agenda to Bob" is about sending mail, not
     # reading the calendar, even though it contains the word "agenda".
@@ -59,9 +61,11 @@ _RULES = [
     # to one ("leave for my meeting", "reach before the meeting", "commute").
     # Those trip cues let it fall through to the travel_plan_trip rules below.
     (("meeting",), "meet_create_meeting",
-     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long")),
+     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long",
+      "invitation", "invite", "invited", "arrived")),
     (("meet",), "meet_create_meeting",
-     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long")),
+     ("leave", "commute", "reach", "navigate", "take me", "get there", "how long",
+      "invitation", "invite", "invited", "arrived")),
     (("create", "event"), "calendar_create_event"),
     (("add", "event"), "calendar_create_event"),
     (("new", "event"), "calendar_create_event"),
@@ -81,6 +85,41 @@ _RULES = [
     (("read", "email"), "gmail_search_messages"),
     (("any", "email"), "gmail_search_messages"),
     (("new", "email"), "gmail_search_messages"),
+    # Folder/category awareness -- all route to the same search tool; the
+    # actual Gmail query operator (is:starred, in:spam, category:*, ...) is
+    # built from the full message text in gmail_query.build_gmail_query.
+    (("starred",), "gmail_search_messages"),
+    (("important", "email"), "gmail_search_messages"),
+    (("important", "mail"), "gmail_search_messages"),
+    (("spam",), "gmail_search_messages"),
+    (("junk", "mail"), "gmail_search_messages"),
+    (("trash", "email"), "gmail_search_messages"),
+    (("deleted", "email"), "gmail_search_messages"),
+    (("sent", "email"), "gmail_search_messages"),
+    (("sent", "mail"), "gmail_search_messages"),
+    (("promotions",), "gmail_search_messages"),
+    (("social", "emails"), "gmail_search_messages"),
+    (("updates", "emails"), "gmail_search_messages"),
+    (("forums",), "gmail_search_messages"),
+    (("primary", "inbox"), "gmail_search_messages"),
+    # Action-based / semantic email categories (still all a search, with the
+    # concept term seeded into the Gmail query text).
+    (("invoice",), "gmail_search_messages"),
+    (("invoices",), "gmail_search_messages"),
+    (("approval",), "gmail_search_messages"),
+    (("approvals",), "gmail_search_messages"),
+    (("meeting", "invitation"), "gmail_search_messages"),
+    (("meeting", "invite"), "gmail_search_messages"),
+    (("meeting", "invited"), "gmail_search_messages"),
+    (("resume",), "gmail_search_messages"),
+    (("resumes",), "gmail_search_messages"),
+    (("purchase", "order"), "gmail_search_messages"),
+    (("contract",), "gmail_search_messages"),
+    (("travel", "confirmation"), "gmail_search_messages"),
+    (("otp",), "gmail_search_messages"),
+    (("receipt",), "gmail_search_messages"),
+    (("shipping",), "gmail_search_messages"),
+    (("job", "application"), "gmail_search_messages"),
     (("create", "contact"), "contacts_create_contact"),
     (("contact",), "contacts_search_contacts"),
     (("free", "slot"), "calendar_find_free_time"),

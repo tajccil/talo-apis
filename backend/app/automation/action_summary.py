@@ -146,7 +146,10 @@ def _calendar_event(payload: dict) -> str:
         f"Brilliant! I've added {_quote(payload.get('title'))} to your calendar",
         when,
         repeat,
-        f"with {guests}" if guests else "",
+        # "sent an invite to" (not just "with") -- a real invite email now
+        # goes out to each guest (see calendar_connector.py's sendUpdates),
+        # so the confirmation should say so plainly.
+        f"and sent an invite to {guests}" if guests else "",
     )
 
 
@@ -158,7 +161,7 @@ def _meeting(payload: dict, result: dict) -> str:
         f"Brilliant! I've set up your Google Meet {_quote(payload.get('title'))}",
         when,
         repeat,
-        f"with {guests}" if guests else "",
+        f"and sent an invite to {guests}" if guests else "",
     )
     link = result.get("meeting_url")
     return f"{text} Everyone invited has the link: {link}" if link else text

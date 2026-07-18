@@ -193,6 +193,10 @@ class OutlookCalendarConnector(MicrosoftConnector):
         {"name": "get_schedule", "mode": READ,
          "description": "Free/busy lookup for the signed-in organizer (or given schedules).",
          "params": {"start": "ISO8601", "end": "ISO8601", "timezone": "IANA", "schedules": "[email] (optional)"}},
+        {"name": "get_event", "mode": READ,
+         "description": "Fetch one Outlook event by id, including its live attendee list and "
+                        "each attendee's RSVP status (used to verify an invite went out).",
+         "params": {"event_id": "string"}},
     ]
 
     # Background knowledge sync. Uses /me/events/delta (series-master grain: one
@@ -236,6 +240,31 @@ class OutlookCalendarConnector(MicrosoftConnector):
             end = end or (now + timedelta(days=7)).isoformat()
         events = graph.list_events(account, start, end)
         return {"events": events, "count": len(events)}
+
+    def read_get_event(self, params: dict) -> dict:
+        """One Outlook event by id, with its live attendees + RSVP status.
+        Normalizes to the same ``{"email","response_status"}`` attendee shape as
+        Google's get_event so status_verification is provider-agnostic."""
+        event_id = params.get("event_id")
+        if not event_id:
+            raise IntegrationError("'event_id' is required.")
+        data = self._graph().get(
+            f"/me/events/{event_id}",
+            params={"$select": "id,subject,start,end,location,attendees,isCancelled"},
+        )
+        return {
+            "id": data.get("id"),
+            "summary": data.get("subject"),
+            "start": (data.get("start") or {}).get("dateTime"),
+            "end": (data.get("end") or {}).get("dateTime"),
+            "location": (data.get("location") or {}).get("displayName"),
+            "status": "cancelled" if data.get("isCancelled") else "confirmed",
+            "attendees": [
+                {"email": ((a.get("emailAddress") or {}).get("address") or "").lower(),
+                 "response_status": (a.get("status") or {}).get("response")}
+                for a in (data.get("attendees") or [])
+            ],
+        }
 
     def read_get_schedule(self, params: dict) -> dict:
         start = params.get("start") or params.get("time_min")

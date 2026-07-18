@@ -24,6 +24,8 @@ def category(tool: str | None) -> str:
         return "calendar_cancel"
     if tool.endswith("send_message") and ("mail" in tool or tool.startswith("gmail")):
         return "mail_send"
+    # Unreachable since Gmail's create_draft was removed (read-only rework) and
+    # Outlook never had one -- left in case a future mail provider adds drafts.
     if tool.endswith("create_draft"):
         return "mail_draft"
     if tool.endswith("send_channel_message") or tool.endswith("send_chat_message"):

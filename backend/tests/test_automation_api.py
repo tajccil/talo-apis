@@ -31,7 +31,17 @@ def test_interpret_asks_for_missing_meeting_details(client, app, make_user, auth
     assert {"start", "end", "attendees"} <= set(meeting["clarification"]["missing_fields"])
 
 
-def test_interpret_asks_for_missing_email_details(client, app, make_user, auth_headers):
+def test_interpret_suggests_send_email_with_no_clarification_since_gmail_is_read_only(
+    client, app, make_user, auth_headers,
+):
+    """The deterministic router still classifies "send an email" as
+    gmail_send_message (it's provider-agnostic -- see
+    collect_service._route_by_connection for where Outlook Mail's independently
+    derived twin actually gets chosen at execution time), but Gmail itself has
+    no send capability any more (read-only), so tool_registry.get_spec returns
+    None for it and /interpret correctly omits mode/connected/clarification
+    for this suggestion rather than fabricating them for a tool that can't
+    execute."""
     user = make_user()
     r = client.post(
         "/api/automation/interpret",
@@ -40,7 +50,8 @@ def test_interpret_asks_for_missing_email_details(client, app, make_user, auth_h
     )
     suggestions = r.get_json()["suggestions"]
     email = next(s for s in suggestions if s["tool"] == "gmail_send_message")
-    assert {"to", "subject", "body"} <= set(email["clarification"]["missing_fields"])
+    assert "clarification" not in email
+    assert "mode" not in email
 
 
 def test_interpret_suggests_weather_tool(client, app, make_user, auth_headers):
