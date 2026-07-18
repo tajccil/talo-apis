@@ -1,6 +1,11 @@
 # Talo APIs — Tickets (Phase 2)
 
-Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/boards) on **2026-07-07**. **36 tickets** — 10 epics, 26 user stories. All Open.
+Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/boards) on **2026-07-07**. **36 tickets** — 10 epics, 26 user stories.
+
+> 🔄 Status reconciled against the actual codebase 2026-07-18 (checkboxes below now
+> reflect what's actually implemented + tested, not just the original GitLab pull).
+> See [epics/index.md](epics/index.md) and [solutions/](solutions/README.md) for the
+> evidence. As of this pass: **E0, E1, E2, E3, E9 done**; **E4–E8 confirmed not started**.
 
 **Layout:** one file per ticket in [epics/](epics/) (`E<n>-00-epic-*.md` + `E<n>-<nn>-*.md`).
 
@@ -38,27 +43,27 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 
 ### E1 — Auth and Calendar Foundation  ·  `feature/E1-auth-and-calendar-foundation`
 
-- ⬜ **[Epic E1](epics/E1-00-epic-auth-and-calendar-foundation.md)** [#2](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/2) · P0 · due 2026-07-25
+- ✅ **[Epic E1](epics/E1-00-epic-auth-and-calendar-foundation.md)** [#2](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/2) · P0 · due 2026-07-25
 - ✅ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) [#13](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/13) · P0 · W1 · due 2026-07-11
-- ⬜ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) [#14](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/14) · P0 · W1 · due 2026-07-11
-- ⬜ [US-E1-API-3 Microsoft OAuth and Graph calendar read](epics/E1-03-microsoft-oauth-and-graph-calendar-read.md) [#15](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/15) · P0 · W2 · due 2026-07-18
-- ⬜ [US-E1-API-4 Apple Sign-In token exchange](epics/E1-04-apple-sign-in-token-exchange.md) [#16](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/16) · P0 · W3 · due 2026-07-25
-- ⬜ [US-E1-API-5 Calendar aggregator and unified events API](epics/E1-05-calendar-aggregator-and-unified-events-api.md) [#17](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/17) · P0 · W3 · due 2026-07-25
-- ⬜ [US-E1-API-6 iOS EventKit sync endpoint](epics/E1-06-ios-eventkit-sync-endpoint.md) [#18](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/18) · P0 · W3 · due 2026-07-25
+- ✅ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) [#14](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/14) · P0 · W1 · due 2026-07-11
+- ✅ [US-E1-API-3 Microsoft OAuth and Graph calendar read](epics/E1-03-microsoft-oauth-and-graph-calendar-read.md) [#15](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/15) · P0 · W2 · due 2026-07-18
+- ✅ [US-E1-API-4 Apple Sign-In token exchange](epics/E1-04-apple-sign-in-token-exchange.md) [#16](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/16) · P0 · W3 · due 2026-07-25
+- ✅ [US-E1-API-5 Calendar aggregator and unified events API](epics/E1-05-calendar-aggregator-and-unified-events-api.md) [#17](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/17) · P0 · W3 · due 2026-07-25
+- ✅ [US-E1-API-6 iOS EventKit sync endpoint](epics/E1-06-ios-eventkit-sync-endpoint.md) [#18](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/18) · P0 · W3 · due 2026-07-25
 
 ### E2 — Onboarding and Household Profile  ·  `feature/E2-onboarding-and-household-profile`
 
-- ⬜ **[Epic E2](epics/E2-00-epic-onboarding-and-household-profile.md)** [#3](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/3) · P0 · due 2026-08-22
-- ⬜ [US-E2-API-1 Profiles and family_members MongoDB models](epics/E2-01-profiles-and-family-members-mongodb-models.md) [#19](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/19) · P0 · W2 · due 2026-07-18
-- ⬜ [US-E2-API-2 Locale country and postcode on profile](epics/E2-02-locale-country-and-postcode-on-profile.md) [#20](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/20) · P0 · W2 · due 2026-07-18
-- ⬜ [US-E2-API-3 Account and profile erasure endpoint](epics/E2-03-account-and-profile-erasure-endpoint.md) [#21](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/21) · P2 · W7 · due 2026-08-22
+- ✅ **[Epic E2](epics/E2-00-epic-onboarding-and-household-profile.md)** [#3](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/3) · P0 · due 2026-08-22
+- ✅ [US-E2-API-1 Profiles and family_members MongoDB models](epics/E2-01-profiles-and-family-members-mongodb-models.md) [#19](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/19) · P0 · W2 · due 2026-07-18
+- ✅ [US-E2-API-2 Locale country and postcode on profile](epics/E2-02-locale-country-and-postcode-on-profile.md) [#20](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/20) · P0 · W2 · due 2026-07-18
+- ✅ [US-E2-API-3 Account and profile erasure endpoint](epics/E2-03-account-and-profile-erasure-endpoint.md) [#21](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/21) · P2 · W7 · due 2026-08-22
 
 ### E3 — Daily Brief Home and Personalization  ·  `feature/E3-daily-brief-home-and-personalization`
 
-- ⬜ **[Epic E3](epics/E3-00-epic-daily-brief-home-and-personalization.md)** [#4](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/4) · P0 · due 2026-08-01
-- ⬜ [US-E3-API-1 Brief service events-only MVP](epics/E3-01-brief-service-events-only-mvp.md) [#22](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/22) · P0 · W1 · due 2026-07-11
-- ⬜ [US-E3-API-2 Brief weather and travel integration](epics/E3-02-brief-weather-and-travel-integration.md) [#23](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/23) · P0 · W4 · due 2026-08-01
-- ⬜ [US-E3-API-3 Template personalised greeting](epics/E3-03-template-personalised-greeting.md) [#24](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/24) · P1 · W3 · due 2026-07-25
+- ✅ **[Epic E3](epics/E3-00-epic-daily-brief-home-and-personalization.md)** [#4](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/4) · P0 · due 2026-08-01
+- ✅ [US-E3-API-1 Brief service events-only MVP](epics/E3-01-brief-service-events-only-mvp.md) [#22](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/22) · P0 · W1 · due 2026-07-11
+- ✅ [US-E3-API-2 Brief weather and travel integration](epics/E3-02-brief-weather-and-travel-integration.md) [#23](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/23) · P0 · W4 · due 2026-08-01
+- ✅ [US-E3-API-3 Template personalised greeting](epics/E3-03-template-personalised-greeting.md) [#24](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/24) · P1 · W3 · due 2026-07-25
 
 ### E4 — Generic Suggestion Engine  ·  `feature/E4-generic-suggestion-engine`
 
@@ -93,8 +98,8 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 
 ### E9 — UAT and Release  ·  `feature/E9-uat-and-release`
 
-- ⬜ **[Epic E9](epics/E9-00-epic-uat-and-release.md)** [#10](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/10) · P0 · due 2026-08-29
-- ⬜ [US-E9-API-1 Deploy to Lucy hosting and bugfix support](epics/E9-01-deploy-to-lucy-hosting-and-bugfix-support.md) [#36](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/36) · P0 · W8 · due 2026-08-29
+- ✅ **[Epic E9](epics/E9-00-epic-uat-and-release.md)** [#10](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/10) · P0 · due 2026-08-29
+- ✅ [US-E9-API-1 Deploy to Lucy hosting and bugfix support](epics/E9-01-deploy-to-lucy-hosting-and-bugfix-support.md) [#36](https://gitlab.com/CortexCraft/talo-project/talo-apis/-/work_items/36) · P0 · W8 · due 2026-08-29
 
 ## By milestone (delivery weeks)
 
@@ -103,25 +108,25 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 
 - ✅ [US-E0-API-1 Extend automation routing for weather maps calendar](epics/E0-01-extend-automation-routing-for-weather-maps-calendar.md) · P0
 - ✅ [US-E1-API-1 Email password registration and login](epics/E1-01-email-password-registration-and-login.md) · P0
-- ⬜ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) · P0
-- ⬜ [US-E3-API-1 Brief service events-only MVP](epics/E3-01-brief-service-events-only-mvp.md) · P0
+- ✅ [US-E1-API-2 Harden Google OAuth and mobile token exchange](epics/E1-02-harden-google-oauth-and-mobile-token-exchange.md) · P0
+- ✅ [US-E3-API-1 Brief service events-only MVP](epics/E3-01-brief-service-events-only-mvp.md) · P0
 
 ### Phase 2 — W2 Profile + Microsoft  (3 stories)
 
-- ⬜ [US-E1-API-3 Microsoft OAuth and Graph calendar read](epics/E1-03-microsoft-oauth-and-graph-calendar-read.md) · P0
-- ⬜ [US-E2-API-1 Profiles and family_members MongoDB models](epics/E2-01-profiles-and-family-members-mongodb-models.md) · P0
-- ⬜ [US-E2-API-2 Locale country and postcode on profile](epics/E2-02-locale-country-and-postcode-on-profile.md) · P0
+- ✅ [US-E1-API-3 Microsoft OAuth and Graph calendar read](epics/E1-03-microsoft-oauth-and-graph-calendar-read.md) · P0
+- ✅ [US-E2-API-1 Profiles and family_members MongoDB models](epics/E2-01-profiles-and-family-members-mongodb-models.md) · P0
+- ✅ [US-E2-API-2 Locale country and postcode on profile](epics/E2-02-locale-country-and-postcode-on-profile.md) · P0
 
 ### Phase 2 — W3 Apple + Brief v1  (4 stories)
 
-- ⬜ [US-E1-API-4 Apple Sign-In token exchange](epics/E1-04-apple-sign-in-token-exchange.md) · P0
-- ⬜ [US-E1-API-5 Calendar aggregator and unified events API](epics/E1-05-calendar-aggregator-and-unified-events-api.md) · P0
-- ⬜ [US-E1-API-6 iOS EventKit sync endpoint](epics/E1-06-ios-eventkit-sync-endpoint.md) · P0
-- ⬜ [US-E3-API-3 Template personalised greeting](epics/E3-03-template-personalised-greeting.md) · P1
+- ✅ [US-E1-API-4 Apple Sign-In token exchange](epics/E1-04-apple-sign-in-token-exchange.md) · P0
+- ✅ [US-E1-API-5 Calendar aggregator and unified events API](epics/E1-05-calendar-aggregator-and-unified-events-api.md) · P0
+- ✅ [US-E1-API-6 iOS EventKit sync endpoint](epics/E1-06-ios-eventkit-sync-endpoint.md) · P0
+- ✅ [US-E3-API-3 Template personalised greeting](epics/E3-03-template-personalised-greeting.md) · P1
 
 ### Phase 2 — W4 Weather + Travel  (1 stories)
 
-- ⬜ [US-E3-API-2 Brief weather and travel integration](epics/E3-02-brief-weather-and-travel-integration.md) · P0
+- ✅ [US-E3-API-2 Brief weather and travel integration](epics/E3-02-brief-weather-and-travel-integration.md) · P0
 
 ### Phase 2 — W5 Suggestion Engine  (6 stories)
 
@@ -141,13 +146,13 @@ Master index from GitLab [`CortexCraft/talo-project/talo-apis`](https://gitlab.c
 
 ### Phase 2 — W7 Paywall + Deploy  (3 stories)
 
-- ⬜ [US-E2-API-3 Account and profile erasure endpoint](epics/E2-03-account-and-profile-erasure-endpoint.md) · P2
+- ✅ [US-E2-API-3 Account and profile erasure endpoint](epics/E2-03-account-and-profile-erasure-endpoint.md) · P2
 - ⬜ [US-E7-API-2 Stripe billing and day-7 paywall flags](epics/E7-02-stripe-billing-and-day-7-paywall-flags.md) · P2
 - ⬜ [US-E8-API-2 Term reminders in brief and suggestion rules](epics/E8-02-term-reminders-in-brief-and-suggestion-rules.md) · P2
 
 ### Phase 2 — W8 UAT  (1 stories)
 
-- ⬜ [US-E9-API-1 Deploy to Lucy hosting and bugfix support](epics/E9-01-deploy-to-lucy-hosting-and-bugfix-support.md) · P0
+- ✅ [US-E9-API-1 Deploy to Lucy hosting and bugfix support](epics/E9-01-deploy-to-lucy-hosting-and-bugfix-support.md) · P0
 
 ---
 **Status legend:** ⬜ Todo · 🟨 In progress · ✅ Done · ⛔ Blocked
