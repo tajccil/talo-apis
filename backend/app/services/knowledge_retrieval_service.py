@@ -26,28 +26,29 @@ from app.services.vector_search_service import vector_search_service
 
 log = logging.getLogger(__name__)
 
-# Words in the query that scope retrieval to one (or more) sources (hard
-# filter). Mail-word cues map to a LIST of both mail sources -- Gmail and
-# Outlook Mail -- so "what emails do I have" doesn't silently exclude every
-# Gmail-sourced item the way a single "outlook_mail" value used to.
-# vector_search_service._match() already turns a list value into a MatchAny
-# (OR) filter, so no other signature changes are needed for this.
+# Words in the query that scope retrieval to a KIND of source (hard filter).
+# Each cue maps to the matching sources ACROSS BOTH providers — "emails" must
+# match Gmail and Outlook alike, or a Gmail user asking about "emails" would get
+# nothing when the filter pinned it to Outlook only. (Resolved from the E3 merge:
+# the provider-neutral form covers calendar/tasks/contacts too, not just mail.)
+_MAIL = ["outlook_mail", "gmail"]
+_CAL = ["outlook_calendar", "calendar"]
+_TASKS = ["microsoft_todo", "tasks"]
+_CONTACTS = ["outlook_contacts", "contacts"]
 _SOURCE_CUES = {
-    "email": ["outlook_mail", "gmail"], "emails": ["outlook_mail", "gmail"],
-    "mail": ["outlook_mail", "gmail"], "inbox": ["outlook_mail", "gmail"],
-    "meeting": "outlook_calendar", "meetings": "outlook_calendar", "calendar": "outlook_calendar",
-    "event": "outlook_calendar", "events": "outlook_calendar",
-    "note": "onenote", "notes": "onenote", "onenote": "onenote",
-    "task": "microsoft_todo", "tasks": "microsoft_todo", "todo": "microsoft_todo",
-    "contact": "outlook_contacts", "contacts": "outlook_contacts",
+    "email": _MAIL, "emails": _MAIL, "mail": _MAIL, "mails": _MAIL, "inbox": _MAIL,
+    "meeting": _CAL, "meetings": _CAL, "calendar": _CAL, "event": _CAL, "events": _CAL,
+    "note": ["onenote"], "notes": ["onenote"], "onenote": ["onenote"],
+    "task": _TASKS, "tasks": _TASKS, "todo": _TASKS,
+    "contact": _CONTACTS, "contacts": _CONTACTS,
 }
 
 
-def _source_filter(query: str) -> str | list[str] | None:
+def _source_filter(query: str) -> list[str] | None:
     lowered = query.lower()
-    for cue, source in _SOURCE_CUES.items():
+    for cue, sources in _SOURCE_CUES.items():
         if re.search(rf"\b{re.escape(cue)}\b", lowered):
-            return source
+            return sources
     return None
 
 

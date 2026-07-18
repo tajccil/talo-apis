@@ -2692,6 +2692,144 @@ client can null-check to show or hide each card.
 | No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
 | Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
 
+### Full Daily Brief (Epic E3)
+
+| Method | Path | Auth | Query |
+|--------|------|------|-------|
+| GET | `/api/brief` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
+
+The complete, intelligent home-screen overview. It combines **calendar, tasks,
+reminders, read-only email, weather, travel, a personalised greeting, a natural-
+language summary, and data-driven suggestions** into one response. It supersedes
+`/api/brief/daily` (which remains for backward compatibility with the events-only
+MVP); new clients should use `/api/brief`.
+
+**Design guarantees**
+
+- **Always valid JSON, always 200 on success.** Every section is best-effort: a
+  missing provider, missing location, or an upstream error/timeout degrades *that
+  section* to an empty list / `null` — the endpoint never returns a partial body
+  or a 5xx because a third party is slow or down. Only auth (401) and a malformed
+  `date` (400) are non-200.
+- **Concurrent.** Independent sections (calendar, weather, tasks, email,
+  reminders) are fetched in parallel on a thread pool; travel runs once the
+  calendar result is in. A per-section wall-clock budget
+  (`BRIEF_SECTION_TIMEOUT_SECONDS`, default 6s) drops any section slower than the
+  budget rather than letting it block the whole brief.
+- **Cache discipline.** `weather` and `travel` reuse the per-user/day cache
+  (`BRIEF_CACHE_TTL_SECONDS`, default 900s). `calendar`, `tasks`, and unread
+  `importantEmails` are **never cached** — always fetched fresh.
+- **Read-only email.** The email section never sends, drafts, labels, or modifies
+  mail. It only summarises mail already synced into the knowledge base.
+- **Never hallucinates.** The greeting, summary, and suggestions are composed
+  deterministically from the data actually present — no LLM, no invented counts,
+  meetings, or travel times.
+
+**Response envelope** (keys always present, in this order):
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `date` | string | Target day, `YYYY-MM-DD`. |
+| `greeting` | string | Time-of-day + name + a data-driven context line (busy day / next meeting in N min / free afternoon). |
+| `weather` | object \| null | Current conditions (today only). |
+| `travel` | object \| null | Leave-by plan for the next located event (today only). |
+| `calendar` | array | Today's events, enriched + chronologically sorted (see below). |
+| `tasks` | array | To-do items across Google Tasks + Microsoft To Do, **overdue-first**. |
+| `reminders` | array | Time-bound commitments (missed / today / upcoming). |
+| `importantEmails` | array | Read-only digest of important recent mail, grouped. |
+| `summary` | string | One–two plain-English sentences describing the day. |
+| `suggestions` | array of string | Actionable, each backed by real data. |
+
+**Calendar item fields:** `id`, `title`, `start_time`, `end_time`, `all_day`
+(bool), `duration_minutes` (int \| null; null for all-day), `location`,
+`meeting_link` (first video link present, else null), `attendees` (array; empty
+when the provider didn't supply them — never fabricated), `priority`, `status`,
+`cancelled` (bool — cancelled events are flagged, not dropped), `recurring`
+(bool), `provider`.
+
+**Task item fields:** `id`, `title`, `due`, `status`, `completed` (bool),
+`overdue` (bool), `bucket` (`overdue`\|`today`\|`upcoming`\|`pending`\|`completed`),
+`provider`. Completed tasks are capped so the brief stays a brief.
+
+**Reminder item fields:** `label`, `due` (`YYYY-MM-DD`), `bucket`
+(`missed`\|`today`\|`upcoming`), `source`, `recurring` (bool),
+`knowledge_item_id`. Derived from extracted deadlines / action-item due dates
+(this product has no standalone reminder store — a "remind me" request is a short
+calendar event; see *Known limitations*).
+
+**Weather fields:** `location`, `temperature_c`, `feels_like_c`,
+`humidity_percent`, `condition`, `wind_kph`, `wind_direction`,
+`precipitation_chance_percent`, `uv_index`, `summary`. Fields the provider omits
+are `null`.
+
+**Travel fields:** `origin`, `destination`, `distance_km`, `duration_text`,
+`duration_seconds`, `traffic_aware`, `heavy_traffic`, `arrive_by`, `leave_by`,
+`buffer_minutes`, `weather`, `summary`, `suggestions`.
+
+**`importantEmails` grouping:** an array of
+`{group, label, count, emails[]}` for each non-empty group, in priority order:
+`meeting_invitations`, `approvals`, `invoices`, `high_priority`,
+`action_required`, `other_unread`. Only recent (7-day lookback), important mail
+appears — the whole inbox is never dumped — and each group is capped at 5. Each
+email: `{title, from, received_at, priority, unread, reason, knowledge_item_id}`.
+
+**Request**
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief
+# explicit day:
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief?date=2026-07-18"
+```
+
+**Response** `200` (today, fully populated)
+
+```json
+{
+  "date": "2026-07-18",
+  "greeting": "Good morning, Alex! “Board meeting” starts in 40 minutes.",
+  "weather": { "location": "Edinburgh", "temperature_c": 14, "condition": "Light rain", "precipitation_chance_percent": 70, "humidity_percent": 80, "wind_kph": 12, "uv_index": 2, "summary": "The weather of Edinburgh is 14°C and light rain (humidity 80%, 70% chance of rain)." },
+  "travel": { "destination": "HQ Tower", "distance_km": 12.4, "duration_text": "28 mins", "leave_by": "2026-07-18T08:30:00Z", "heavy_traffic": true, "summary": "I'd recommend leaving by 8:30 AM to arrive comfortably." },
+  "calendar": [
+    { "id": "abc123", "title": "Board meeting", "start_time": "2026-07-18T09:00:00Z", "end_time": "2026-07-18T10:00:00Z", "all_day": false, "duration_minutes": 60, "location": "HQ Tower", "meeting_link": null, "attendees": [], "priority": null, "status": "confirmed", "cancelled": false, "recurring": false, "provider": "google" }
+  ],
+  "tasks": [
+    { "id": "t1", "title": "Submit quarterly report", "due": "2026-07-15T00:00:00Z", "status": "needsAction", "completed": false, "overdue": true, "bucket": "overdue", "provider": "google" }
+  ],
+  "reminders": [
+    { "label": "Renew licence", "due": "2026-07-18", "bucket": "today", "source": "microsoft_todo", "recurring": false, "knowledge_item_id": "665f…" }
+  ],
+  "importantEmails": [
+    { "group": "approvals", "label": "Approval requests", "count": 1, "emails": [ { "title": "Please approve the budget", "from": "Finance", "received_at": "2026-07-17T16:00:00Z", "priority": "high", "unread": true, "reason": "Awaiting your approval", "knowledge_item_id": "665a…" } ] }
+  ],
+  "summary": "You have 1 meeting today, starting with Board meeting at 9:00 AM, 1 task overdue and 1 open task in total, and 1 email worth your attention. I'd recommend leaving by 8:30 AM to arrive comfortably.",
+  "suggestions": [
+    "Rain is likely today — keep an umbrella handy and allow extra travel time.",
+    "I'd recommend leaving by 8:30 AM to arrive comfortably.",
+    "Clear 1 overdue task first.",
+    "Review 1 important email in your inbox."
+  ]
+}
+```
+
+**Errors**
+
+| Situation | HTTP | Body |
+|-----------|------|------|
+| No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
+| Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
+
+**Known limitations**
+
+- **Reminders** are derived from extracted deadlines and action-item due dates on
+  synced knowledge (mail/notes/tasks); there is no standalone reminder entity in
+  the product. A user-created "remind me" is stored as a short calendar event and
+  therefore appears under `calendar`, not `reminders`.
+- **Email** (`importantEmails`) reflects mail already synced into the knowledge
+  base; it does not perform a live inbox fetch, so very-recently-arrived mail
+  appears once the background sync has ingested it.
+- **Calendar** enrichment surfaces `attendees` / `meeting_link` / `priority` only
+  when the underlying provider feed includes them; they are never fabricated.
+
 ---
 
 ## 18. Async Jobs API

@@ -9,8 +9,41 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from app.auth.session import login_required
 from app.brief.brief_service import get_daily_brief
+from app.brief.full_brief import get_full_brief
 
 brief_bp = Blueprint("brief", __name__, url_prefix="/api/brief")
+
+
+@brief_bp.get("")
+@login_required
+def full_brief():
+    """The full Daily Brief for the signed-in user (Epic E3).
+
+    An intelligent, whole-day overview combining calendar, tasks, reminders,
+    read-only email, weather, travel, a personalised greeting, a summary, and
+    data-driven suggestions. Optional ``?date=YYYY-MM-DD`` overrides "today";
+    weather/travel are populated for today only.
+
+    Every section is best-effort: a missing provider, missing location, or an
+    upstream failure degrades that section to empty/null — the endpoint always
+    returns 200 with a complete, valid JSON envelope (never a partial body or a
+    5xx because a third party is down). A malformed ``date`` returns 400.
+    """
+    try:
+        brief = get_full_brief(
+            g.current_user,
+            date=request.args.get("date"),
+            tz_name=current_app.config.get("DEFAULT_TIMEZONE"),
+            cache_ttl_seconds=current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900),
+            section_timeout=current_app.config.get("BRIEF_SECTION_TIMEOUT_SECONDS", 6.0),
+            parallel=current_app.config.get("BRIEF_PARALLEL_ENABLED", True),
+        )
+    except ValueError:
+        return jsonify({
+            "error": "bad_request",
+            "message": "'date' must be an ISO date (YYYY-MM-DD).",
+        }), 400
+    return jsonify(brief), 200
 
 
 @brief_bp.get("/daily")

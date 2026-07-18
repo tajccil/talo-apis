@@ -63,7 +63,8 @@ _TAG_DESCRIPTIONS = {
     "audit": "Read-only audit trail, scoped to the signed-in user.",
     "auth": "Registration, sign-in, and OAuth sign-in flows.",
     "automation": "Workflow interpretation, approval, and execution.",
-    "brief": "The Daily Brief home-screen feed (today's events, plus placeholders).",
+    "brief": "The Daily Brief home-screen feed: calendar, tasks, reminders, read-only "
+             "email, weather, travel, greeting, summary, and suggestions.",
     "calendar": "Unified calendar across Google, Microsoft, and iOS.",
     "chat": "Conversations, messages, and attachments.",
     "connections": "Connect and revoke third-party accounts.",
@@ -349,6 +350,24 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "parameters": [
             _q("start", {"type": "string", "format": "date-time"}, "ISO 8601. Defaults to now."),
             _q("end", {"type": "string", "format": "date-time"}, "ISO 8601. Defaults to now + 7 days."),
+        ],
+    },
+    # --- daily brief (Epic E3) ---
+    ("/api/brief", "get"): {
+        "description": "Full Daily Brief: greeting, calendar, tasks, reminders, read-only "
+                       "important email, weather, travel, a summary, and suggestions. Every "
+                       "section degrades gracefully; always 200 with a complete JSON envelope.",
+        "parameters": [
+            _q("date", {"type": "string", "format": "date"},
+               "Target day (`YYYY-MM-DD`). Defaults to today in the user's timezone. "
+               "Weather/travel are populated for today only."),
+        ],
+    },
+    ("/api/brief/daily", "get"): {
+        "description": "Events-only brief (US-E3-API-1) plus weather/travel/greeting for today.",
+        "parameters": [
+            _q("date", {"type": "string", "format": "date"},
+               "Target day (`YYYY-MM-DD`). Defaults to today in the user's timezone."),
         ],
     },
     ("/api/calendar/ios-sync", "post"): {

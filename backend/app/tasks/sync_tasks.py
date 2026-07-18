@@ -19,6 +19,7 @@ import logging
 from datetime import timedelta, timezone
 
 from flask import current_app
+from mongoengine import Q
 
 from app.integrations.sync import delta_driver, discovery
 from app.models.connected_account import CONNECTION_ACTIVE, ConnectedAccount
@@ -59,8 +60,12 @@ def enrich_batch(user_id: str, limit: int = 50) -> int:
 
 def _enrich_batch_core(user_id: str, limit: int = 50) -> int:
     config = current_app.config
+    # Pick up anything not fully processed: never-enriched items AND items that
+    # were enriched but not embedded (e.g. embedding hit a transient 429), so a
+    # transient failure doesn't permanently leave an item out of semantic search.
     pending = (
-        KnowledgeItem.objects(user_id=user_id, enriched=False, is_deleted=False)
+        KnowledgeItem.objects(user_id=user_id, is_deleted=False)
+        .filter(Q(enriched=False) | Q(embedded=False))
         .order_by("-item_timestamp")
         .limit(limit)
     )
