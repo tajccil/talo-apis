@@ -124,14 +124,30 @@ _CAPABILITY_PHRASES = (
     "how does this work", "can you help", "your capabilities",
 )
 
+# A bare "no"/"ok"/"never mind" with nothing pending isn't a real question for
+# the LLM offtopic fallback to answer -- it's just the user closing out the
+# exchange. Caught here, deterministically, so it never reaches that uncertain
+# free-form call (see collect_service._detect_tool's caller: `kind ==
+# "offtopic"` is the only kind that goes on to try chat_reply/context_reply).
+_ACKNOWLEDGMENT_WORDS = {
+    "no", "nah", "nope", "naa", "ok", "okay", "kk", "alright", "fine",
+    "nvm", "yes", "yeah", "yep", "sure",
+}
+_ACKNOWLEDGMENT_PHRASES = (
+    "never mind", "nevermind", "not now", "no thanks", "no thank you",
+    "thats all", "that's all", "thats fine", "that's fine", "its fine", "it's fine",
+)
+
 
 def reply(message: str) -> dict:
     """Classify a message that matched no tool and return a friendly reply.
 
-    Always returns ``{"kind": <str>, "message": <str>}``. ``kind`` is one of
-    ``greeting``/``thanks``/``farewell``/``howareyou``/``capabilities`` for small
-    talk, or ``offtopic`` for anything else — the caller can use it to decide
-    styling, but every branch yields a warm, human reply.
+    Always returns ``{"kind": <str>, "message": <str | None>}``. ``kind`` is one
+    of ``greeting``/``thanks``/``farewell``/``howareyou``/``capabilities`` for
+    small talk, ``acknowledgment`` for a bare "no"/"ok"/"never mind" with
+    nothing left to do (``message`` is ``None`` here — deliberately left for
+    the caller to fill in from config, e.g. ``CHAT_ACKNOWLEDGMENT_REPLY``,
+    rather than hard-coded in this module), or ``offtopic`` for anything else.
     """
     normalised = re.sub(r"[^a-z0-9\s']", " ", (message or "").lower())
     normalised = re.sub(r"\s+", " ", normalised).strip()
@@ -158,4 +174,9 @@ def reply(message: str) -> dict:
         return {"kind": "tired", "message": _TIRED_REPLY}
     if has_phrase(_FORGOT_PHRASES):
         return {"kind": "forgot", "message": _FORGOT_REPLY}
+    # A bare acknowledgment (every token is one of these words, or an exact
+    # phrase like "never mind") -- not "no, I want to add an event", which has
+    # real content beyond the acknowledgment and must still fall through.
+    if tokens and (tokens <= _ACKNOWLEDGMENT_WORDS or has_phrase(_ACKNOWLEDGMENT_PHRASES)):
+        return {"kind": "acknowledgment", "message": None}
     return {"kind": "offtopic", "message": _OFFTOPIC_REPLY}

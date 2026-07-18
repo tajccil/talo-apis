@@ -1171,6 +1171,12 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             # (attachment_query_target, keyword/content-cue gated) above; broader
             # relevance-gated retrieval of past attachments is a later phase.
             chat = smalltalk.reply(message)
+            if chat["kind"] == "acknowledgment":
+                # A bare "no"/"ok"/"never mind" with nothing pending -- close the
+                # loop deterministically rather than spending an uncertain LLM
+                # call on it. Text is config-driven (see CHAT_ACKNOWLEDGMENT_REPLY
+                # in config.py), never hard-coded here.
+                chat = {**chat, "message": config.get("CHAT_ACKNOWLEDGMENT_REPLY")}
             if chat["kind"] == "offtopic" and chat_reply.is_enabled(config):
                 # Give the model a real, memory-aware shot at this before the
                 # static refusal — the ONE call site where long-term memory /

@@ -133,6 +133,13 @@ class Config:
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")
+    # A bare acknowledgment ("no", "ok", "never mind") with nothing pending gets
+    # this closing line straight away, instead of running the free-form,
+    # LLM-backed context_reply path for it (see smalltalk.py / collect_service.py).
+    CHAT_ACKNOWLEDGMENT_REPLY = os.getenv(
+        "CHAT_ACKNOWLEDGMENT_REPLY",
+        "No worries! Feel free to ask if there's anything else I can help with.",
+    )
 
     # --- Daily Brief (US-E3-API-2) ---
     # Per-user/day cache TTL for the brief's weather + travel lookups, so a second
