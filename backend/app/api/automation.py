@@ -318,7 +318,10 @@ def orchestrate():
     if len(items) <= 1:
         return jsonify({"single_task": True})
 
-    tasks = task_planner.build_tasks(user, config, items, history=history_text)
+    # Reuse the provider already established in this conversation so multi-task
+    # runs don't re-ask "Google or Microsoft?" (see collect_service memory).
+    preferred = collect_service._recall_provider(conversation_id)
+    tasks = task_planner.build_tasks(user, config, items, history=history_text, preferred=preferred)
     dependency_rules.infer_dependencies(tasks)
     run = orch_engine.create_run(user, message, conversation_id, tasks)
     run = orch_engine.advance(user, config, run)

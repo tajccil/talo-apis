@@ -133,19 +133,43 @@ def _provider_cue(message: str) -> str | None:
     return None
 
 
-def _route_by_connection(user, tool: str | None, message: str):
+def _recall_provider(conversation_id) -> str | None:
+    """The provider (google|microsoft) already established in this conversation,
+    or ``None``. Read-only; never raises."""
+    if not conversation_id:
+        return None
+    try:
+        conv = Conversation.objects(id=conversation_id).only("preferred_provider").first()
+        return conv.preferred_provider if conv else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remember_provider(conversation_id, provider) -> None:
+    """Persist the provider the user chose/used so we never re-ask this
+    conversation. Only single providers are remembered ("both" is not a
+    preference). Best-effort; never raises."""
+    if not conversation_id or provider not in ("google", "microsoft"):
+        return
+    try:
+        Conversation.objects(id=conversation_id).update_one(set__preferred_provider=provider)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _route_by_connection(user, tool: str | None, message: str, preferred: str | None = None):
     """Point a provider-neutral tool at the connected provider.
 
     Returns ``(tool, ask_provider, provider)``. ``provider`` is
     ``"google"``/``"microsoft"``/``"both"``/``None`` -- the caller uses it to
     run a read twin against both connectors when it's ``"both"``. ``ask_provider``
-    is True only for a WRITE twin with both providers connected and no cue --
-    running a send/create against both would duplicate a real action, so a
-    single explicit choice is required there. A READ twin with no cue instead
-    defaults straight to ``"both"`` (checking is free to run against both and
-    label the source; nothing is duplicated) -- the user never has to pick just
-    to see their calendar/mail. Unpaired tools (maps, weather, OneNote, Teams)
-    pass through unchanged.
+    is True only for a WRITE twin with both providers connected and no cue AND no
+    remembered ``preferred`` provider -- running a send/create against both would
+    duplicate a real action, so a single choice is required there, BUT once the
+    conversation has an established provider we reuse it instead of re-asking. A
+    READ twin with no cue defaults to the remembered provider, else ``"both"``
+    (checking is free; nothing is duplicated). Unpaired tools (maps, weather,
+    OneNote, Teams) pass through unchanged.
     """
     entry = _TWIN_BY_TOOL.get(tool)
     if not entry:
@@ -156,7 +180,9 @@ def _route_by_connection(user, tool: str | None, message: str):
     ms_ok = pp.has_service(user, entry["microsoft_service"])
 
     if google_ok and ms_ok:
-        cue = _provider_cue(message)
+        # An explicit cue in THIS message always wins; otherwise fall back to the
+        # provider already established in the conversation.
+        cue = _provider_cue(message) or preferred
         if cue == "microsoft":
             return ms_tool, False, "microsoft"
         if cue == "google":
@@ -235,15 +261,17 @@ def detect_tool_for_text(config, text: str, history: str | None = None) -> str |
     return _detect_tool(config, text, history=history)
 
 
-def route_tool_for_provider(user, tool: str | None, text: str):
+def route_tool_for_provider(user, tool: str | None, text: str, preferred: str | None = None):
     """Public wrapper around ``_route_by_connection`` for the orchestrator.
 
     Keeps the orchestrator's original ``(tool, ask_provider)`` shape -- it has
     no "both" merge/resume support (that's chat-only, see the ``clarify_provider``
     handling in ``_collect_impl``), so a "both" cue is treated as ambiguous here,
-    exactly as it was before "both" existed: unresolved -> ask.
+    exactly as it was before "both" existed: unresolved -> ask. ``preferred`` is
+    the conversation's established provider (if any) so a task doesn't re-ask when
+    the user already picked one.
     """
-    tool, ask_provider, provider = _route_by_connection(user, tool, text)
+    tool, ask_provider, provider = _route_by_connection(user, tool, text, preferred=preferred)
     return tool, ask_provider or provider == "both"
 
 
@@ -1001,6 +1029,9 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 tool = base_tool
             elif entry:
                 tool = entry["microsoft"] if cue == "microsoft" else entry["google"]
+                # The user just picked a provider — remember it for the rest of
+                # this conversation so we never ask again.
+                _remember_provider(conversation_id, cue)
             else:
                 tool = base_tool
             message = original_message
@@ -1084,7 +1115,9 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 # `else:` branch below (route by connection, resolve schema,
                 # seed collected) instead of continuing the stale schema.
                 switch_tool = _fallback_tool_for_unconnected_tasks(user, switch_tool, message)
-                switch_tool, switch_ask_provider, switch_provider = _route_by_connection(user, switch_tool, message)
+                switch_tool, switch_ask_provider, switch_provider = _route_by_connection(
+                    user, switch_tool, message, preferred=_recall_provider(conversation_id))
+                _remember_provider(conversation_id, switch_provider)
                 if switch_provider == "both":
                     switch_spec = tool_registry.get_spec(switch_tool)
                     if switch_spec and switch_spec.mode == "read":
@@ -1129,7 +1162,10 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                         "referenced_attachment": referenced, **kdebug}
             tool = None
         tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
-        tool, ask_provider, provider = _route_by_connection(user, tool, message)
+        tool, ask_provider, provider = _route_by_connection(
+            user, tool, message, preferred=_recall_provider(conversation_id))
+        # Remember a concrete provider choice so this conversation never re-asks.
+        _remember_provider(conversation_id, provider)
         if provider == "both":
             spec_check = tool_registry.get_spec(tool)
             if spec_check and spec_check.mode == "read":

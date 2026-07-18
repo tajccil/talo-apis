@@ -48,7 +48,8 @@ def _new_task(summary: str, **kwargs) -> dict:
     return base
 
 
-def build_tasks(user, config, items: list[dict], history: str | None = None) -> list[dict]:
+def build_tasks(user, config, items: list[dict], history: str | None = None,
+                preferred: str | None = None) -> list[dict]:
     """One task dict per analyzer item. Never raises — an item that can't be
     routed becomes a task that's already ``status: "failed"`` with a clear
     ``error``, so it shows up in the summary instead of derailing the plan.
@@ -69,7 +70,7 @@ def build_tasks(user, config, items: list[dict], history: str | None = None) -> 
             tasks.append(_new_task(summary, intent="knowledge_query", tool="knowledge_query"))
             continue
 
-        tool, _ask_provider = collect_service.route_tool_for_provider(user, tool, summary)
+        tool, _ask_provider = collect_service.route_tool_for_provider(user, tool, summary, preferred=preferred)
         schema = intent_schemas.for_tool(tool) if tool else None
 
         if schema is None:

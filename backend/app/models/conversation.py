@@ -20,6 +20,10 @@ class Conversation(Document):
 
     user_id = StringField(required=True)
     title = StringField(max_length=200)
+    # The provider (google|microsoft) the user has used/chosen in THIS
+    # conversation. Once set, provider-neutral routing reuses it instead of
+    # re-asking "Google or Microsoft?" every time (see collect_service).
+    preferred_provider = StringField(choices=("google", "microsoft"))
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 
