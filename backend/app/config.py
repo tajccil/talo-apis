@@ -146,6 +146,16 @@ class Config:
     # brief load doesn't re-pay the Weather/Routes round trip (NFR: brief <800ms
     # P95). 15 min balances the latency win against weather going stale over a day.
     BRIEF_CACHE_TTL_SECONDS = int(os.getenv("BRIEF_CACHE_TTL_SECONDS", "900"))
+    # The full Daily Brief (GET /api/brief) fans its sections out concurrently
+    # (calendar, weather, tasks, email, travel, reminders). This is the hard
+    # per-section wall-clock budget: a provider slower than this is dropped from
+    # the brief (that section degrades to empty/null) rather than blocking the
+    # whole response. Keeps the brief responsive when one upstream is degraded.
+    BRIEF_SECTION_TIMEOUT_SECONDS = float(os.getenv("BRIEF_SECTION_TIMEOUT_SECONDS", "6"))
+    # Fan sections out on a thread pool (default). Set false to run them
+    # sequentially — an escape hatch for constrained/debug environments; results
+    # are identical either way.
+    BRIEF_PARALLEL_ENABLED = _bool("BRIEF_PARALLEL_ENABLED", True)
 
     # --- Long-term memory + cross-conversation semantic retrieval ---
     # Self-hosted Qdrant (this app's MongoDB is plain self-hosted, not Atlas, so
