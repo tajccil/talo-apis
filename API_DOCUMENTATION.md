@@ -3,6 +3,11 @@
 A complete reference for every REST endpoint, written for a frontend developer
 connecting a React (or any JS/TS) app to this Flask backend.
 
+> **Testing this API by hand?** See
+> [`docs/SWAGGER_TESTING_GUIDE.md`](docs/SWAGGER_TESTING_GUIDE.md) — how to open
+> the interactive Swagger UI, get a bearer token, and exercise any endpoint
+> (worked example: the account erasure endpoint).
+
 ---
 
 ## Table of Contents
@@ -3201,10 +3206,30 @@ exact body `{"error": "Password verification failed."}` and **nothing is deleted
 > follow-up story should add an email/OAuth-based verification path for those accounts.
 
 **Hard delete.** On success it hard-deletes **every** document owned by the user across
-a data-driven collection list — currently:
+a data-driven collection list, and removes any file it stored on disk. Every
+user-generated personal record is covered — currently:
 
 | Collection | Model | Notes |
 |---|---|---|
+| `conversation_embeddings` | `ConversationEmbedding` | Mongo bookkeeping row for a conversation's vector (the vector itself is purged from Qdrant separately, below). |
+| `chat_attachments` | `ChatAttachment` | The Mongo row **and** the uploaded file on disk (best-effort `os.remove`; an already-missing file is not an error). |
+| `chat_messages` | `ChatMessage` | Every message in every conversation. |
+| `conversation_summaries` | `ConversationSummary` | Rolling per-conversation summary used for semantic retrieval. |
+| `conversations` | `Conversation` | The conversation shell itself. |
+| `orchestration_runs` | `OrchestrationRun` | Multi-task orchestrator run state (the user's original message + decomposed tasks). |
+| `async_jobs` | `AsyncJob` | Queued/completed background chat/collect/orchestrate jobs (request payload + result). |
+| `user_memories` | `UserMemory` | Long-term extracted personal facts ("prefers TypeScript", etc.). |
+| `user_locations` | `UserLocation` | The latest known device location fix. |
+| `automation_workflows` | `AutomationWorkflow` | Saved automations (name, natural-language goal, trigger/action config). |
+| `ios_synced_events` | `IosSyncedEvent` | Device calendar events pushed up from iOS EventKit. |
+| `audit_logs` | `AuditLog` | Per-action connector audit trail (already redacted, but still user-scoped — erased for completeness). |
+| `brief_cache` | `BriefCache` | Cached Daily Brief weather/travel lookups. |
+| `knowledge_items` | `KnowledgeItem` | Synced mail/calendar/contacts/tasks/notes knowledge base entries. |
+| `sync_states` | `SyncState` | Per-source incremental-sync cursor state. |
+| `persons` | `Person` | Cross-app knowledge graph: people entities. |
+| `projects` | `Project` | Cross-app knowledge graph: project entities. |
+| `organisations` | `Organisation` | Cross-app knowledge graph: organisation entities. |
+| `entity_links` | `EntityLink` | Cross-app knowledge graph: edges between the above. |
 | `profiles` | `Profile` | The household profile. |
 | `family_members` | `FamilyMember` | **All** members, including soft-deleted ones and children's records (with `date_of_birth`) — full severity, no soft-retention. |
 | `suggestions` | `Suggestion` (US-E4-API-1) | Skipped gracefully while the model does not exist. |
@@ -3213,11 +3238,32 @@ a data-driven collection list — currently:
 The cascade is generic: each entry is a `(Model, owner-field)` pair, so future
 user-owned collections join by adding one line — no route change. Collections whose
 model is not present in the codebase are **skipped silently**; their absence never
-fails the endpoint.
+fails the endpoint. Collections are erased in dependent-before-parent order (e.g. a
+conversation's messages/summary/embedding before the conversation shell itself) —
+belt-and-braces given Mongo enforces no foreign keys of its own.
+
+**Vector storage.** The user's Qdrant vectors (both conversation-memory and
+knowledge-base points) are purged via `vector_search_service.delete_user()` — the
+Mongo bookkeeping rows above (`conversation_embeddings`, `knowledge_items`) only
+remove the *pointer*, not the vector itself, so both steps run.
+
+**Transaction safety.** This deployment runs MongoDB standalone (no replica set), so
+multi-document ACID transactions are not available. Each collection above is erased
+independently and **best-effort**: a failure deleting one collection is logged (with
+no PII — collection name and row count only) and does not abort the rest, so a
+transient failure in one collection never blocks erasure of any other. The endpoint
+is safe to call more than once — every collection is already empty on a second call,
+so it simply records zero counts.
 
 **Children's data (CAT 12).** `FamilyMember` records may contain a child's
 `date_of_birth`. These are **permanently deleted** — never soft-deleted or retained —
 as this endpoint represents a CAT 12 compliant erasure request.
+
+**Intentionally preserved.** `ConnectedAccount` (OAuth connection records, including
+encrypted refresh tokens) and the `User` login record itself are **not** erased by
+this endpoint — see "User record retained" below. No Google/Microsoft token revocation
+is performed here either; that belongs to the separate `/api/connections` disconnect
+flow.
 
 **Audit record.** Exactly **one** non-personal audit record is written to the separate
 `erasure_audits` collection after deletion. It contains **no PII**: the user is
@@ -3229,10 +3275,16 @@ never stored.
 {
   "event": "account_erased",
   "hashed_user_id": "9f4c…(sha256 hex)…",
-  "deleted_counts": { "profiles": 1, "family_members": 3 },
+  "deleted_counts": {
+    "conversations": 4, "chat_messages": 37, "chat_attachments": 2,
+    "user_memories": 5, "profiles": 1, "family_members": 3
+  },
   "erased_at": "2026-07-17T12:00:00+00:00"
 }
 ```
+
+(abbreviated — every collection in the table above appears as a key, including any
+that deleted zero rows.)
 
 **Session invalidation (implemented).** After a successful erasure, **all active
 sessions are invalidated**. The app uses stateless JWTs whose payload carries a

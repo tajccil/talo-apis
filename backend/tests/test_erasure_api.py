@@ -10,13 +10,32 @@ breaks the endpoint.
 """
 from __future__ import annotations
 
+import os
+import types
+
 import pytest
 
 from app.auth.password_service import hash_password
 from app.auth.session import issue_session_token
+from app.integrations.core import crypto
+from app.models.async_job import AsyncJob
+from app.models.audit_log import AuditLog
+from app.models.automation_workflow import AutomationWorkflow
+from app.models.brief_cache import CACHE_WEATHER, BriefCache, cache_set
+from app.models.chat_attachment import ChatAttachment
+from app.models.chat_message import ROLE_USER, ChatMessage
+from app.models.connected_account import ConnectedAccount
+from app.models.conversation import Conversation
+from app.models.conversation_embedding import ConversationEmbedding
+from app.models.conversation_summary import ConversationSummary
 from app.models.erasure_audit import ErasureAudit
 from app.models.family_member import FamilyMember
+from app.models.ios_synced_event import IosSyncedEvent
+from app.models.orchestration_run import OrchestrationRun
 from app.models.profile import Profile
+from app.models.user import User
+from app.models.user_location import UserLocation
+from app.models.user_memory import UserMemory
 
 PASSWORD = "correct-horse-battery"
 
@@ -186,3 +205,190 @@ def test_erasure_is_idempotent(client, user, auth_headers):
     r = _erase(client, fresh)
     assert r.status_code == 200
     assert ErasureAudit.objects().count() == 2
+
+
+# --- extended cascade (chat/memory/location/attachments/automation records) ---
+#
+# Discovered by auditing every model with a user-ownership field: beyond the
+# household (Profile/FamilyMember) and knowledge-graph collections already
+# covered above, chat history, memory, location, uploaded files, and several
+# automation/operational collections (OrchestrationRun, AsyncJob,
+# AutomationWorkflow, IosSyncedEvent, AuditLog, BriefCache) all carry
+# user-generated content and must be erased too. ConnectedAccount is the one
+# owned collection that must NOT be erased (see
+# test_erasure_preserves_connected_account_and_user below).
+
+
+def _seed_full_footprint(user, tmp_path):
+    """Seed one row in every additionally-erased collection, plus a real
+    on-disk file for the attachment so its removal is a genuine assertion
+    (not just a vanished DB row). Returns the ids/paths tests assert against.
+    """
+    uid = str(user.id)
+
+    convo = Conversation(user_id=uid, title="Trip planning").save()
+    ChatMessage(conversation_id=str(convo.id), user_id=uid, role=ROLE_USER,
+                text="Book a flight to Rome").save()
+    ConversationSummary(conversation_id=str(convo.id), user_id=uid,
+                         summary="Discussed a trip to Rome").save()
+    ConversationEmbedding(conversation_id=str(convo.id), user_id=uid, qdrant_point_id="pt-1",
+                          embedding_model="text-embedding", dimension=768).save()
+
+    file_path = tmp_path / "itinerary.pdf"
+    file_path.write_bytes(b"%PDF-1.4 fake")
+    ChatAttachment(user_id=uid, conversation_id=str(convo.id), filename="itinerary.pdf",
+                   file_path=str(file_path), content_type="application/pdf").save()
+
+    UserMemory(user_id=uid, category="preference", content="Prefers window seats").save()
+    UserLocation(user_id=uid, lat=51.5, lng=-0.12).save()
+
+    OrchestrationRun(user_id=uid, conversation_id=str(convo.id),
+                      message="Book the flight and hotel").save()
+    AsyncJob(user_id=uid, conversation_id=str(convo.id),
+             request={"message": "Book the flight"}).save()
+    AutomationWorkflow(user_id=uid, name="Weekly digest",
+                       natural_language_goal="Email me a summary every Monday").save()
+    IosSyncedEvent(user_id=uid, title="Dentist",
+                   start_time="2026-08-01T09:00:00", end_time="2026-08-01T09:30:00").save()
+    AuditLog(user_id=uid, action_name="calendar_create_event", connector="calendar",
+             request_summary="Created an event").save()
+    # BriefCache is written via its own cache_set() helper (an atomic
+    # upsert), not Document.save() directly -- mirrors how the rest of the
+    # codebase writes this collection (see app/brief/brief_service.py).
+    cache_set(uid, CACHE_WEATHER, "2026-08-01:51.5,-0.12", {"temp": 20}, 900)
+
+    return {"conversation_id": str(convo.id), "attachment_path": str(file_path)}
+
+
+def test_erasure_deletes_chat_history(client, user, auth_headers, tmp_path):
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    uid = str(user.id)
+    assert Conversation.objects(user_id=uid).count() == 1
+    assert ChatMessage.objects(user_id=uid).count() == 1
+    assert ConversationSummary.objects(user_id=uid).count() == 1
+
+    assert _erase(client, headers).status_code == 200
+    assert Conversation.objects(user_id=uid).count() == 0
+    assert ChatMessage.objects(user_id=uid).count() == 0
+    assert ConversationSummary.objects(user_id=uid).count() == 0
+
+
+def test_erasure_deletes_attachments_and_their_files(client, user, auth_headers, tmp_path):
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    seeded = _seed_full_footprint(user, tmp_path)
+    assert ChatAttachment.objects(user_id=str(user.id)).count() == 1
+    assert os.path.exists(seeded["attachment_path"])
+
+    assert _erase(client, headers).status_code == 200
+    assert ChatAttachment.objects(user_id=str(user.id)).count() == 0
+    assert not os.path.exists(seeded["attachment_path"])
+
+
+def test_erasure_deletes_memories(client, user, auth_headers, tmp_path):
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    assert UserMemory.objects(user_id=str(user.id)).count() == 1
+
+    assert _erase(client, headers).status_code == 200
+    assert UserMemory.objects(user_id=str(user.id)).count() == 0
+
+
+def test_erasure_deletes_location(client, user, auth_headers, tmp_path):
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    assert UserLocation.objects(user_id=str(user.id)).count() == 1
+
+    assert _erase(client, headers).status_code == 200
+    assert UserLocation.objects(user_id=str(user.id)).count() == 0
+
+
+def test_erasure_deletes_conversation_embeddings_and_purges_vectors(
+    client, user, auth_headers, tmp_path, monkeypatch,
+):
+    """The Mongo bookkeeping row AND the live Qdrant purge call are both exercised."""
+    calls = []
+    monkeypatch.setattr(
+        "app.services.erasure_service.vector_search_service",
+        types.SimpleNamespace(delete_user=lambda uid: calls.append(uid)),
+    )
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    assert ConversationEmbedding.objects(user_id=str(user.id)).count() == 1
+
+    assert _erase(client, headers).status_code == 200
+    assert ConversationEmbedding.objects(user_id=str(user.id)).count() == 0
+    assert calls == [str(user.id)]
+
+
+def test_erasure_deletes_automation_records(client, user, auth_headers, tmp_path):
+    """Every other user-owned collection discovered during implementation
+    (orchestrator runs, async jobs, saved automations, iOS-synced events, the
+    connector audit trail, and the brief's cache) also carries user-generated
+    content and must be erased."""
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    uid = str(user.id)
+    assert OrchestrationRun.objects(user_id=uid).count() == 1
+    assert AsyncJob.objects(user_id=uid).count() == 1
+    assert AutomationWorkflow.objects(user_id=uid).count() == 1
+    assert IosSyncedEvent.objects(user_id=uid).count() == 1
+    assert AuditLog.objects(user_id=uid).count() == 1
+    assert BriefCache.objects(user_id=uid).count() == 1
+
+    assert _erase(client, headers).status_code == 200
+    assert OrchestrationRun.objects(user_id=uid).count() == 0
+    assert AsyncJob.objects(user_id=uid).count() == 0
+    assert AutomationWorkflow.objects(user_id=uid).count() == 0
+    assert IosSyncedEvent.objects(user_id=uid).count() == 0
+    assert AuditLog.objects(user_id=uid).count() == 0
+    assert BriefCache.objects(user_id=uid).count() == 0
+
+
+def test_erasure_preserves_connected_account_and_user(
+    client, user, auth_headers, connect_account, tmp_path,
+):
+    """ConnectedAccount (and its encrypted OAuth refresh token) and the User
+    document itself must survive erasure -- deliberately out of scope for this
+    endpoint; no Google/Microsoft revocation happens here either."""
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+    account = connect_account(user, scopes=["calendar"], refresh_token="my-refresh-token")
+    stored_token = account.encrypted_refresh_token
+
+    assert _erase(client, headers).status_code == 200
+
+    assert User.objects(id=user.id).count() == 1
+    remaining = ConnectedAccount.objects(user_id=str(user.id)).first()
+    assert remaining is not None
+    assert remaining.encrypted_refresh_token == stored_token
+    assert crypto.decrypt(remaining.encrypted_refresh_token) == "my-refresh-token"
+
+
+def test_erasure_full_footprint_is_idempotent(client, user, auth_headers, tmp_path):
+    """Calling erasure twice with the full extended footprint seeded is still
+    safe: 200 both times, no exception, and the second call deletes nothing
+    further (every collection is already empty by then)."""
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+    _seed_full_footprint(user, tmp_path)
+
+    assert _erase(client, headers).status_code == 200
+
+    user.reload()
+    fresh = {"Authorization": f"Bearer {issue_session_token(user)}"}
+    r = _erase(client, fresh)
+    assert r.status_code == 200
+    assert r.get_json()["success"] is True
+
+    audits = list(ErasureAudit.objects().order_by("erased_at"))
+    assert len(audits) == 2
+    second_counts = audits[1].deleted_counts
+    assert all(count == 0 for count in second_counts.values())
