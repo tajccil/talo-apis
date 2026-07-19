@@ -663,6 +663,10 @@ class _UpdateEventSchema(IntentSchema):
     )
 
     def _has_change(self, collected: dict) -> bool:
+        # Adding an attendee ("add Rizwan to that meeting") is itself a complete,
+        # actionable change even with no time/place/title edit — see compile().
+        if not _is_blank((collected or {}).get("attendees")):
+            return True
         return any(not _is_blank(collected.get(k)) for k in self._CHANGE_FIELDS)
 
     def is_complete(self, collected: dict) -> bool:
@@ -717,6 +721,14 @@ class _UpdateEventSchema(IntentSchema):
         reminder = _compile_reminder(collected)
         if reminder is not None:
             payload["reminder_minutes"] = reminder
+        # Attendees on an update are ADDED to the event's existing guest list
+        # (never replace it): the connector merges these onto what's already
+        # there. ``attendees_mode="add"`` signals that merge (a plain edit that
+        # carries no attendees leaves the guest list untouched).
+        attendees = collected.get("attendees")
+        if not _is_blank(attendees):
+            payload["attendees"] = list(attendees) if isinstance(attendees, list) else [attendees]
+            payload["attendees_mode"] = "add"
         return payload
 
 

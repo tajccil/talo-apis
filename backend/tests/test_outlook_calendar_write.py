@@ -138,6 +138,49 @@ def test_update_event_patches_by_id(app, make_user, connect_outlook_cal, ms_grap
     assert result["status"] == "updated"
 
 
+def test_update_add_attendee_merges_with_existing_roster(app, make_user, connect_outlook_cal, ms_graph):
+    """Adding an attendee to an event must UNION with its current guests — a PATCH
+    that shipped only the new address would drop everyone already invited."""
+    user = make_user()
+    connect_outlook_cal(user)
+
+    def handler(method, url):
+        if method == "GET":  # the pre-merge read of the current roster
+            return {"attendees": [{"emailAddress": {"address": "old@x.com"}, "type": "required",
+                                   "status": {"response": "accepted"}}]}
+        return {"id": "evt9", "subject": "Sync",
+                "attendees": [{"emailAddress": {"address": "old@x.com"}},
+                              {"emailAddress": {"address": "new@x.com"}}]}
+
+    ms_graph.handler = handler
+    result = tool_registry.execute_write(
+        user, "outlook_calendar_update_event",
+        {"event_id": "evt9", "attendees": ["new@x.com"], "attendees_mode": "add"}, confirmed=True,
+    )
+    patched = _last(ms_graph).json
+    addrs = {a["emailAddress"]["address"] for a in patched["attendees"]}
+    assert addrs == {"old@x.com", "new@x.com"}
+    assert set(result["attendees"]) == {"old@x.com", "new@x.com"}
+
+
+def test_update_add_attendee_never_drops_roster_on_read_failure(app, make_user, connect_outlook_cal, ms_graph):
+    def handler(method, url):
+        if method == "GET":
+            raise RuntimeError("graph down")
+        return {"id": "evt9", "subject": "Sync"}
+
+    user = make_user()
+    connect_outlook_cal(user)
+    ms_graph.handler = handler
+    tool_registry.execute_write(
+        user, "outlook_calendar_update_event",
+        {"event_id": "evt9", "title": "Sync", "attendees": ["new@x.com"], "attendees_mode": "add"},
+        confirmed=True,
+    )
+    # Read failed → the attendee change is dropped, not replace-shipped.
+    assert "attendees" not in _last(ms_graph).json
+
+
 def test_cancel_event_deletes_by_id(app, make_user, connect_outlook_cal, ms_graph):
     user = make_user()
     connect_outlook_cal(user)

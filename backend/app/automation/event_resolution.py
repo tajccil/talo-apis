@@ -98,6 +98,10 @@ def _slim_event(event: dict | None) -> dict | None:
         "hangout_link": event.get("hangout_link") or event.get("html_link"),
         "calendar_id": event.get("calendar_id") or "primary",
         "provider": event.get("provider"),
+        # The guest list, when known, so a follow-up ("remove Rizwan", "who's
+        # on it?") resolves against the remembered roster. Omitted when absent
+        # so a read/list memory that never carried attendees stays compact.
+        **({"attendees": event["attendees"]} if event.get("attendees") else {}),
     }
 
 

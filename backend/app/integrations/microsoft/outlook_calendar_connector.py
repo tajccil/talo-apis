@@ -71,7 +71,11 @@ def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
             body["start"] = {"dateTime": params["start"], "timeZone": tz}
         if params.get("end"):
             body["end"] = {"dateTime": params["end"], "timeZone": tz}
-    if params.get("attendees"):
+    if params.get("_attendees_objs") is not None:
+        # Pre-merged roster (attendee ADD on an update) — full Graph objects so a
+        # PATCH doesn't wipe the guests already on the event.
+        body["attendees"] = params["_attendees_objs"]
+    elif params.get("attendees"):
         body["attendees"] = [
             {"emailAddress": {"address": e}, "type": "required"} for e in params["attendees"]
         ]
@@ -365,6 +369,7 @@ class OutlookCalendarConnector(MicrosoftConnector):
     def execute_update_event(self, params: dict) -> dict:
         if not params.get("event_id"):
             raise IntegrationError("'event_id' is required.")
+        params = self._merge_added_attendees(params)
         body = _build_event_body(params)
         if not body:
             raise IntegrationError("Nothing to update.")
@@ -377,8 +382,35 @@ class OutlookCalendarConnector(MicrosoftConnector):
             "start": params.get("start"),
             "end": params.get("end"),
             "recurrence": params.get("recurrence"),
+            "attendees": [
+                (a.get("emailAddress") or {}).get("address")
+                for a in (event.get("attendees") or [])
+                if (a.get("emailAddress") or {}).get("address")
+            ] or params.get("attendees"),
             "_audit": {"status": "updated", "event_id": params["event_id"]},
         }
+
+    def _merge_added_attendees(self, params: dict) -> dict:
+        """Attendee ADD on an update: union the new addresses onto the event's
+        CURRENT Graph attendee collection (a PATCH otherwise REPLACES it, dropping
+        everyone already invited). A failed read drops the attendee change rather
+        than risk wiping the roster — never replace on failure."""
+        if params.get("attendees_mode") != "add" or not params.get("attendees"):
+            return params
+        try:
+            current = self._graph().get(
+                f"/me/events/{params['event_id']}", params={"$select": "attendees"},
+            )
+            existing = current.get("attendees") or []
+        except Exception:  # noqa: BLE001 - best-effort; never block or roster-wipe
+            return {k: v for k, v in params.items() if k not in ("attendees", "attendees_mode")}
+        seen = {((a.get("emailAddress") or {}).get("address") or "").lower() for a in existing}
+        merged = list(existing)
+        for e in params.get("attendees") or []:
+            if e and e.lower() not in seen:
+                merged.append({"emailAddress": {"address": e}, "type": "required"})
+                seen.add(e.lower())
+        return {**params, "_attendees_objs": merged}
 
     def execute_cancel_event(self, params: dict) -> dict:
         if not params.get("event_id"):

@@ -370,8 +370,11 @@ def is_affirmation(message: str) -> bool:
 # "invite Taj", "book a meeting with Taj Shaik", "add Bob" -- a bare NAME (no
 # @) named as an attendee, captured only after one of these cue words so a
 # capitalized word elsewhere in the sentence isn't mistaken for a name.
+# The cue word is case-insensitive (a sentence-initial "Add Rizwan…" must match
+# as well as "add"), but the captured NAME stays case-sensitive ([A-Z]…) so a
+# lowercase filler word is never mistaken for a person.
 _ATTENDEE_NAME_RE = re.compile(
-    r"\b(?:invite|invited|add|include|with)\s+([A-Z][A-Za-z.'\-]*(?:\s+[A-Z][A-Za-z.'\-]*){0,3})",
+    r"\b(?i:invite|invited|add|include|with)\s+([A-Z][A-Za-z.'\-]*(?:\s+[A-Z][A-Za-z.'\-]*){0,3})",
 )
 
 
@@ -993,6 +996,14 @@ def extract_update_event(message: str, collected: dict, asked: list[str], now: d
         nt = _clean_title(rename.group(1))
         if nt:
             out["newTitle"] = nt
+
+    # A literal address on an update ("add bob@x.com to that meeting") is an
+    # attendee to ADD -- a bare name goes through the name->email confirm instead
+    # (attendee_resolution), which never reaches here.
+    if not collected.get("attendees"):
+        emails = find_emails(message)
+        if emails:
+            out["attendees"] = emails
 
     cal = extract_calendar(message, collected, asked, now)
     copy_keys = [

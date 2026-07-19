@@ -162,6 +162,21 @@ def classify_calendar_intent(message: str) -> str | None:
         or re.match(r"\s*(?:e-?mail|mail)\b", low)
     )
 
+    # "add/include/invite <Name> to [the|that|this|my|our] meeting|event" adds an
+    # attendee to an EXISTING event -> update, not a new event. The definite/
+    # possessive determiner is the discriminator: "to THAT meeting" references one
+    # that already exists, whereas "add A meeting" / "invite Taj to A meeting"
+    # (indefinite) is a create. Requires a named person (same trigger
+    # attendee_resolution uses) so "add a note to the meeting" doesn't match.
+    # Placed before create so the "add" create-verb doesn't win first.
+    if (
+        not task_context and not email_context
+        and re.search(r"\b(?:add|include|invite)\b", low)
+        and re.search(r"\bto\s+(?:the|that|this|my|our)\b.*?\b(?:meeting|event|appointment|call)\b", low)
+        and (slot_filler.extract_attendee_name_hint(message, []) or slot_filler.find_emails(message))
+    ):
+        return "calendar_update_event"
+
     if any(w in low for w in CANCEL_WORDS) and not task_context:
         if any(n in low for n in CALENDAR_NOUNS):
             return "calendar_cancel_event"
@@ -571,6 +586,9 @@ def _event_from_execute_result(params: dict, result: dict, tool: str = "") -> di
         "hangout_link": result.get("hangout_link") or result.get("html_link"),
         "calendar_id": params.get("calendar_id") or "primary",
         "provider": "microsoft" if (tool or "").startswith("outlook_") else "google",
+        # The post-write roster, so a follow-up ("remove Rizwan", "who's invited?")
+        # resolves against the actual guest list rather than re-fetching.
+        "attendees": result.get("attendees") or params.get("attendees"),
     }
 
 

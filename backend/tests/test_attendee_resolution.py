@@ -111,3 +111,22 @@ def test_interpret_reply_multi_candidate_yes_no_is_unclear_not_confirm():
         {"name": "B", "email": "b@x.com"},
     ]}
     assert ar.interpret_reply("yes", pending) == {"action": "unclear", "email": None}
+
+
+def test_interpret_reply_multi_candidate_ordinal_word_and_keyword():
+    pending = {"candidates": [
+        {"name": "A", "email": "rizwan.a@work.com"},
+        {"name": "B", "email": "sheikrizwansr@gmail.com"},
+    ]}
+    for reply in ("the second one", "use the second Gmail", "second", "use the gmail one"):
+        assert ar.interpret_reply(reply, pending) == {
+            "action": "select", "email": "sheikrizwansr@gmail.com"}, reply
+    assert ar.interpret_reply("the first one", pending)["email"] == "rizwan.a@work.com"
+    assert ar.interpret_reply("the work one", pending)["email"] == "rizwan.a@work.com"
+
+
+def test_interpret_reply_single_candidate_natural_affirmatives_confirm():
+    pending = {"candidates": [{"name": "Jagan", "email": "jagan@x.com"}]}
+    for reply in ("yes add him", "add him", "use that one", "sure, go ahead"):
+        assert ar.interpret_reply(reply, pending) == {
+            "action": "confirm", "email": "jagan@x.com"}, reply

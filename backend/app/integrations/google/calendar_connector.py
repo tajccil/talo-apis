@@ -280,7 +280,11 @@ class CalendarConnector(GoogleConnector):
                 body["start"] = {"dateTime": params["start"], **({"timeZone": tz} if tz else {})}
             if params.get("end"):
                 body["end"] = {"dateTime": params["end"], **({"timeZone": tz} if tz else {})}
-        if params.get("attendees"):
+        if params.get("_attendees_objs") is not None:
+            # A pre-merged roster (attendee ADD on an update) — full objects so
+            # each existing guest's responseStatus survives the patch.
+            body["attendees"] = params["_attendees_objs"]
+        elif params.get("attendees"):
             body["attendees"] = [{"email": e} for e in params["attendees"]]
         if params.get("recurrence"):
             rrule = _rrule_from_recurrence(params["recurrence"])
@@ -412,6 +416,7 @@ class CalendarConnector(GoogleConnector):
           old rule (weekly-Thursday) with the new one (weekly-Tuesday) rather
           than leaving the old recurrence untouched.
         """
+        adding_attendees = params.get("attendees_mode") == "add" and bool(params.get("attendees"))
         event_id = params.get("event_id")
         if not event_id:
             return params
@@ -419,7 +424,12 @@ class CalendarConnector(GoogleConnector):
         try:
             event = self._service().events().get(calendarId=cal_id, eventId=event_id).execute()
         except Exception:  # noqa: BLE001 - best-effort; never block the update
-            return params
+            # A failed read must NEVER let an attendee "add" fall through to a
+            # PATCH that ships only the new addresses — Google would REPLACE the
+            # whole guest list and silently drop everyone already invited. Strip
+            # the attendee change instead; the rest of the edit still applies.
+            return {k: v for k, v in params.items() if k not in ("attendees", "attendees_mode")} \
+                if adding_attendees else params
 
         master = event
         if event.get("recurringEventId"):
@@ -430,6 +440,20 @@ class CalendarConnector(GoogleConnector):
                 ).execute()
             except Exception:  # noqa: BLE001
                 master = event
+
+        # Attendee ADD: union the new addresses onto the event's CURRENT guest
+        # list (which lives on the master for a series), preserving each existing
+        # attendee's responseStatus/organizer flags. Passed as `_attendees_objs`
+        # so _build_event_body sends the merged roster rather than replacing it.
+        if adding_attendees:
+            existing = master.get("attendees") or []
+            seen = {(a.get("email") or "").lower() for a in existing}
+            merged = list(existing)
+            for e in params.get("attendees") or []:
+                if e and e.lower() not in seen:
+                    merged.append({"email": e})
+                    seen.add(e.lower())
+            params = {**params, "_attendees_objs": merged}
 
         rec = params.get("recurrence")
         if isinstance(rec, dict) and not rec.get("freq"):
@@ -489,6 +513,7 @@ class CalendarConnector(GoogleConnector):
             "hangout_link": event.get("hangoutLink"),
             "start": params.get("start"),
             "end": params.get("end"),
+            "attendees": [a.get("email") for a in (event.get("attendees") or []) if a.get("email")],
         }
 
     def execute_update_event(self, params: dict) -> dict:
@@ -511,6 +536,10 @@ class CalendarConnector(GoogleConnector):
             # The rule actually applied (merged from the existing one for a
             # day-only change) so the confirmation can say "now on Tuesdays".
             "recurrence": params.get("recurrence"),
+            # The event's live roster after the patch (Google echoes the full
+            # list) so the success card shows "Current attendees" and memory
+            # carries it for later "remove X" / "delete it" follow-ups.
+            "attendees": [a.get("email") for a in (event.get("attendees") or []) if a.get("email")],
         }
 
     def execute_cancel_event(self, params: dict) -> dict:

@@ -771,10 +771,14 @@ _RESOLVE_TOOLS = _CANCEL_TOOLS + ("calendar_update_event", "outlook_calendar_upd
 
 # Tools that invite attendees -- a bare name typed for any of these needs
 # resolving to a real email (see attendee_resolution.py) before it's ever
-# treated as a literal address.
+# treated as a literal address. Includes the update tools so "add <name> to that
+# meeting" resolves the person and then patches the existing event (the resolved
+# event id is pinned into `collected` before the confirm micro-turn so the pick
+# reply lands on the right event -- see the attendee-hint block below).
 _ATTENDEE_HINT_TOOLS = (
     "calendar_create_event", "meet_create_meeting",
     "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+    "calendar_update_event", "outlook_calendar_update_event",
 )
 
 # Calendar write tools whose collected date/time must pass the past/duration
@@ -1695,6 +1699,13 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             if schema.tool in _RESOLVE_TOOLS:
                 collected = calendar_flow.seed_from_calendar_context(collected, calendar_context, schema.tool)
 
+    # A confirm/pick reply to the attendee micro-turn ("yes"/"2"/"use the second
+    # one") is a chooser answer, not event content — it must never be re-extracted
+    # as a field (else "yes" becomes the meeting title, or the pick reply overwrites
+    # the resolved event). Set when the attendee confirm resolves below; guards the
+    # field extraction further down.
+    _skip_reply_extract = False
+
     if resuming_provider:
         pass  # schema/collected/asked already built above
     elif mid_collection:
@@ -1762,6 +1773,18 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             outcome = attendee_resolution.interpret_reply(message, pending_attendee_confirm)
             action = outcome["action"]
             if action in ("confirm", "select", "typed_email"):
+                # On an UPDATE, the reply just picks a contact — don't let field
+                # extraction read event content out of "yes"/"2"/"use the second
+                # one" (which would corrupt the resolved event's title). Scoped to
+                # update tools: a CREATE still extracts normally so it completes as
+                # before (its title comes from the original request, not the pick).
+                _skip_reply_extract = schema.tool in _RESOLVE_TOOLS
+                # For an update, make sure the event pinned before the confirm is
+                # still on `collected` so resolve_event short-circuits and we PATCH
+                # the right event (not create a new one).
+                for _k in ("event_id", "calendar_id", "title"):
+                    if not collected.get(_k) and pending_attendee_confirm.get(_k):
+                        collected[_k] = pending_attendee_confirm[_k]
                 existing = list(collected.get("attendees") or [])
                 email = outcome["email"]
                 if email and email not in existing:
@@ -1963,8 +1986,9 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "message": smalltalk.unavailable_reply(connector_key),
                 "referenced_attachment": referenced}
 
-    updates = _extract(config, schema, collected, asked, message, now, history=history_text)
-    collected = _merge(collected, updates)
+    if not _skip_reply_extract:
+        updates = _extract(config, schema, collected, asked, message, now, history=history_text)
+        collected = _merge(collected, updates)
 
     # A bare attendee NAME ("invite Taj", "book a meeting with Taj") needs
     # resolving to a real email before it can go anywhere near the connector --
@@ -1977,6 +2001,36 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # returns None once the message already carries a literal email instead.
     if schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm:
         hint = slot_filler.extract_attendee_name_hint(message, asked)
+        # A deferred add ("add Rizwan to a meeting" that first needed the event
+        # picked from a selection card): once the event is resolved (event_id set),
+        # pick the stashed name back up so the attendee resolves now.
+        pending_hint = calendar_context.pop("_pending_attendee_hint", None)
+        if not hint and pending_hint and collected.get("event_id"):
+            hint = pending_hint
+        # For an update ("add <name> to that meeting") the attendee only makes sense
+        # once we know WHICH event. Resolve it BEFORE the name->email confirm so
+        # (a) the pick reply next turn patches the right event, and (b) the real
+        # event summary overwrites any bogus title the extractor pulled out of
+        # "add Rizwan…" (which would otherwise rename the event on patch).
+        if (
+            hint and schema.tool in _RESOLVE_TOOLS and not collected.get("event_id")
+            and (pp.has_service(user, connector_key) if connector_key else True)
+        ):
+            ev = _resolve_event_payload(
+                user, schema.tool, collected, {}, now, calendar_context, message=message,
+            )
+            if ev["status"] == event_resolution.RESOLVED:
+                resolved_ev = ev["event"]
+                collected["event_id"] = resolved_ev["event_id"]
+                collected["calendar_id"] = resolved_ev.get("calendar_id")
+                if resolved_ev.get("title"):
+                    collected["title"] = resolved_ev["title"]
+            else:
+                # Can't pin a single event yet — identify it first (selection card
+                # or not-found, handled by the resolve block below), stashing the
+                # name so the add resumes after the user picks the event.
+                calendar_context["_pending_attendee_hint"] = hint
+                hint = None
         # "invite him too" / "add her" — resolve the pronoun to the person we
         # already resolved this conversation, instead of a fresh contact search.
         recalled = None if hint else _recalled_person_email(calendar_context, message)
@@ -1993,6 +2047,12 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 calendar_context["pending_attendee_confirm"] = {
                     "intent": schema.intent, "hint": hint,
                     "candidates": outcome["candidates"], "prompt": prompt,
+                    # Carry the pinned event so the pick reply patches it even if
+                    # `collected` is somehow reset (belt-and-suspenders alongside
+                    # the ids already in `collected` -> `_build_state`).
+                    "event_id": collected.get("event_id"),
+                    "calendar_id": collected.get("calendar_id"),
+                    "title": collected.get("title"),
                 }
                 return {
                     "matched": False, "reply": "attendee_confirm", "message": prompt,
