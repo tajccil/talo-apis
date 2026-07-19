@@ -85,6 +85,18 @@ _RULES = [
     (("read", "email"), "gmail_search_messages"),
     (("any", "email"), "gmail_search_messages"),
     (("new", "email"), "gmail_search_messages"),
+    # "what emails did I RECEIVE yesterday" — the one natural read verb the rules
+    # above don't already cover. Every tuple requires email/mail so it can only
+    # match a mail request, never shadow a calendar/task/contact intent; send/
+    # draft rules sit above so "send an email" still wins. NB: "got today" / "miss
+    # today" / "any email" already route via the today/date/"any" rules, so no
+    # get/got/miss tuples are added — those substrings collide with forget/forgot/
+    # budget/dismiss and would mis-route "forget the email".
+    (("receive", "email"), "gmail_search_messages"),
+    (("receive", "mail"), "gmail_search_messages"),
+    (("received", "email"), "gmail_search_messages"),
+    (("received", "mail"), "gmail_search_messages"),
+    (("receiving", "email"), "gmail_search_messages"),
     # Everyday "show/list/see my emails", "latest/recent/today's mail" and
     # "emails from <someone>" -- all read requests. Send stays above so
     # "send an email" still wins over these; the actual query (from:, newer_than:,

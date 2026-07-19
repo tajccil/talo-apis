@@ -70,6 +70,16 @@ _FILLER = {
     "inbox", "about", "regarding", "on", "and", "that", "this", "to", "from",
     "you", "could", "can", "would", "some", "in", "recent", "arrived",
     "arrive", "arriving", "pending", "do", "have",
+    # Conversational verbs/pronouns/recency words that a natural request carries
+    # ("read the emails I got today and TELL me what is in THEM", "read Taj's
+    # LATEST email and SUMMARIZE it") but which are never Gmail search content.
+    "tell", "them", "they", "it", "its", "us", "we", "he", "she", "him", "her",
+    "let", "know", "miss", "missed", "receiving", "gotten", "summarize",
+    "summarise", "summary", "explain", "explaining", "body", "content",
+    "contents", "latest", "newest", "oldest", "want", "wanna", "need", "needs",
+    "everything", "anything", "something", "whatever", "just", "then", "up",
+    "out", "back", "again", "did", "does", "say", "says", "said", "sending",
+    "sends", "send",
 }
 
 _DOW = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
@@ -91,7 +101,12 @@ _FOLDER_OPERATORS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bimportant\b", re.I), "is:important"),
     (re.compile(r"\b(spam|junk)\b", re.I), "in:spam"),
     (re.compile(r"\b(trash|deleted|bin)\b", re.I), "in:trash"),
-    (re.compile(r"\bsent\b", re.I), "in:sent"),
+    # Only the SENT FOLDER ("sent email", "my sent", "emails I sent", "in sent"),
+    # never a bare verb — "Gemini sent yesterday" means mail FROM Gemini, not my
+    # sent box (that name is picked up as an implicit sender below).
+    (re.compile(r"\bsent\s+(?:e-?mails?|messages?|items?|folder|box)\b"
+                r"|\b(?:my|the|in)\s+sent\b|\b(?:e-?mails?|messages?)\s+i\s+sent\b"
+                r"|\bi\s+sent\b", re.I), "in:sent"),
     (re.compile(r"\bdrafts?\b", re.I), "in:drafts"),
     (re.compile(r"\bpromotions?\b", re.I), "category:promotions"),
     (re.compile(r"\bsocial\b", re.I), "category:social"),
@@ -213,6 +228,10 @@ def _hint_is_date(hint: str) -> bool:
     t = (hint or "").strip().lower()
     if not t:
         return False
+    # Relative day words ("Today's emails", "Yesterday's mail") — capitalised at a
+    # sentence start, these must never be read as a person's name.
+    if t in {"today", "tonight", "yesterday", "tomorrow", "now"}:
+        return True
     if (_ISO_DATE_RE.search(t) or _NUMERIC_DATE_RE.search(t)
             or _MONTH_DAY_RE.search(t) or _DAY_MONTH_RE.search(t)):
         return True
@@ -253,6 +272,29 @@ def extract_sender_hint(text: str) -> str | None:
     if _hint_is_date(hint):
         return None
     return hint
+
+
+# Sender named WITHOUT the word "from": a possessive ("Taj's email", "Gemini's
+# mail") or a send verb ("Gemini sent yesterday", "Taj emailed me"). Requires a
+# capitalised name so a lowercase filler word is never taken as a person.
+_POSSESSIVE_SENDER_RE = re.compile(r"\b([A-Z][A-Za-z0-9._%+\-]*)'s\b")
+_VERB_SENDER_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9._%+\-]*)\s+(?:sent|emailed|e-mailed|mailed|wrote|messaged)\b",
+)
+
+
+def extract_implicit_sender(text: str) -> tuple[str | None, str | None]:
+    """A sender named without "from" — "Taj's email" / "Gemini sent yesterday" —
+    as ``(name, matched_substring)``, or ``(None, None)``. Rejects a date word
+    that happens to be capitalised at the start of a sentence ("Today's emails",
+    "Yesterday's mail") via the same date guard the "from" path uses."""
+    for rx in (_POSSESSIVE_SENDER_RE, _VERB_SENDER_RE):
+        for m in rx.finditer(text or ""):
+            name = m.group(1)
+            if _hint_is_date(name) or name.lower() in _FILLER:
+                continue
+            return name, m.group(0)
+    return None, None
 
 
 def resolve_sender_clause(user, hint: str) -> str:
@@ -368,9 +410,28 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
         clause = resolve_sender_clause(user, hint) if user is not None else f'from:"{hint}"'
         parts.append(clause)
         consumed = re.sub(r"\bfrom\s+" + re.escape(hint), " ", consumed, count=1, flags=re.I)
+    else:
+        # No explicit "from" -- a possessive or send-verb names the sender
+        # ("Read Taj's email", "what Gemini sent yesterday"). Runs on the ORIGINAL
+        # text so the capitalised-name rule can tell a person from a filler word.
+        imp_name, imp_match = extract_implicit_sender(raw)
+        if imp_name:
+            clause = resolve_sender_clause(user, imp_name) if user is not None else f'from:"{imp_name.lower()}"'
+            parts.append(clause)
+            # Consume the matched phrase (and any dangling ``'s``) so neither the
+            # name nor the verb lingers as a free-text keyword.
+            consumed = re.sub(re.escape(imp_match.lower()) + r"'?s?", " ", consumed, count=1)
+            consumed = re.sub(re.escape(imp_name.lower()) + r"'s", " ", consumed, count=1)
 
     # --- leftover keywords ---
-    words = [w for w in re.findall(r"[a-z0-9@._'\-]+", consumed) if w not in _FILLER and len(w) > 1]
+    # Strip surrounding punctuation and a dangling possessive ("emails.", "'s",
+    # "it.") before the filler check, so trailing tokens from natural phrasing
+    # don't survive as bogus full-text search terms.
+    words = []
+    for tok in re.findall(r"[a-z0-9@._'\-]+", consumed):
+        w = re.sub(r"'s$", "", tok.strip(".'\"-"))
+        if w and w not in _FILLER and len(w) > 1:
+            words.append(w)
     parts.extend(words)
 
     return " ".join(p for p in parts if p).strip() or "in:inbox"
@@ -384,6 +445,8 @@ def has_filters_beyond_unread(message: str) -> bool:
     full ``gmail_search_messages`` so the sender/date survive."""
     low = (message or "").lower()
     if extract_sender_hint(message):
+        return True
+    if extract_implicit_sender(message)[0]:  # "Taj's unread email", "what Gemini sent"
         return True
     if _TIME_CUE_RE.search(low):
         return True

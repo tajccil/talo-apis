@@ -189,7 +189,13 @@ def _carries_new_search_filter(message: str) -> bool:
     search, not a reference to an already-shown result set."""
     from app.automation import gmail_query  # local: avoids any import-order cycle
 
-    if _NEW_SEARCH_OPERATOR_RE.search(gmail_query.build_gmail_query(message)):
+    built = gmail_query.build_gmail_query(message)
+    # "in:inbox" is build_gmail_query's EMPTY default (no real filter found) — a
+    # bare follow-up like "summarise it" collapses to it, so it must never count
+    # as a new search or the follow-up would be wrongly sent to a fresh search.
+    if built.strip() == "in:inbox":
+        return False
+    if _NEW_SEARCH_OPERATOR_RE.search(built):
         return True
     return bool(_ATTACHMENT_FILTER_RE.search(message or ""))
 
