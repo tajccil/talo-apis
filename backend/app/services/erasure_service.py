@@ -151,6 +151,10 @@ _OPTIONAL_COLLECTIONS: list[tuple[str, str, str]] = [
     # PII and the send log is user activity, so both are purged on erasure.
     ("app.models.device_token", "DeviceToken", "user_id"),
     ("app.models.push_notification_log", "PushNotificationLog", "user_id"),
+    # Billing subscription (US-E7-API-2). Holds the Stripe customer/subscription
+    # reference (PII); purged on erasure. WebhookEvent is a global idempotency
+    # ledger (not user-owned) and is deliberately NOT included.
+    ("app.models.subscription", "Subscription", "user_id"),
 ]
 
 

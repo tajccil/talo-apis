@@ -50,6 +50,7 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.activity import activity_bp
     from app.api.audit import audit_bp
     from app.api.automation import automation_bp
+    from app.api.billing import billing_bp
     from app.api.brief import brief_bp
     from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
@@ -86,6 +87,7 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(suggestions_bp)
     app.register_blueprint(voice_bp)
     app.register_blueprint(push_bp)
+    app.register_blueprint(billing_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp

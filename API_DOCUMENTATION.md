@@ -3848,3 +3848,99 @@ another user's token.
 |---|---|---|
 | 400 | `validation_error` | `push_token` missing/empty, or body is not a JSON object. |
 | 401 | `unauthorized` | Missing, invalid, or expired session. |
+
+---
+
+## Billing & day-7 paywall (Epic E7 — US-E7-API-2)
+
+Stripe-backed subscription infrastructure plus a **day-7 paywall** behind two
+feature flags. **Both flags default OFF** (`PAYWALL_NUDGE_ENABLED=false`,
+`PAYWALL_HARD_BLOCK_ENABLED=false`), so `GET /api/billing/status` reports no gate
+for any user until the product owner enables them — nothing is blocked
+server-side; the API only surfaces booleans that the native app enforces.
+
+Stripe delivery ships **disabled** (no credentials): `POST /api/billing/checkout`
+returns a controlled `503 stripe_not_configured` and never fabricates a checkout
+URL. Every response carries an `X-Request-Id` header; error bodies are
+`{ "error", "message", "request_id" }`.
+
+### `GET /api/billing/status`
+
+Day-7 gating status for the signed-in user.
+
+**Auth required:** Yes
+
+**Response:** `200`
+
+```json
+{
+  "day": 3,
+  "nudge_due": false,
+  "hard_blocked": false,
+  "subscription_status": "none"
+}
+```
+
+- `day` (integer) — whole days since signup (`User.created_at`).
+- `nudge_due` (boolean) — `PAYWALL_NUDGE_ENABLED and day ≥ 7 and not subscribed`.
+- `hard_blocked` (boolean) — `PAYWALL_HARD_BLOCK_ENABLED and day ≥ 7 and not subscribed`.
+- `subscription_status` (string) — `none` / `trialing` / `active` / `canceled` / `past_due`.
+
+An active/trialing subscription is never gated, regardless of day or flags.
+
+### `POST /api/billing/checkout`
+
+Creates a Stripe Checkout Session. No request body; the idempotency key travels
+in a header. A replayed key returns the same session (Stripe-native idempotency)
+— no duplicate session is created.
+
+**Auth required:** Yes
+
+**Request headers:**
+
+- `Idempotency-Key` (required) — a client-generated key (e.g. a UUID).
+
+**Response:** `200`
+
+```json
+{
+  "checkout_url": "https://checkout.stripe.com/c/pay/cs_test_...",
+  "session_id": "cs_test_..."
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `missing_idempotency_key` | `Idempotency-Key` header absent/blank. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 502 | `stripe_upstream_error` | Stripe reachable but the call failed. |
+| 503 | `stripe_not_configured` | No Stripe credentials — never a fabricated URL. |
+
+### `POST /api/billing/webhook`
+
+Stripe → us. **Unauthenticated by design** — verified by the `Stripe-Signature`
+header, not a session. **Idempotent**: a replayed event id is a `200` no-op
+(Stripe delivers at-least-once; a `WebhookEvent` ledger row per event id
+guarantees each event is applied once). Handles `checkout.session.completed`,
+`customer.subscription.updated`, and `customer.subscription.deleted`.
+
+**Request headers:**
+
+- `Stripe-Signature` (required) — Stripe's signature header.
+
+**Request body:** raw Stripe event JSON.
+
+**Response:** `200`
+
+```json
+{ "received": true, "duplicate": false }
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_signature` | Bad or missing `Stripe-Signature`. |
+| 503 | `stripe_not_configured` | No webhook secret configured. |

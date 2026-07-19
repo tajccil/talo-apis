@@ -64,6 +64,9 @@ _TAG_DESCRIPTIONS = {
                 "(Epic E5) -- distinct from the internal audit trail below.",
     "audit": "Read-only audit trail, scoped to the signed-in user.",
     "auth": "Registration, sign-in, and OAuth sign-in flows.",
+    "billing": "Stripe subscription billing and the day-7 paywall (Epic E7). Day-7 "
+               "nudge/hard-block status, Stripe Checkout, and the Stripe webhook. "
+               "Both paywall flags default OFF — no user is gated until enabled.",
     "automation": "Workflow interpretation, approval, and execution.",
     "brief": "The Daily Brief home-screen feed: calendar, tasks, reminders, read-only "
              "email, weather, travel, greeting, summary, and suggestions.",
@@ -690,6 +693,46 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "502": {"description": "`voice_upstream_error` — the active provider failed."},
             "503": {"description": "`voice_unavailable` — provider not configured/available."},
             "504": {"description": "`voice_timeout` — the provider timed out."},
+        },
+    },
+
+    # --- billing (Stripe + day-7 paywall; Epic E7) ---
+    ("/api/billing/status", "get"): {
+        "description": "Day-7 paywall status for the signed-in user. Both flags default "
+                       "OFF, so `nudge_due`/`hard_blocked` are `false` for everyone until "
+                       "enabled. An active/trialing subscription is never gated.",
+        "responses": {
+            "200": {"description": "`{day, nudge_due, hard_blocked, subscription_status}`."},
+        },
+    },
+    ("/api/billing/checkout", "post"): {
+        "description": "Create a Stripe Checkout Session. Send a client-generated "
+                       "`Idempotency-Key` header — a replayed key returns the same session "
+                       "(no duplicate). Requires no request body.",
+        "parameters": [
+            {"name": "Idempotency-Key", "in": "header", "required": True, "schema": _STR,
+             "description": "Client-generated idempotency key. A replay returns the same session."},
+        ],
+        "responses": {
+            "200": {"description": "`{checkout_url, session_id}`."},
+            "400": {"description": "`missing_idempotency_key` — header absent, with a `request_id`."},
+            "502": {"description": "`stripe_upstream_error` — Stripe reachable but the call failed."},
+            "503": {"description": "`stripe_not_configured` — no Stripe credentials (never a fabricated URL)."},
+        },
+    },
+    ("/api/billing/webhook", "post"): {
+        "description": "Stripe webhook receiver. **Unauthenticated by design** — verified by "
+                       "the `Stripe-Signature` header, not a session. Idempotent: a replayed "
+                       "event id is a 200 no-op (Stripe delivers at-least-once).",
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True,
+                        "description": "Raw Stripe event JSON (verified by signature)."}}},
+        },
+        "responses": {
+            "200": {"description": "`{received: true, duplicate: bool}`."},
+            "400": {"description": "`invalid_signature` — bad/missing `Stripe-Signature`."},
+            "503": {"description": "`stripe_not_configured` — no webhook secret configured."},
         },
     },
 

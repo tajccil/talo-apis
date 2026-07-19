@@ -161,6 +161,23 @@ class Config:
     # 2/day"). Counted against PushNotificationLog rows for the device-local date.
     PUSH_DAILY_CAP = int(os.getenv("PUSH_DAILY_CAP", "2"))
 
+    # --- Billing / day-7 paywall (US-E7-API-2) ---
+    # Both paywall flags default OFF and MUST stay off in every committed config:
+    # the mechanism is built end-to-end but gates NOBODY (including UAT) until the
+    # product owner flips a flag. The API only surfaces booleans; no request is
+    # blocked server-side, so enabling a flag can never break an existing endpoint.
+    PAYWALL_NUDGE_ENABLED = _bool("PAYWALL_NUDGE_ENABLED", False)
+    PAYWALL_HARD_BLOCK_ENABLED = _bool("PAYWALL_HARD_BLOCK_ENABLED", False)
+    # Stripe credentials, consulted ONLY by the real client. Absent -> checkout
+    # returns a controlled 503 and webhooks a 400; never a fabricated success.
+    STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
+    STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+    # The single subscription Price to check out (enough for the E2E test), plus
+    # the Stripe-hosted-checkout return URLs.
+    STRIPE_PRICE_ID = os.getenv("STRIPE_PRICE_ID", "")
+    STRIPE_SUCCESS_URL = os.getenv("STRIPE_SUCCESS_URL", f"{FRONTEND_URL}/billing/success")
+    STRIPE_CANCEL_URL = os.getenv("STRIPE_CANCEL_URL", f"{FRONTEND_URL}/billing/cancel")
+
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")
