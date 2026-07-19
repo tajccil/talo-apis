@@ -1,0 +1,232 @@
+{
+  "info": {
+    "name": "Talo API — Automation",
+    "description": "Black-box automation tests against the live running backend (see docs/SWAGGER_TESTING_GUIDE.md for manual Swagger testing of the same routes). Run 'Setup' first to mint a token, then any epic folder. Add one new folder per epic as it's built.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "0 - Pre-auth checks (run before Setup — needs a clean cookie jar)",
+      "item": [
+        {
+          "name": "GET /api/brief - unauthorized -> 401",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 401', function () {",
+                  "    pm.response.to.have.status(401);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('Body has error=unauthorized', function () {",
+                  "    pm.expect(body.error).to.eql('unauthorized');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/brief",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "brief"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "1 - Setup (auth)",
+      "item": [
+        {
+          "name": "Register test user",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "",
+                  "pm.test('Response contains token and user', function () {",
+                  "    pm.expect(body).to.have.property('token');",
+                  "    pm.expect(body).to.have.property('user');",
+                  "});",
+                  "",
+                  "pm.environment.set('token', body.token);",
+                  "console.log('Registered test user, token saved to environment.');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{$randomUUID}}@example.com\",\n  \"password\": \"{{test_password}}\",\n  \"display_name\": \"Automation Test\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/auth/register",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "auth", "register"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2 - E3 - Daily Brief",
+      "description": "Live smoke tests mirroring docs/E3-daily-brief-verification-report.md scenarios 1, 2, 3, 13, 14 — the ones that hold against a real server without needing to fake upstream (weather/calendar) failures. The remaining scenarios (upstream degradation, caching) are covered by the pytest suite in backend/tests/test_brief_*.py.",
+      "item": [
+        {
+          "name": "GET /api/brief - malformed date -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 400', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('Body has error=bad_request', function () {",
+                  "    pm.expect(body.error).to.eql('bad_request');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/brief?date=nope",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "brief"],
+              "query": [{ "key": "date", "value": "nope" }]
+            }
+          }
+        },
+        {
+          "name": "GET /api/brief - empty state -> 200 full envelope",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "const expectedKeys = ['date', 'greeting', 'weather', 'travel', 'calendar', 'tasks', 'reminders', 'importantEmails', 'summary', 'suggestions'];",
+                  "",
+                  "expectedKeys.forEach((key) => {",
+                  "    pm.test(`Envelope contains '${key}'`, function () {",
+                  "        pm.expect(body).to.have.property(key);",
+                  "    });",
+                  "});",
+                  "",
+                  "pm.test('Fresh account has no meetings', function () {",
+                  "    pm.expect(body.calendar).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/brief",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "brief"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/brief/daily -> 200 (regression, events-only MVP)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "const expectedKeys = ['date', 'events', 'greeting', 'weather', 'travel', 'suggestions'];",
+                  "",
+                  "expectedKeys.forEach((key) => {",
+                  "    pm.test(`Envelope contains '${key}'`, function () {",
+                  "        pm.expect(body).to.have.property(key);",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/brief/daily",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "brief", "daily"]
+            }
+          }
+        },
+        {
+          "name": "GET /api/calendar/events -> 200 (regression, shared aggregator)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/calendar/events",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "calendar", "events"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

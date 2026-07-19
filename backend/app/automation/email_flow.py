@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 import requests
 
@@ -61,14 +62,88 @@ _REFERENCE_HINTS = (
 _DEEP_READ_CUES = (
     "check", "read", "summar", "what does it say", "what's in", "whats in",
     "tell me about", "notes", "what did", "open", "details", "content",
+    "explain", "elaborate", "expand on", "brief me", "give me the gist",
+    "what's it about", "whats it about",
 )
+
+# A follow-up that clearly names ANOTHER domain isn't an email reference even if
+# it happens to carry a read verb ("read my calendar", "open the meeting"). Note:
+# "notes"/"attachment" are deliberately NOT here — "the notes"/"the attachment"
+# are valid references to an email's own content (see _REFERENCE_HINTS).
+_OTHER_DOMAIN_RE = re.compile(
+    r"\b(calendar|event|meeting|appointment|reminder|schedule|task|to-?do|"
+    r"weather|forecast|temperature|direction|route)s?\b",
+    re.I,
+)
+
+# Positional selectors over the remembered result list (newest-first).
+_ORDINAL_INDEX = {
+    "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2,
+    "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
+}
+# Words carried by a reference that add no distinguishing signal — so "the email"
+# / "that message" resolve to the newest, but "the invoice email" keys on
+# "invoice". Kept small: only pronouns, the mail nouns, and the read verbs.
+_REFERENCE_STOPWORDS = {
+    "the", "that", "this", "it", "one", "ones", "a", "an", "my", "your", "of",
+    "email", "emails", "e-mail", "mail", "message", "messages", "thread",
+    "open", "read", "check", "summarise", "summarize", "summary", "explain",
+    "show", "me", "what", "does", "say", "says", "said", "is", "in", "about",
+    "tell", "give", "please", "and", "to", "from", "latest", "newest", "recent",
+    "last", "first", "second", "third", "fourth", "fifth", "oldest", "content",
+    "notes", "details", "attachment", "attachments", "pdf", "document", "file",
+    "elaborate", "expand", "on", "brief", "gist", "whats", "its", "for", "can",
+    "you", "up",
+    # Common auxiliary/interrogative fillers — never a distinguishing term, so
+    # "what ARE the notes" doesn't treat "are" as a subject/sender keyword and
+    # hard-block the match (regression: it must still resolve to the newest).
+    "are", "was", "were", "be", "been", "am", "do", "did", "how", "why", "when",
+    "who", "which", "there", "here", "want", "need", "get", "got", "see", "look",
+    "any", "all", "some", "out", "with", "have", "has", "had", "at", "or",
+}
 
 
 def wants_deep_read(message: str) -> bool:
     """True when the user wants the actual CONTENT of an email (read/check/
-    summarise/what does it say/notes), not just a list of subject lines."""
+    summarise/explain/what does it say/notes), not just a list of subject lines."""
     low = (message or "").lower()
     return any(cue in low for cue in _DEEP_READ_CUES)
+
+
+def _selected_index(low: str, count: int) -> int | None:
+    """A positional pick over the (newest-first) results — "the second one", "the
+    3rd email", "the last/oldest one" — as a 0-based index, or None."""
+    if re.search(r"\b(last|oldest|earliest|bottom)\b", low):
+        return count - 1
+    if re.search(r"\b(latest|newest|first|most recent|top)\b", low):
+        return 0
+    for word, idx in _ORDINAL_INDEX.items():
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            return idx if idx < count else None
+    m = re.search(r"\b(?:number\s+|#\s*)?(\d{1,2})(?:st|nd|rd|th)?\b", low)
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < count:
+            return idx
+    return None
+
+
+def _semantic_match(low: str, results: list[dict]) -> dict | None | bool:
+    """Match a follow-up's distinguishing words ("the Gemini email", "the one from
+    Taj", "the invoice") against the remembered results' subject/sender.
+
+    Returns the matching result; ``False`` when the message DID carry a
+    distinguishing term but nothing matched (the reference is to something not in
+    this list — the caller should NOT silently fall back to the newest); or
+    ``None`` when there is no distinguishing term (a bare "it"/"that email")."""
+    terms = [w for w in re.findall(r"[a-z0-9]{3,}", low) if w not in _REFERENCE_STOPWORDS]
+    if not terms:
+        return None
+    for r in results:
+        hay = f"{r.get('subject') or ''} {r.get('from') or ''}".lower()
+        if any(t in hay for t in terms):
+            return r
+    return False
 
 
 def email_context_results(messages: list[dict]) -> list[dict]:
@@ -88,6 +163,37 @@ def email_context_results(messages: list[dict]) -> list[dict]:
     ]
 
 
+# Gmail operators that only a genuine NEW search would carry — temporal windows,
+# read/flag state, labels/folders. A bare from:"..." (sender) or an ("a" OR "b")
+# keyword group is deliberately excluded: those are exactly what a follow-up
+# reference keys on, so they must NOT force a fresh search. has: is excluded here
+# too because build_gmail_query emits has:attachment from the bare word
+# "attachment", which also appears in the reference "summarise the attachment" —
+# attachments are disambiguated by phrasing via _ATTACHMENT_FILTER_RE below.
+_NEW_SEARCH_OPERATOR_RE = re.compile(
+    r"\b(?:after|before|newer_than|older_than|is|label|in|category):",
+)
+# Search-style attachment phrasing ("emails WITH an attachment", "attached")
+# signals a new search, whereas "summarise THE attachment" / "the attachments"
+# references a specific remembered email's file and must stay a follow-up.
+_ATTACHMENT_FILTER_RE = re.compile(
+    r"\b(?:with|has|have|having|containing|contains?)\s+(?:an?\s+|some\s+)?attachments?\b"
+    r"|\battached\b",
+    re.I,
+)
+
+
+def _carries_new_search_filter(message: str) -> bool:
+    """True when ``message`` builds a Gmail query with a hard filter (date range,
+    unread/starred, a with-attachment filter, label/folder) — i.e. it is a new
+    search, not a reference to an already-shown result set."""
+    from app.automation import gmail_query  # local: avoids any import-order cycle
+
+    if _NEW_SEARCH_OPERATOR_RE.search(gmail_query.build_gmail_query(message)):
+        return True
+    return bool(_ATTACHMENT_FILTER_RE.search(message or ""))
+
+
 def resolve_referenced_email(message: str, email_context: dict | None) -> dict | None:
     """The specific prior result a follow-up like "open the latest one" /
     "summarise the attachment" refers to, or None when there's no active email
@@ -102,9 +208,47 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     results = (email_context or {}).get("results") or []
     if not results:
         return None
-    low = (message or "").lower()
-    if not any(hint in low for hint in _REFERENCE_HINTS) and not wants_deep_read(message):
+    low = (message or "").lower().strip()
+    # A follow-up that names another domain ("read my calendar") isn't an email
+    # reference, even though it carries a read verb — let it route normally.
+    if _OTHER_DOMAIN_RE.search(low):
         return None
+    has_reference = any(hint in low for hint in _REFERENCE_HINTS)
+    # Also treat a bare mail-noun reference as a follow-up: "the invoice email",
+    # "the one from Taj", "what does the Gemini email say". A distinguishing term
+    # that matches nothing still resolves to None below (fresh search), so this
+    # broad trigger never mis-answers.
+    mail_ref = bool(
+        re.search(r"\b(e-?mails?|mails?|messages?|thread)\b", low)
+        or re.search(r"\b(the|that|this|first|second|third|fourth|fifth|"
+                     r"last|latest|newest|oldest|next)\s+one\b", low)
+    )
+    if not has_reference and not wants_deep_read(message) and not mail_ref:
+        return None
+    # A message carrying a genuine NEW-search filter — a date/relative range,
+    # unread/starred, has:attachment, a label/folder — is a fresh query, not a
+    # reference to the remembered set, even if its sender/keyword coincides with a
+    # prior result ("emails from Taj last week", "unread emails from Taj"). Route
+    # it to a real search rather than re-reading yesterday's Taj email. Checked
+    # BEFORE the ordinal pick because "last WEEK"/"last MONTH" are dates, not
+    # positions — the ordinal matcher would otherwise read "last" as "the oldest".
+    # A bare keyword group like ("invoice" OR "bill") is NOT a hard filter, so
+    # "the invoice email" still resolves as a follow-up via the semantic match.
+    if _carries_new_search_filter(message):
+        return None
+    # A positional pick next ("the second one", "the last email").
+    idx = _selected_index(low, len(results))
+    if idx is not None:
+        return results[idx]
+    # Then a content/sender match ("the Gemini email", "the one from Taj").
+    match = _semantic_match(low, results)
+    if match is False:
+        # A distinguishing term was given but matches nothing remembered — this
+        # refers to an email not in the current list, so don't guess the newest.
+        return None
+    if match:
+        return match
+    # A bare reference ("open it", "summarise that email") — the newest result.
     return results[0]
 
 

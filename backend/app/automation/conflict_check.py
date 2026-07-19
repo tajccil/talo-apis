@@ -21,7 +21,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from app.automation import calendar_flow
+from app.automation import calendar_flow, slot_filler
 
 log = logging.getLogger(__name__)
 
@@ -330,15 +330,40 @@ def _confirm_intent(kind: str, message: str, new_start: datetime, new_end: datet
 
 # --- interpreting the user's reply -------------------------------------------
 
+# Multiword PROCEED phrases (matched as substrings against an apostrophe-stripped
+# message). Includes the spec's "override the conflict" phrasings — "I will
+# manage", "keep both", "ignore conflict" — which all mean "create it anyway".
 _PROCEED_WORDS = (
     "anyway", "keep it", "keep the requested", "as requested", "go ahead",
     "yes schedule", "schedule it anyway", "proceed", "that's fine", "thats fine",
     "keep as is", "keep as requested", "sounds good", "yes please", "do it",
+    "add it", "i will manage", "ill manage", "i can manage", "keep both",
+    "ignore conflict", "ignore the conflict", "override", "thats okay",
+    "that is okay", "its fine", "it is fine", "no problem", "no worries",
 )
 _CANCEL_WORDS = (
     "never mind", "nevermind", "don't schedule", "dont schedule", "cancel this",
     "skip it", "no thanks", "no thank you", "let's not", "lets not", "abandon",
+    "leave it", "not now", "dont do", "do not", "forget it",
 )
+
+# Bare single-word acknowledgements. Matched by *token membership* (not exact
+# whole-string equality) so they resolve even inside a short sentence
+# ("ok cancel that", "sure, go for it"). Apostrophes are stripped first, so
+# "don't" -> "dont". CANCEL is tested before PROCEED, so an explicit "no"/"stop"
+# wins over an incidental proceed word.
+_PROCEED_TOKENS = frozenset({
+    "yes", "y", "yeah", "yep", "yup", "sure", "ok", "okay", "fine",
+    "continue", "proceed", "confirm", "confirmed",
+})
+_CANCEL_TOKENS = frozenset({"no", "n", "nope", "stop", "cancel", "dont"})
+
+_WORD_RE = re.compile(r"[a-z]+")
+
+
+def _tokens(text: str) -> set[str]:
+    """The set of alphabetic word tokens in ``text`` (already lowercased)."""
+    return set(_WORD_RE.findall(text))
 _USE_SLOT_WORDS = (
     "use that", "use the slot", "use suggested", "that slot", "sounds good",
     "that works", "use that time", "yes to slot", "the free slot", "that time works",
@@ -374,13 +399,24 @@ def interpret_reply(message: str, pending: dict) -> dict:
     low = (message or "").strip().lower()
     if not low:
         return {"action": "unclear"}
+    # Strip apostrophes so "don't" -> "dont", "that's okay" -> "thats okay", to
+    # match the (apostrophe-free) word lists above uniformly.
+    flat = low.replace("'", "").replace("’", "")
     kind = (pending or {}).get("kind")
-    if kind == "back_to_back" and any(w in low for w in _BUFFER_WORDS):
+    if kind == "back_to_back" and any(w in flat for w in _BUFFER_WORDS):
         return {"action": "add_buffer"}
-    if pending and pending.get("suggested_start") and any(w in low for w in _USE_SLOT_WORDS):
+    if pending and pending.get("suggested_start") and any(w in flat for w in _USE_SLOT_WORDS):
         return {"action": "use_slot"}
-    if any(w in low for w in _CANCEL_WORDS) or low in ("no", "n", "nope"):
+    # "no problem"/"no worries" are affirmations — don't let their bare "no"
+    # token trip the cancel check below.
+    flat_for_cancel = flat.replace("no problem", " ").replace("no worries", " ")
+    if any(w in flat for w in _CANCEL_WORDS) or (_tokens(flat_for_cancel) & _CANCEL_TOKENS):
         return {"action": "cancel"}
-    if any(w in low for w in _PROCEED_WORDS) or low in ("yes", "y", "yeah", "yep", "sure", "ok", "okay"):
+    if any(w in flat for w in _PROCEED_WORDS) or (_tokens(flat) & _PROCEED_TOKENS):
+        return {"action": "proceed"}
+    # Shared affirmation vocabulary ("go for it", "is correct please go ahead")
+    # as a final proceed signal, so every confirm surface understands the same
+    # phrasings. Tested AFTER cancel above, so an explicit "no"/"stop" still wins.
+    if slot_filler.is_affirmation(message):
         return {"action": "proceed"}
     return {"action": "unclear"}

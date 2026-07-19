@@ -85,6 +85,36 @@ _RULES = [
     (("read", "email"), "gmail_search_messages"),
     (("any", "email"), "gmail_search_messages"),
     (("new", "email"), "gmail_search_messages"),
+    # Everyday "show/list/see my emails", "latest/recent/today's mail" and
+    # "emails from <someone>" -- all read requests. Send stays above so
+    # "send an email" still wins over these; the actual query (from:, newer_than:,
+    # ...) is built from the full message text in gmail_query.build_gmail_query.
+    (("show", "email"), "gmail_search_messages"),
+    (("show", "mail"), "gmail_search_messages"),
+    (("list", "email"), "gmail_search_messages"),
+    (("list", "mail"), "gmail_search_messages"),
+    (("see", "email"), "gmail_search_messages"),
+    (("see", "mail"), "gmail_search_messages"),
+    (("latest", "email"), "gmail_search_messages"),
+    (("latest", "mail"), "gmail_search_messages"),
+    (("recent", "email"), "gmail_search_messages"),
+    (("recent", "mail"), "gmail_search_messages"),
+    (("today", "email"), "gmail_search_messages"),
+    (("today", "mail"), "gmail_search_messages"),
+    (("from", "email"), "gmail_search_messages"),
+    (("from", "mail"), "gmail_search_messages"),
+    (("inbox",), "gmail_search_messages"),
+    # Deep-read verbs naming a mail noun ("explain the Gemini email", "summarise
+    # my emails", "open the invoice email") — a read that the deep-read path
+    # (collect_service) fulfils by searching then synthesising an answer.
+    (("explain", "email"), "gmail_search_messages"),
+    (("explain", "mail"), "gmail_search_messages"),
+    (("summarize", "email"), "gmail_search_messages"),
+    (("summarise", "email"), "gmail_search_messages"),
+    (("summarize", "mail"), "gmail_search_messages"),
+    (("summarise", "mail"), "gmail_search_messages"),
+    (("open", "email"), "gmail_search_messages"),
+    (("open", "mail"), "gmail_search_messages"),
     # Folder/category awareness -- all route to the same search tool; the
     # actual Gmail query operator (is:starred, in:spam, category:*, ...) is
     # built from the full message text in gmail_query.build_gmail_query.

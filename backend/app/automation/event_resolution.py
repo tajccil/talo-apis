@@ -311,24 +311,18 @@ def resolve_event(
 
     # 1. STEP 1 — conversation context. A purely contextual reference ("it",
     #    "that meeting", or no name at all) resolves from memory when exactly one
-    #    event is referenced. Never ask again.
+    #    event is referenced. Never ask again. This is ONLY for pronoun/empty
+    #    references — a NAMED target ("delete swimming") deliberately does NOT
+    #    short-circuit to memory here; it goes to the live search below, so a
+    #    stale/duplicate remembered event can never be acted on without first
+    #    consulting the real calendar (spec priority: live > pending > memory).
     if references_context(message, title):
         remembered = single_referenced_event(calendar_context)
         if remembered is not None:
             remember_event(calendar_context, "last_selected_event", remembered)
             return _resolved(remembered)
 
-    # A named event might already be the one we just touched — resolve from memory
-    # without a round-trip when the remembered event's title matches.
-    if title:
-        remembered = single_referenced_event(calendar_context)
-        if remembered is not None:
-            summary = (remembered.get("summary") or "").strip().lower()
-            if summary and title.lower() in (summary, *summary.split(" — ")):
-                remember_event(calendar_context, "last_selected_event", remembered)
-                return _resolved(remembered)
-
-    # 2. STEP 2 — search the calendar for the identifiers the user gave.
+    # 2. STEP 2 — search the LIVE calendar for the identifiers the user gave.
     if search_events is None:
         from app.automation import calendar_flow
         search_events = lambda u, c, n: calendar_flow.search_events_for_resolution(
@@ -338,37 +332,108 @@ def resolve_event(
     remember_search_results(calendar_context, events)
 
     matches = _rank_matches(events, title)
-    # The connector already narrows server-side by the query, and the local
-    # extractor often leaves the verb in the title ("Move testing talo"), so a
-    # lone survivor is the intended event even when the string doesn't match.
-    if not matches and len(events) == 1:
+    # The connector's ``q`` is full-text (matches description/location/attendees,
+    # not just the summary), and the local extractor can leave verb noise in the
+    # title ("Move testing talo"). A lone survivor is taken as the intended event
+    # ONLY when it shares a word with the requested title — so an unrelated
+    # full-text hit is never silently deleted/updated (it falls to SELECTION).
+    if not matches and len(events) == 1 and _shares_word(title, events[0]):
         matches = list(events)
+
+    # The remembered event acts only as a tie-breaker/fallback AFTER the live
+    # search, never before it.
+    remembered = single_referenced_event(calendar_context) if title else None
 
     if len(matches) == 1:
         remember_event(calendar_context, "last_selected_event", matches[0])
         return _resolved(matches[0])
 
     if len(matches) > 1:
+        # Several live matches: if one of them is the event we just touched,
+        # prefer it (the user most likely means the same one) instead of asking.
+        if remembered is not None:
+            rid = remembered.get("id") or remembered.get("event_id")
+            for m in matches:
+                if (m.get("id") or m.get("event_id")) == rid:
+                    remember_event(calendar_context, "last_selected_event", m)
+                    return _resolved(m)
         return {"status": SELECTION, "selection": build_event_selection(action, matches)}
 
     if not events:
+        # Live calendar returned nothing (e.g. the event is outside the search
+        # window). Fall back to a remembered event whose title matches — last
+        # resort, so a named reference the user clearly meant still resolves.
+        if remembered is not None:
+            summary = (remembered.get("summary") or "").strip().lower()
+            if summary and title.lower() in (summary, *summary.split(" — ")):
+                remember_event(calendar_context, "last_selected_event", remembered)
+                return _resolved(remembered)
         return {"status": NONE, "message": _no_match_message(title)}
     # Nothing matched the title, but the calendar has events — let the user pick.
     return {"status": SELECTION, "selection": build_event_selection(action, events[:8])}
 
 
+# Curated activity synonyms — the third ranking tier. Only consulted when exact
+# and substring matching both fail, so it never overrides a real title hit. Kept
+# tight and symmetric; deliberately NOT including cross-category pairs (e.g.
+# "meeting"/"dinner") that would make "delete dinner" match a "Meeting".
+_SYNONYM_GROUPS = [
+    {"gym", "workout", "exercise", "fitness", "training"},
+    {"dinner", "supper"},
+    {"lunch", "luncheon"},
+    {"standup", "stand-up", "scrum", "daily"},
+    {"doctor", "physician", "clinic", "appointment"},
+    {"call", "phone call"},
+    {"walk", "stroll"},
+]
+_SYNONYMS: dict[str, set[str]] = {}
+for _g in _SYNONYM_GROUPS:
+    for _w in _g:
+        _SYNONYMS.setdefault(_w, set()).update(_g - {_w})
+
+
+def _summary_of(event: dict) -> str:
+    return (event.get("summary") or event.get("title") or "").lower()
+
+
+def _shares_word(title: str, event: dict) -> bool:
+    """True when the title is empty or shares any alphabetic word with the
+    event's summary — the guard that keeps a lone full-text search hit from
+    being acted on when it has nothing to do with what the user named."""
+    title = (title or "").strip().lower()
+    if not title:
+        return True
+    words = set(re.findall(r"[a-z]+", title))
+    summary_words = set(re.findall(r"[a-z]+", _summary_of(event)))
+    return bool(words & summary_words)
+
+
+def _synonyms_for(title: str) -> set[str]:
+    """Synonym words for any token in ``title`` (e.g. 'workout' -> {'gym', ...})."""
+    out: set[str] = set()
+    for word in re.findall(r"[a-z]+", title.lower()):
+        out.update(_SYNONYMS.get(word, set()))
+    return out
+
+
 def _rank_matches(events: list[dict], title: str) -> list[dict]:
-    """Events matching ``title``: exact first, then substring; all when untitled."""
+    """Events matching ``title``, ranked: exact title, then substring, then
+    synonym; all events when untitled."""
     if not events:
         return []
     if not title:
         return list(events[:8])
     low = title.lower()
-    exact = [e for e in events if (e.get("summary") or e.get("title") or "").lower() == low]
+    exact = [e for e in events if _summary_of(e) == low]
     if exact:
         return exact
-    partial = [e for e in events if low in (e.get("summary") or e.get("title") or "").lower()]
-    return partial
+    partial = [e for e in events if low in _summary_of(e)]
+    if partial:
+        return partial
+    aliases = _synonyms_for(low)
+    if aliases:
+        return [e for e in events if any(a in _summary_of(e) for a in aliases)]
+    return []
 
 
 def _no_match_message(title: str) -> str:

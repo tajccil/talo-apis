@@ -47,6 +47,19 @@ def compute_free_windows(user, provider: str, date_str: str, tzinfo) -> list[tup
     return conflict_check.free_gaps(busy, window_start, window_end)
 
 
+def phrase_availability(gaps: list[tuple[datetime, datetime]]) -> str:
+    """A standalone answer to "when am I free?" — the open gaps as a plain
+    statement (no "which time works?" scheduling tail). Unlike
+    ``phrase_free_windows`` this never returns None: an empty list means the
+    working day is fully booked, which is itself the answer."""
+    if not gaps:
+        return "You're fully booked during your working hours then — no open slots."
+    ranges = ", ".join(
+        f"{conflict_check.fmt_time(s)}–{conflict_check.fmt_time(e)}" for s, e in gaps
+    )
+    return f"You're free during {ranges}."
+
+
 def phrase_free_windows(gaps: list[tuple[datetime, datetime]]) -> str | None:
     """"You're available during 8:00 AM-3:00 PM and 5:00 PM-11:00 PM. Which
     time works for you?" -- None for an empty/packed day, so the caller falls

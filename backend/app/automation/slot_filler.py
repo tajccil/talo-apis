@@ -158,6 +158,18 @@ _TIME_RE = re.compile(
     re.I,
 )
 
+# Compact ranges like "7-8am", "9-10pm", "7:30-8:30am" where the FIRST token
+# carries no am/pm of its own — only the suffixed end would otherwise parse and
+# the leading hour would be silently dropped. The negative lookahead enforces
+# that the start token is bare; the end token must carry the am/pm.
+_RANGE_RE = re.compile(
+    r"(?<![\d:/])(\d{1,2})(?::(\d{2}))?"          # start hour (+ optional minutes)
+    r"(?!\s*(?:a\.?m\.?|p\.?m\.?))"               # ...with NO am/pm of its own
+    r"\s*[-–—]\s*"                                # dash / en-dash / em-dash
+    r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)",  # end hour WITH am/pm
+    re.I,
+)
+
 
 def _period_for(text: str, at: int) -> str | None:
     """Look just before a bare hour for a word that implies am/pm."""
@@ -178,6 +190,23 @@ def find_times(text: str) -> list[str]:
     for word, hh in (("noon", 12), ("midnight", 0)):
         for m in re.finditer(rf"\b{word}\b", low):
             out.append((m.start(), f"{hh:02d}:00"))
+    # Compact "N-Mam/pm" ranges: emit BOTH ends. The start inherits the end's
+    # am/pm; if that inversion puts start >= end (a cross-meridian range like
+    # "11-1pm"), the start flips to the other half of the day. The end token is
+    # also matched by _TIME_RE below at the same position, so the position-based
+    # de-duplication keeps a single entry for it.
+    for m in _RANGE_RE.finditer(text):
+        s_h, s_min = int(m.group(1)), int(m.group(2) or 0)
+        e_h, e_min = int(m.group(3)), int(m.group(4) or 0)
+        if s_h > 12 or e_h > 12 or s_min > 59 or e_min > 59:
+            continue  # not a 12-hour clock range; leave it to the other passes
+        pm = m.group(5).lower().startswith("p")
+        end_h = (e_h % 12) + (12 if pm else 0)
+        start_h = (s_h % 12) + (12 if pm else 0)
+        if start_h >= end_h:  # cross-meridian ("11-1pm") -> start is the other half
+            start_h = (s_h % 12) + (0 if pm else 12)
+        out.append((m.start(1), f"{start_h:02d}:{s_min:02d}"))
+        out.append((m.start(3), f"{end_h:02d}:{e_min:02d}"))
     for m in _TIME_RE.finditer(text):
         if m.group(1) is not None:  # 12-hour with am/pm
             hour = int(m.group(1)) % 12
@@ -277,6 +306,67 @@ def is_decline(message: str) -> bool:
     return bool(_DECLINE.match(text.strip()))
 
 
+# --- affirmation detection --------------------------------------------------
+# Greenlighting a pending confirm prompt is rarely a single tidy word — people
+# type "is correct please go for it", "yes correct go for it", "that's him, go
+# ahead". Rather than enumerate every phrasing, we accept a reply as an
+# affirmation when it is built ENTIRELY from affirmation + filler words AND
+# carries at least one strong "yes" cue AND no contradicting content (a new
+# time/date, an email, or a negation). That last guard is what keeps "yes, but
+# move it to 5pm" or "correct the meeting time" from being read as a bare yes.
+
+# Strong single-word cues — at least one must be present.
+_AFFIRM_STRONG = frozenset({
+    "yes", "yeah", "yep", "yup", "ya", "yah", "aye", "yup", "yess",
+    "correct", "right", "sure", "ok", "okay", "okey", "kk",
+    "confirm", "confirmed", "proceed", "continue",
+    "absolutely", "definitely", "certainly", "perfect", "indeed", "affirmative",
+})
+# Multi-word cues (checked as substrings) that also count as a strong yes.
+_AFFIRM_PHRASE_CUES = (
+    "go ahead", "go for it", "do it", "sounds good", "please do", "that works",
+    "works for me", "carry on", "go on", "of course", "looks good", "that is correct",
+    "thats correct", "make it so",
+)
+# Negations — any of these means it is NOT an affirmation, tested first.
+_AFFIRM_NEG = frozenset({
+    "no", "nope", "nah", "not", "dont", "never", "cancel", "stop", "wrong",
+    "wait", "hold", "nvm", "cant", "cannot", "neither",
+})
+# Filler words allowed to sit alongside the cues without disqualifying the reply.
+_AFFIRM_FILLER = frozenset({
+    "is", "that", "thats", "it", "this", "one", "the", "please", "go", "ahead",
+    "for", "do", "on", "carry", "continue", "sounds", "good", "looks", "works",
+    "of", "course", "great", "cool", "fine", "a", "an", "i", "am", "and", "to",
+    "with", "him", "her", "them", "so", "you", "can", "will", "lets", "let",
+    "us", "me", "just", "totally", "all", "set", "yes", "correct",
+}) | _AFFIRM_STRONG
+
+
+def is_affirmation(message: str) -> bool:
+    """True when a short reply affirms/greenlights a pending confirm prompt —
+    "yes", "go ahead", "do it", "is correct please go for it", "that's him, go
+    ahead". Returns False when the reply carries real content (a number/time, an
+    email) or any negation, so "yes but at 5pm" and "no that's wrong" fall
+    through to normal handling instead of silently confirming."""
+    raw = (message or "").strip().lower().replace("'", "")
+    if not raw:
+        return False
+    if "@" in raw or any(ch.isdigit() for ch in raw):
+        return False
+    tokens = re.findall(r"[a-z]+", raw)
+    if not tokens:
+        return False
+    if any(t in _AFFIRM_NEG for t in tokens):
+        return False
+    has_strong = any(t in _AFFIRM_STRONG for t in tokens) or any(p in raw for p in _AFFIRM_PHRASE_CUES)
+    if not has_strong:
+        return False
+    # Every token must be a cue or an allowed filler — a stray content word
+    # ("correct the meeting time") disqualifies it as a bare affirmation.
+    return all(t in _AFFIRM_FILLER for t in tokens)
+
+
 # "invite Taj", "book a meeting with Taj Shaik", "add Bob" -- a bare NAME (no
 # @) named as an attendee, captured only after one of these cue words so a
 # capitalized word elsewhere in the sentence isn't mistaken for a name.
@@ -343,6 +433,11 @@ def _clean_title(raw: str) -> str | None:
     # Drop a leading object noun + article ("event called" already removed).
     t = re.sub(r"^(?:an?\s+|the\s+)?(?:calendar\s+)?(?:event|meeting|appointment|call|reminder)\s+", "", t, flags=re.I)
     t = re.sub(r"^[\s:,;.\-\"']+", "", t)
+    # Drop a trailing generic "event" wrapper ("gym event" -> "Gym"), but keep
+    # meaningful type words ("client meeting"/"sales call" stay intact).
+    trimmed = re.sub(r"\s+(?:calendar\s+)?events?$", "", t, flags=re.I)
+    if trimmed and trimmed.lower() not in _OBJECT_NOUNS:
+        t = trimmed
     if not t or t.lower() in _OBJECT_NOUNS:
         return None
     return t[0].upper() + t[1:]
@@ -472,6 +567,10 @@ def _derive_activity_once(message: str) -> str | None:
     stripped = re.sub(r"\bmy\s+", " ", stripped, flags=re.I)
     stripped = re.sub(r"\s+", " ", stripped)
     stripped = re.sub(r"^[\s:,;.\-\"']+|[\s:,;.\-\"']+$", "", stripped)
+    # Drop a trailing generic "event" wrapper ("gym event" -> "gym").
+    trimmed = re.sub(r"\s+(?:calendar\s+)?events?$", "", stripped, flags=re.I).strip()
+    if trimmed and trimmed.lower() not in _OBJECT_NOUNS:
+        stripped = trimmed
     low = stripped.lower()
     if not stripped or low in _OBJECT_NOUNS:
         return None
@@ -652,6 +751,16 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
             out["startTime"] = times[0]
         elif not collected.get("endTime"):
             out["endTime"] = times[0]
+    else:
+        # No explicit-clock time — accept a bare-hour range ("gym from 8 to 9",
+        # "dinner 6 to 7") using the daytime heuristic, so a natural request
+        # completes instead of stalling on "what time?".
+        window = hour_range(message)
+        if window:
+            if not have_start:
+                out["startTime"] = window[0]
+            if not collected.get("endTime"):
+                out["endTime"] = window[1]
 
     # Duration.
     minutes = parse_duration(message)
@@ -902,14 +1011,107 @@ def extract_update_event(message: str, collected: dict, asked: list[str], now: d
     return out
 
 
+# "between 2 and 6" / "from 2 to 6" with BARE hours (no am/pm). These are
+# genuinely ambiguous, so only the free-time extractor uses this — event
+# creation keeps requiring an explicit am/pm or 24h clock.
+_BETWEEN_RE = re.compile(
+    r"\b(?:between|from)\s+(\d{1,2})(?::(\d{2}))?\s*"
+    r"(?:and|to|until|till|through|thru|-|–|—)\s+(\d{1,2})(?::(\d{2}))?\b",
+    re.I,
+)
+
+
+def _daytime_hour(h: int) -> int:
+    """A bare hour read as a working-day time: 1-6 -> afternoon (PM), 7-11 ->
+    morning (AM), 12 -> noon. So "between 2 and 6" means 14:00-18:00."""
+    if h == 12:
+        return 12
+    return h + 12 if 1 <= h <= 6 else h
+
+
+def between_window(message: str) -> tuple[str, str] | None:
+    """Parse a bare-hour "between N and M" / "from N to M" window into
+    ``(startTime, endTime)`` HH:MM, or ``None`` when it doesn't apply (no match,
+    or a token carries am/pm — which ``find_times`` already handles)."""
+    m = _BETWEEN_RE.search(message or "")
+    if not m:
+        return None
+    if re.search(r"\d\s*(?:a\.?m|p\.?m)", message[m.start():m.end() + 3], re.I):
+        return None  # explicit am/pm present — leave it to find_times
+    sh, sm, eh, em = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
+    if sh > 23 or eh > 23 or sm > 59 or em > 59:
+        return None
+    start_h, end_h = _daytime_hour(sh), _daytime_hour(eh)
+    if end_h <= start_h:  # e.g. "2 and 10" -> 2pm..10pm
+        alt = eh + 12 if eh <= 11 else eh
+        if alt <= start_h:
+            return None
+        end_h = alt
+    if end_h > 23:
+        return None
+    return f"{start_h:02d}:{sm:02d}", f"{end_h:02d}:{em:02d}"
+
+
+# A bare "N to M" / "N-M" hour range with NO am/pm and NO "between/from" lead —
+# e.g. "8 to 9", "6-7". Both endpoints must be 1-12 to read as clock hours.
+_BARE_RANGE_RE = re.compile(
+    r"\b(\d{1,2})(?::(\d{2}))?\s*(?:to|until|till|through|thru|-|–|—)\s*(\d{1,2})(?::(\d{2}))?\b",
+    re.I,
+)
+# Words right after a range that mean it was a count, not a time ("2 to 3 people",
+# "3-4 weeks") — so those never get read as clock hours.
+_RANGE_COUNT_STOP = re.compile(
+    r"^(?:people|guests?|attendees?|persons?|folks?|of\b|weeks?|days?|months?|years?|"
+    r"times?|hours?|hrs?|minutes?|mins?|km|miles?|kg|lbs?)\b",
+    re.I,
+)
+
+
+def hour_range(message: str) -> tuple[str, str] | None:
+    """A start..end clock window from a bare-hour range, applying the daytime
+    heuristic ("8 to 9" -> 08:00-09:00, "6 to 7" -> 18:00-19:00). Handles both
+    "between/from N to M" (via :func:`between_window`) and a bare "N to M"/"N-M".
+    Returns ``None`` when there is no range, an am/pm is present (``find_times``
+    owns that), an endpoint is out of 1-12, or the range is really a count."""
+    window = between_window(message)
+    if window:
+        return window
+    m = _BARE_RANGE_RE.search(message or "")
+    if not m:
+        return None
+    if re.search(r"\d\s*(?:a\.?m|p\.?m)", message, re.I):
+        return None  # explicit am/pm — find_times handles it
+    sh, sm, eh, em = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
+    if not (1 <= sh <= 12 and 1 <= eh <= 12) or sm > 59 or em > 59:
+        return None
+    if _RANGE_COUNT_STOP.match(message[m.end():].lstrip()):
+        return None
+    start_h, end_h = _daytime_hour(sh), _daytime_hour(eh)
+    if end_h <= start_h:  # e.g. "6 to 7" -> 18:00 then 7 -> 19:00
+        alt = eh + 12 if eh <= 11 else eh
+        if alt <= start_h:
+            return None
+        end_h = alt
+    if end_h > 23:
+        return None
+    return f"{start_h:02d}:{sm:02d}", f"{end_h:02d}:{em:02d}"
+
+
 def extract_calendar_free(message: str, collected: dict, now: datetime | None) -> dict:
     """Pull date/time window for a free/busy check."""
     out = dict(extract_event_query(message, collected, now))
-    times = find_times(message)
-    if times and not collected.get("startTime"):
-        out["startTime"] = times[0]
-    if len(times) >= 2 and not collected.get("endTime"):
-        out["endTime"] = times[1]
+    window = between_window(message)
+    if window:
+        if not collected.get("startTime"):
+            out["startTime"] = window[0]
+        if not collected.get("endTime"):
+            out["endTime"] = window[1]
+    else:
+        times = find_times(message)
+        if times and not collected.get("startTime"):
+            out["startTime"] = times[0]
+        if len(times) >= 2 and not collected.get("endTime"):
+            out["endTime"] = times[1]
     minutes = parse_duration(message)
     if minutes and not collected.get("duration"):
         out["duration"] = minutes

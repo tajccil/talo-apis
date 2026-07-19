@@ -171,7 +171,20 @@ def test_collect_resolves_and_routes_task_writes(app, make_user, monkeypatch, me
     _connect(user, "microsoft", "microsoft_todo", "m1")
     monkeypatch.setattr(collect_service, "_resolve_task_by_title",
                         lambda u, provider, title: ("TID", None))
+    # A connected write is now executed by the backend — capture the params it
+    # runs with (proving the tool + resolved task_id are correct) via a spy.
+    captured = {}
+
+    def fake_run(u, t, params, confirmed=False):
+        captured["tool"] = t
+        captured["params"] = params
+        return {"mode": "write", "tool": t, "executed": True, "result": {"status": "ok"}}
+
+    monkeypatch.setattr(collect_service.execution_policy, "run", fake_run)
+
     result = collect_service.collect(user, app.config, message, state={})
     assert result["tool"] == tool
     assert result["complete"] is True
-    assert result["payload"]["task_id"] == "TID"
+    assert result["executed"] is True
+    assert captured["tool"] == tool
+    assert captured["params"]["task_id"] == "TID"

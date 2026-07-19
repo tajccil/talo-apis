@@ -197,6 +197,77 @@ def _update(payload: dict, result: dict | None = None) -> str:
     )
 
 
+def _iso(value):
+    """Normalize a start/end that may be an ISO string OR a Google-shaped
+    ``{"dateTime": ...}`` / ``{"date": ...}`` dict (Meet's execute result carries
+    the latter) down to a plain ISO string."""
+    if isinstance(value, dict):
+        return value.get("dateTime") or value.get("date")
+    return value
+
+
+def _date_label(value) -> str:
+    iso = _iso(value)
+    dt = _parse(iso)
+    return _day(dt) if dt else (str(iso) if iso else "")
+
+
+def _time_label(value) -> str:
+    dt = _parse(_iso(value))
+    return _clock(dt) if dt else ""
+
+
+def _event_success(kind: str, payload: dict, result: dict) -> dict:
+    """The structured card fields for a created/updated/deleted calendar event.
+
+    Prefers the connector result (authoritative — carries the real id, links and
+    the times the server stored) and falls back to the compiled payload."""
+    start = result.get("start") or payload.get("start")
+    end = result.get("end") or payload.get("end")
+    guests = [str(g) for g in (result.get("attendees") or payload.get("attendees") or []) if g]
+    return {
+        "kind": kind,
+        "title": result.get("title") or payload.get("title"),
+        "date": _date_label(start),
+        "start": _time_label(start),
+        "end": _time_label(end),
+        "guests": guests,
+        "meet_link": result.get("hangout_link") or result.get("meeting_url") or payload.get("meet_link"),
+        "calendar": result.get("calendar_id") or payload.get("calendar_id") or "primary",
+        "event_id": result.get("event_id") or payload.get("event_id"),
+        "html_link": result.get("html_link"),
+    }
+
+
+def success(intent: str | None, payload: dict | None, result: dict | None = None) -> dict | None:
+    """A structured "here's exactly what happened" object for a completed write,
+    so every client can render a titled success card (title/date/start/end/guests/
+    meet link/calendar) instead of re-deriving it from a raw payload. Returns
+    ``None`` for intents without a structured card."""
+    p = payload or {}
+    r = result if isinstance(result, dict) else {}
+    if intent in ("create_calendar_event", "create_meeting", "create_reminder"):
+        kind = {
+            "create_calendar_event": "calendar_event_created",
+            "create_meeting": "meeting_created",
+            "create_reminder": "reminder_created",
+        }[intent]
+        return _event_success(kind, p, r)
+    if intent == "update_calendar_event":
+        return _event_success("calendar_event_updated", p, r)
+    if intent == "cancel_calendar_event":
+        return _event_success("calendar_event_deleted", p, r)
+    if intent == "create_task":
+        return {"kind": "task_created", "title": p.get("title"),
+                "due": _date_label(p.get("due")) if p.get("due") else None,
+                "status": r.get("status") or "needsAction"}
+    if intent == "create_contact":
+        return {"kind": "contact_created",
+                "name": " ".join(x for x in (p.get("given_name"), p.get("family_name")) if x) or None,
+                "email": p.get("email"), "phone": p.get("phone")}
+    return None
+
+
 def describe(intent: str | None, payload: dict | None, result: dict | None = None) -> str | None:
     """One sentence describing a completed write, or None for unknown intents."""
     p = payload or {}

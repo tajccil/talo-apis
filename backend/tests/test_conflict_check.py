@@ -11,6 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.automation import calendar_flow, collect_service, conflict_check
+from tests.test_event_resolution import _mock_calendar_list
 from app.integrations.core import scope_registry
 
 TZ = ZoneInfo("Asia/Kolkata")
@@ -202,6 +203,7 @@ def _connect_calendar(user, connect_account):
 def test_collect_pauses_on_conflict_then_uses_suggested_slot(app, make_user, connect_account, monkeypatch):
     user = make_user()
     _connect_calendar(user, connect_account)
+    _mock_calendar_list(monkeypatch, [])  # so the resolved create actually executes
     monkeypatch.setattr(
         calendar_flow, "list_events_between",
         lambda u, provider, start, end: [
@@ -220,13 +222,16 @@ def test_collect_pauses_on_conflict_then_uses_suggested_slot(app, make_user, con
         user, app.config, "use that slot", turn1["state"], now=NOW,
     )
     assert turn2["complete"] is True
-    assert turn2["payload"]["start"] == "2026-07-15T16:05:00"
-    assert turn2["payload"]["end"] == "2026-07-15T16:35:00"
+    # The suggested slot's time flows into the executed event.
+    assert turn2["executed"] is True
+    assert turn2["result"]["start"] == "2026-07-15T16:05:00"
+    assert turn2["result"]["end"] == "2026-07-15T16:35:00"
 
 
 def test_collect_conflict_proceed_anyway_keeps_the_original_time(app, make_user, connect_account, monkeypatch):
     user = make_user()
     _connect_calendar(user, connect_account)
+    _mock_calendar_list(monkeypatch, [])  # so the resolved create actually executes
     monkeypatch.setattr(
         calendar_flow, "list_events_between",
         lambda u, provider, start, end: [
@@ -239,8 +244,9 @@ def test_collect_conflict_proceed_anyway_keeps_the_original_time(app, make_user,
     )
     turn2 = collect_service.collect(user, app.config, "schedule it anyway", turn1["state"], now=NOW)
     assert turn2["complete"] is True
-    assert turn2["payload"]["start"] == "2026-07-15T16:00:00"
-    assert turn2["payload"]["end"] == "2026-07-15T16:30:00"
+    assert turn2["executed"] is True
+    assert turn2["result"]["start"] == "2026-07-15T16:00:00"
+    assert turn2["result"]["end"] == "2026-07-15T16:30:00"
 
 
 def test_collect_conflict_cancel_abandons_the_request(app, make_user, connect_account, monkeypatch):

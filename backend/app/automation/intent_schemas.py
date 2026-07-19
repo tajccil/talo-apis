@@ -622,6 +622,11 @@ class _CancelEventSchema(IntentSchema):
             payload["event_id"] = collected["event_id"]
         if not _is_blank(collected.get("title")):
             payload["title"] = collected["title"]
+        # Recurring-delete scope: "instance" (default) | "following" | "series".
+        # Only set when the scoped-cancel flow resolved a choice (see
+        # collect_service's pending_delete_scope), so a plain delete is unchanged.
+        if collected.get("delete_scope") in ("instance", "following", "series"):
+            payload["delete_scope"] = collected["delete_scope"]
         return payload
 
 

@@ -30,6 +30,28 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, timedelta
 
+from app.automation import slot_filler  # dependency-free (re/datetime only) — no cycle
+
+# Month/weekday vocab for recognising a specific calendar date after "from"
+# ("emails from July 10", "from Monday", "from 2026-07-10"). Reuses slot_filler's
+# month table; email search reads BACKWARD in time, so these resolve to the most
+# recent past occurrence (unlike slot_filler.resolve_date, which is future-first).
+_MONTH_ALT = "|".join(sorted(slot_filler._MONTHS, key=len, reverse=True))
+_WEEKDAY_NUM = {
+    "monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1, "wednesday": 2,
+    "wed": 2, "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "friday": 4,
+    "fri": 4, "saturday": 5, "sat": 5, "sunday": 6, "sun": 6,
+}
+_MONTH_DAY_RE = re.compile(rf"\b({_MONTH_ALT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?\b", re.I)
+_DAY_MONTH_RE = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_ALT})\.?(?:,?\s*(\d{{4}}))?\b", re.I)
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
+_WEEKDAY_RE = re.compile(
+    r"\b(this\s+|last\s+|past\s+|previous\s+)?"
+    r"(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun)\b",
+    re.I,
+)
+
 # If the caller already used a Gmail operator we assume the query is real Gmail
 # syntax and leave it untouched (idempotent — safe to call more than once).
 _OPERATOR_RE = re.compile(
@@ -102,11 +124,16 @@ _ACTION_CATEGORY_TERMS: list[tuple[re.Pattern, str]] = [
 ]
 
 # Words that end a sender-name capture early, so "from John Smith about the
-# invoice" yields "John Smith", not "John Smith about the invoice".
+# invoice" yields "John Smith", not "John Smith about the invoice". Includes date
+# words ("on July 10", "last week", month names) so a sender never swallows a
+# trailing date clause ("from Taj on July 10" -> "Taj").
 _SENDER_BOUNDARY_WORDS = {
     "about", "regarding", "concerning", "today", "tonight", "yesterday",
     "unread", "with", "that", "which", "and", "or", "who", "please",
-} | _DOW
+    "on", "last", "past", "previous", "this", "next", "since", "before",
+    "after", "during", "morning", "afternoon", "evening", "night",
+    "attachment", "attachments", "attached", "starred", "important",
+} | _DOW | set(slot_filler._MONTHS)
 
 
 def _today(now: datetime | None) -> date:
@@ -119,6 +146,85 @@ def _today(now: datetime | None) -> date:
 
 def _gdate(d: date) -> str:
     return d.strftime("%Y/%m/%d")
+
+
+def _single_day(d: date) -> str:
+    """Gmail clause matching exactly one calendar day."""
+    return f"after:{_gdate(d)} before:{_gdate(d + timedelta(days=1))}"
+
+
+def _past_orient(d: date, today: date, had_year: bool) -> date:
+    """Email dates are in the past: with no explicit year, a future date ("July
+    25" when today is July 19) most likely meant last year."""
+    if not had_year and d > today:
+        try:
+            return d.replace(year=d.year - 1)
+        except ValueError:
+            pass
+    return d
+
+
+def _extract_specific_date(text: str, today: date) -> tuple[str | None, str | None]:
+    """A single calendar date named in ``text`` — a month/day ("July 10", "10
+    June"), an ISO date, a numeric ``d/m`` date, or a weekday ("Monday", "last
+    Friday") — as ``(gmail_clause, matched_substring)`` resolved backward in
+    time, or ``(None, None)``. The matched substring lets the caller consume it
+    so it isn't re-read as a sender or a leftover keyword."""
+    m = _ISO_DATE_RE.search(text)
+    if m:
+        try:
+            return _single_day(date(int(m.group(1)), int(m.group(2)), int(m.group(3)))), m.group(0)
+        except ValueError:
+            pass
+    for rx, order in ((_MONTH_DAY_RE, "md"), (_DAY_MONTH_RE, "dm")):
+        m = rx.search(text)
+        if m:
+            mon_name, day_str, year = (m.group(1), m.group(2), m.group(3)) if order == "md" \
+                else (m.group(2), m.group(1), m.group(3))
+            try:
+                d = date(int(year) if year else today.year, slot_filler._MONTHS[mon_name.lower()], int(day_str))
+            except (ValueError, KeyError):
+                continue
+            return _single_day(_past_orient(d, today, bool(year))), m.group(0)
+    m = _NUMERIC_DATE_RE.search(text)
+    if m:
+        a, b, year = int(m.group(1)), int(m.group(2)), m.group(3)
+        yr = (2000 + int(year) if int(year) < 100 else int(year)) if year else today.year
+        for day_, mon_ in ((a, b), (b, a)):  # day-first, then month-first
+            try:
+                d = date(yr, mon_, day_)
+            except ValueError:
+                continue
+            return _single_day(_past_orient(d, today, bool(year))), m.group(0)
+    m = _WEEKDAY_RE.search(text)
+    if m:
+        wd = _WEEKDAY_NUM[m.group(2).lower()]
+        back = (today.weekday() - wd) % 7
+        # A bare weekday means the most recent PAST one; "this Monday" can be today.
+        if back == 0 and not (m.group(1) or "").lower().startswith("this"):
+            back = 7
+        return _single_day(today - timedelta(days=back)), m.group(0)
+    return None, None
+
+
+def _hint_is_date(hint: str) -> bool:
+    """True when a candidate sender hint is really a date/time expression ("July
+    10", "Monday", "2026-07-10", "this morning") — never a person to search by."""
+    t = (hint or "").strip().lower()
+    if not t:
+        return False
+    if (_ISO_DATE_RE.search(t) or _NUMERIC_DATE_RE.search(t)
+            or _MONTH_DAY_RE.search(t) or _DAY_MONTH_RE.search(t)):
+        return True
+    if re.fullmatch(r"(?:this\s+|last\s+|past\s+|next\s+)?"
+                    r"(?:monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|"
+                    r"friday|fri|saturday|sat|sunday|sun)", t):
+        return True
+    if t in slot_filler._MONTHS:
+        return True
+    if re.fullmatch(r"(?:this\s+|last\s+|yesterday\s*)?(?:morning|afternoon|evening|night|noon)", t):
+        return True
+    return False
 
 
 def extract_sender_hint(text: str) -> str | None:
@@ -141,6 +247,10 @@ def extract_sender_hint(text: str) -> str | None:
         return None
     hint = " ".join(hint_tokens)
     if hint.isdigit() or hint.lower() in ({"today", "yesterday", "me", "now"} | _DOW):
+        return None
+    # A date/time expression after "from" ("from July 10", "from Monday") is a
+    # date filter, never a person — leave it for the date extractor.
+    if _hint_is_date(hint):
         return None
     return hint
 
@@ -198,9 +308,10 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
         consumed = re.sub(pattern, " ", consumed, flags=re.I)
 
     # --- date range ---
-    if re.search(r"\b(today|tonight)\b", low):
+    if re.search(r"\b(today|tonight)\b", low) or re.search(r"\bthis\s+(morning|afternoon|evening|night)\b", low):
         parts.append(f"after:{_gdate(today)} before:{_gdate(today + timedelta(days=1))}")
         take(r"\b(today|tonight)\b")
+        take(r"\bthis\s+(morning|afternoon|evening|night)\b")
     elif re.search(r"\byesterday\b", low):
         parts.append(f"after:{_gdate(today - timedelta(days=1))} before:{_gdate(today)}")
         take(r"\byesterday\b")
@@ -215,6 +326,15 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
         elif re.search(r"\b(this|last|past|previous)\s+month\b", low):
             parts.append("newer_than:30d")
             take(r"\b(this|last|past|previous)\s+month\b")
+
+    # --- specific calendar date ("from July 10", "on Monday", "2026-07-10") ---
+    # Only when no relative range above already set the window. Consumed so the
+    # date is never mistaken for a sender ("from July 10") or a leftover keyword.
+    if not any(p.startswith(("after:", "newer_than:")) for p in parts):
+        date_clause, matched = _extract_specific_date(consumed, today)
+        if date_clause:
+            parts.append(date_clause)
+            take(re.escape(matched))
 
     # --- flags ---
     if re.search(r"\bunread\b", low):
@@ -254,6 +374,28 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
     parts.extend(words)
 
     return " ".join(p for p in parts if p).strip() or "in:inbox"
+
+
+def has_filters_beyond_unread(message: str) -> bool:
+    """True when a mail request carries a filter that a plain "list unread" can't
+    honour — a sender, a date, a folder/category, an attachment or action
+    category. Used to promote "unread emails from Taj" / "unread from yesterday"
+    from ``gmail_list_unread`` (which ignores everything but the unread flag) to a
+    full ``gmail_search_messages`` so the sender/date survive."""
+    low = (message or "").lower()
+    if extract_sender_hint(message):
+        return True
+    if _TIME_CUE_RE.search(low):
+        return True
+    if _extract_specific_date(low, _today(None))[0]:
+        return True
+    if re.search(r"\b(attachment|attachments|attached)\b", low):
+        return True
+    if any(p.search(low) for p, _ in _FOLDER_OPERATORS):
+        return True
+    if any(p.search(low) for p, _ in _ACTION_CATEGORY_TERMS):
+        return True
+    return False
 
 
 def is_search_refinement(text: str) -> bool:

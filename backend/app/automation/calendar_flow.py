@@ -65,6 +65,29 @@ _TIME_OF_DAY = re.compile(
     re.I,
 )
 
+# A concrete day/date ("tomorrow", "on friday", "next week", "25 jun", "3/4") is
+# also strong scheduling evidence, so a create verb + a day is a create even when
+# the activity has no calendar noun ("create dinner tomorrow", "book haircut friday").
+_DATE_CUE = re.compile(
+    r"\b(?:today|tonight|tomorrow|tmrw|tmw|tomorow|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|"
+    r"jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
+    r"january|february|march|april|june|july|august|september|october|november|december)\b"
+    r"|\bnext\s+\w+|\bthis\s+(?:week|weekend|month|morning|afternoon|evening)\b"
+    r"|\bcoming\s+\w+|\bin\s+\d+\s+(?:days?|weeks?)\b|\b\d{1,2}[/-]\d{1,2}\b",
+    re.I,
+)
+
+
+def _has_when_cue(low: str) -> bool:
+    """True when the message pins a concrete day or time (a clock time, a bare
+    hour range like "8 to 9", or a date/day). Used to treat "<create verb>
+    <activity> <when>" as an event even without a calendar noun."""
+    if _TIME_OF_DAY.search(low) or _DATE_CUE.search(low):
+        return True
+    return slot_filler.hour_range(low) is not None
+
 # Casual scheduling: an everyday statement of intent to DO an activity
 # ("I want to go swimming tomorrow", "I'd like to go to the gym every Thursday").
 # There is no create verb or calendar noun, so we recognise the intention itself —
@@ -192,11 +215,14 @@ def classify_calendar_intent(message: str) -> str | None:
     # long as there is any scheduling cue (a calendar noun, a meet/sync synonym, a
     # misspelled "calender", or a clock time) build the event -- never read it back.
     create_verb = any(w in low for w in CREATE_WORDS) or invites_someone
-    if create_verb and not email_context and (
+    if create_verb and not email_context and not task_context and (
         any(n in low for n in CALENDAR_NOUNS)
         or any(n in low for n in CALENDAR_NOUN_CUES)
         or _TIME_OF_DAY.search(low)
         or invites_someone  # "invite Taj" alone is calendar intent even with no noun/time yet
+        # "create dinner tomorrow", "book haircut friday 3pm": a create verb plus
+        # a concrete day/time is an event even when the activity names no noun.
+        or _has_when_cue(low)
     ):
         return "calendar_create_event"
 
@@ -211,6 +237,11 @@ def classify_calendar_intent(message: str) -> str | None:
             "what's on my calendar", "whats on my calendar",
             "on my calendar", "my schedule", "my agenda", "list events",
             "show events", "upcoming events",
+            # "anything planned tomorrow?" / "anything scheduled" / "what's
+            # planned" — natural ways to ask for the agenda with no explicit
+            # calendar noun.
+            "anything planned", "anything scheduled",
+            "what's planned", "whats planned", "do i have anything planned",
         )
     ) or (any(w in low for w in LIST_WORDS) and "calendar" in low):
         return "calendar_list_events"
@@ -373,6 +404,32 @@ def list_events_between(user, provider: str, start: datetime, end: datetime) -> 
         "time_min": start.isoformat(), "time_max": end.isoformat(), "max_results": 50,
     })
     return resp.get("events") or []
+
+
+def recurrence_info(user, provider: str, event_id: str | None, calendar_id: str | None = None) -> dict:
+    """Whether an event is part of a recurring series (Google only, for now).
+
+    One live GET on the resolved ``event_id`` — path-independent, so it works
+    the same whether the event was resolved from memory, a single match, or a
+    tapped selection card (which carries only the id). Best-effort: any failure
+    (not connected, transient API error, unknown id) reports "not recurring" so
+    a plain delete proceeds rather than erroring.
+    """
+    if not event_id or provider != "google":
+        return {"is_recurring": False, "recurring_event_id": None}
+    try:
+        conn = google_registry.get_connector("calendar", user)
+        resp = conn.execute_read_action(
+            "get_event", {"event_id": event_id, "calendar_id": calendar_id or "primary"},
+        )
+    except Exception:  # noqa: BLE001 — never block a delete on a failed lookup
+        return {"is_recurring": False, "recurring_event_id": None}
+    recurring_event_id = resp.get("recurring_event_id")
+    recurrence = resp.get("recurrence")
+    return {
+        "is_recurring": bool(recurring_event_id or recurrence),
+        "recurring_event_id": recurring_event_id,
+    }
 
 
 def search_events_for_resolution(user, provider: str, collected: dict, now: datetime) -> list[dict]:

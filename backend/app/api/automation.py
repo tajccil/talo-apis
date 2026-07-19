@@ -410,7 +410,18 @@ def execute():
     prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
+    conversation_id = data.get("conversation_id")
     outcome = execution_policy.run(g.current_user, tool, params, confirmed=confirmed)
+    # Persist the result set so a follow-up ("open the first one", "summarise it")
+    # resolves from conversation memory — done for EVERY mail search here, since
+    # the list view runs through /execute (only the deep-read path persists in
+    # collect_service). Captured from the FULL result before any trim drops ids.
+    if conversation_id and tool in ("gmail_search_messages", "outlook_mail_search_messages"):
+        result = outcome.get("result")
+        if isinstance(result, dict) and isinstance(result.get("messages"), list):
+            collect_service._remember_email_context(
+                conversation_id, email_flow.email_context_results(result["messages"]),
+            )
     if trim_mail_list and tool in ("gmail_search_messages", "outlook_mail_search_messages"):
         result = outcome.get("result")
         if isinstance(result, dict) and isinstance(result.get("messages"), list):

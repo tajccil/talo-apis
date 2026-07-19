@@ -32,6 +32,21 @@ class Conversation(Document):
     # round-trips ``state`` forward for ``matched: true`` turns -- see
     # app.automation.email_flow / collect_service._recall_email_context.
     email_context = DictField()
+    # An unfinished slot-filling action ("Create dinner tomorrow" before the time
+    # is known) stashed when the user switches topics, so it survives a prose
+    # reply (which drops the client-carried ``state``) and can be resumed later
+    # ("continue the dinner event"). Shape: ``{"intent", "collected", "asked",
+    # "updated_at"}``. Stored server-side for the same reason as ``email_context``
+    # above. See collect_service._recall_pending_action / _remember_pending_action.
+    pending_action = DictField()
+    # A pending CONFIRMATION the assistant is waiting on ("is this who you meant?
+    # (yes/no)", "schedule anyway?", "this / following / series"), stored as the
+    # full carried ``state`` (intent + collected + asked + calendar_context). Kept
+    # server-side so a client that drops ``state`` for a ``matched: false`` confirm
+    # reply can still resume it: the next affirmation ("yes"/"go ahead") is
+    # answered against this instead of dead-ending. See
+    # collect_service._remember_pending_confirm / _recall_pending_confirm.
+    pending_confirm = DictField()
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 

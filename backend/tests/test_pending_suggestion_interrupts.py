@@ -86,11 +86,14 @@ def test_proceed_reply_still_works_after_conflict(app, make_user, connect_accoun
     by the new unrelated-intent check (it's checked first)."""
     user = make_user()
     connect_account(user, scope_registry.scopes_for("calendar"))
+    from tests.test_event_resolution import _mock_calendar_list
+    _mock_calendar_list(monkeypatch, [])  # resolved create executes (backend-owned)
     turn1 = _pending_conflict_turn1(user, app, monkeypatch)
 
     turn2 = collect_service.collect(user, app.config, "schedule it anyway", turn1["state"], now=NOW)
     assert turn2["complete"] is True
-    assert turn2["payload"]["start"] == "2026-07-15T16:00:00"
+    assert turn2["executed"] is True
+    assert turn2["result"]["start"] == "2026-07-15T16:00:00"
 
 
 # --- pending_attendee_confirm --------------------------------------------

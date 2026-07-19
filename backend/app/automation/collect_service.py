@@ -5,7 +5,7 @@ import logging
 import queue
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 from flask import current_app
@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
 from app.automation import (
+    action_summary,
     attachment_qa,
     attendee_resolution,
     calendar_flow,
@@ -25,6 +26,7 @@ from app.automation import (
     daily_overview,
     email_flow,
     event_resolution,
+    execution_policy,
     free_time,
     gmail_query,
     intent_router,
@@ -39,9 +41,11 @@ from app.automation import (
     vision,
 )
 from app.integrations.core import permission_policy as pp
+from app.integrations.core.permission_policy import IntegrationError, UpstreamServiceError
 from app.integrations.core import scope_registry
 from app.models.chat_message import CONTENT_TEXT, ROLE_ASSISTANT, MessageContent
 from app.models.conversation import Conversation
+from app.models.types import utcnow
 from app.services import chat_message_service, freshness_service, post_turn_service
 
 log = logging.getLogger(__name__)
@@ -188,6 +192,160 @@ def _remember_email_context(conversation_id, results: list[dict]) -> None:
         )
     except Exception:  # noqa: BLE001
         pass
+
+
+# --- pending-action persistence (G1) -----------------------------------------
+
+_PENDING_TTL_SECONDS = 24 * 3600  # a stashed action older than this is stale
+
+# Words that mean "go back to the thing we were doing" — the explicit resume
+# trigger. Kept specific so ordinary messages never accidentally resume.
+_RESUME_RE = re.compile(
+    r"\b(continue|resume|go back to|back to|finish|carry on with|pick up)\b", re.I,
+)
+
+# Fields whose presence means a create/collection has real progress worth
+# stashing (a bare intent with nothing filled isn't worth resuming).
+_PROGRESS_FIELDS = ("title", "startDate", "startTime", "endTime", "attendees", "location", "query")
+
+
+def _recall_pending_action(conversation_id) -> dict | None:
+    """The unfinished action stashed in this conversation, or ``None``. Ignores
+    (and best-effort clears) an entry older than the TTL. Read-only-ish; never
+    raises — mirrors ``_recall_email_context``."""
+    if not conversation_id:
+        return None
+    try:
+        conv = Conversation.objects(id=conversation_id).only("pending_action").first()
+        pa = conv.pending_action if conv and conv.pending_action else None
+        if not pa or not pa.get("intent"):
+            return None
+        ts = pa.get("updated_at")
+        if isinstance(ts, datetime):
+            # Mongo returns naive UTC; utcnow() is aware — normalize before diff.
+            ts_aware = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+            if (utcnow() - ts_aware).total_seconds() > _PENDING_TTL_SECONDS:
+                _clear_pending_action(conversation_id)
+                return None
+        return pa
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remember_pending_action(conversation_id, intent: str, collected: dict, asked: list) -> None:
+    """Stash an unfinished action so a later "continue …" resumes it. No-op when
+    there is no real progress to keep, or no conversation to store it on. Best
+    effort; never raises."""
+    if not conversation_id or not intent:
+        return
+    collected = collected or {}
+    if not any(collected.get(k) not in (None, "", [], {}) for k in _PROGRESS_FIELDS):
+        return
+    try:
+        Conversation.objects(id=conversation_id).update_one(set__pending_action={
+            "intent": intent,
+            "collected": dict(collected),
+            "asked": list(asked or []),
+            "updated_at": utcnow(),
+        })
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clear_pending_action(conversation_id, only_intent: str | None = None) -> None:
+    """Drop the stashed action. When ``only_intent`` is given, clear only if the
+    stored action has that intent (so completing an unrelated action doesn't wipe
+    a still-pending one). Best-effort; never raises."""
+    if not conversation_id:
+        return
+    try:
+        if only_intent is not None:
+            conv = Conversation.objects(id=conversation_id).only("pending_action").first()
+            pa = conv.pending_action if conv else None
+            if not pa or pa.get("intent") != only_intent:
+                return
+        Conversation.objects(id=conversation_id).update_one(unset__pending_action=1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --- pending-confirmation recovery (survives a client that drops `state`) ----
+# Confirm-style replies that carry a resumable `state` the client might not echo
+# back (only clarify_provider is round-tripped by the current frontend).
+_CONFIRM_REPLIES = frozenset({
+    "attendee_confirm", "schedule_conflict", "delete_scope", "clarify_provider",
+    "event_selection",
+})
+
+
+def _recall_pending_confirm(conversation_id) -> dict | None:
+    """The stashed pending confirmation state, or None (TTL-guarded like the
+    pending action). Never raises."""
+    if not conversation_id:
+        return None
+    try:
+        conv = Conversation.objects(id=conversation_id).only("pending_confirm").first()
+        pc = conv.pending_confirm if conv and conv.pending_confirm else None
+        if not pc:
+            return None
+        ts = pc.get("updated_at")
+        if isinstance(ts, datetime):
+            ts_aware = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+            if (utcnow() - ts_aware).total_seconds() > _PENDING_TTL_SECONDS:
+                _clear_pending_confirm(conversation_id)
+                return None
+        return pc.get("state")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remember_pending_confirm(conversation_id, state: dict) -> None:
+    """Stash the full carried ``state`` behind a confirm prompt so a client that
+    drops it can still resume the confirmation. Best-effort; never raises."""
+    if not conversation_id or not isinstance(state, dict):
+        return
+    try:
+        Conversation.objects(id=conversation_id).update_one(
+            set__pending_confirm={"state": dict(state), "updated_at": utcnow()},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clear_pending_confirm(conversation_id) -> None:
+    if not conversation_id:
+        return
+    try:
+        Conversation.objects(id=conversation_id).update_one(unset__pending_confirm=1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _looks_like_confirm_answer(message: str) -> bool:
+    """True when a bare message reads as an answer to a yes/no/pick confirm prompt
+    — an affirmation, a decline, a bare number, or a typed email — the only cases
+    where recovering a dropped pending confirmation is safe (a fresh command must
+    still start fresh)."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    return (
+        slot_filler.is_affirmation(text)
+        or slot_filler.is_decline(text)
+        or text.isdigit()
+        or bool(slot_filler.find_emails(text))
+    )
+
+
+def _different_domain(tool_a: str | None, tool_b: str | None) -> bool:
+    """True when two tools belong to different connectors (e.g. gmail vs
+    calendar) — the signal that a mid-collection message is a genuine topic
+    switch rather than an answer to the pending question."""
+    spec_a = tool_registry.get_spec(tool_a) if tool_a else None
+    spec_b = tool_registry.get_spec(tool_b) if tool_b else None
+    ca = spec_a.connector_key if spec_a else None
+    cb = spec_b.connector_key if spec_b else None
+    return bool(ca and cb and ca != cb)
 
 
 def _route_by_connection(user, tool: str | None, message: str, preferred: str | None = None):
@@ -407,11 +565,16 @@ def _demote_meet(tool: str | None, message: str) -> str | None:
 
 
 def _detect_tool(config, message: str, history: str | None = None,
-                  now: datetime | None = None) -> str | None:
+                  now: datetime | None = None, skip_knowledge: bool = False) -> str | None:
     """Pick the tool (or intent) for a brand-new request.
 
     Calendar rules run first, then the keyword router, then the LLM. May return
     an intent name where intents share a tool — see ``intent_schemas.resolve``.
+
+    ``skip_knowledge`` bypasses the knowledge-base sentinel so a recall query that
+    the knowledge base couldn't answer can be re-detected against live connectors
+    (e.g. "emails from Taj" falls back to a live Gmail search) instead of dead-
+    ending on an empty knowledge answer.
     """
     # Recall/aggregate questions ("what did Sarah ask me yesterday?", "everything
     # about John", "what emails do I have from Microsoft") are answered from the
@@ -421,7 +584,7 @@ def _detect_tool(config, message: str, history: str | None = None,
     # an action like "send an email"), and the whole path is gated on
     # KNOWLEDGE_SYNC_ENABLED so it's inert until the feature is on.
     knowledge_enabled = bool(config.get("KNOWLEDGE_SYNC_ENABLED"))
-    if knowledge_enabled and intent_router.knowledge_query_match(message):
+    if knowledge_enabled and not skip_knowledge and intent_router.knowledge_query_match(message):
         return "knowledge_query"
 
     # "did you send it?" / "did you invite Jagan?" / "is it done?" re-checks the
@@ -459,6 +622,13 @@ def _detect_tool(config, message: str, history: str | None = None,
     override = calendar_flow.classify_calendar_intent(message)
     if override:
         return _demote_meet(override, message)
+
+    # "unread emails from Taj" / "unread from yesterday" routes to the bare
+    # unread-list tool on the "unread" keyword alone, which would silently drop
+    # the sender/date. Promote to a full search so every filter survives (the
+    # compiled query still carries is:unread — see build_gmail_query).
+    if tool in ("gmail_list_unread", "outlook_mail_list_unread") and gmail_query.has_filters_beyond_unread(message):
+        return "gmail_search_messages" if tool == "gmail_list_unread" else "outlook_mail_search_messages"
 
     return tool
 
@@ -631,6 +801,82 @@ _CONFLICT_CHECKED_TOOLS = (
 
 def _provider_for_tool(tool: str) -> str:
     return "microsoft" if (tool or "").startswith("outlook_") else "google"
+
+
+# --- recurring-delete scope --------------------------------------------------
+
+_DELETE_SCOPE_OPTIONS = [
+    {"id": "instance", "label": "Just this event"},
+    {"id": "following", "label": "This and all following events"},
+    {"id": "series", "label": "The entire series"},
+]
+
+
+def _delete_scope_prompt(title: str | None) -> str:
+    name = f'"{title}"' if title else "That event"
+    return (
+        f"{name} is a recurring event. Would you like me to delete:\n"
+        "• Just this event\n"
+        "• This and all following events\n"
+        "• The entire series"
+    )
+
+
+# --- person memory -----------------------------------------------------------
+
+# Pronouns that point back at the last person resolved this conversation
+# ("invite him too", "add her"). Kept narrow so an ordinary word never triggers.
+_PERSON_PRONOUN_RE = re.compile(r"\b(him|her|them|that person)\b", re.I)
+
+
+def _remember_person(calendar_context: dict, name: str | None, email: str | None) -> None:
+    """Record the last person resolved (name + email) so a later pronoun
+    reference ("invite him too") resolves without another contact search."""
+    if email:
+        calendar_context["last_person"] = {"name": name, "email": email}
+
+
+def _recalled_person_email(calendar_context: dict, message: str) -> str | None:
+    """The remembered person's email when the message refers to them by pronoun
+    ("him"/"her"/"them"), else ``None``. Enables cross-turn "invite him too" for
+    calendar invites — no email-write capability is involved."""
+    person = calendar_context.get("last_person")
+    if not isinstance(person, dict) or not person.get("email"):
+        return None
+    if _PERSON_PRONOUN_RE.search(message or ""):
+        return person["email"]
+    return None
+
+
+def _interpret_delete_scope(message: str) -> str:
+    """Map a reply to the recurring-delete prompt onto a scope.
+
+    Returns "instance" | "following" | "series" | "cancel" | "unclear".
+    Ordering matters: "this and following" must beat the bare "this" of the
+    instance branch, and an explicit cancel beats everything.
+    """
+    low = (message or "").strip().lower()
+    if not low:
+        return "unclear"
+    flat = low.replace("'", "")
+    if low in ("1", "one", "first"):
+        return "instance"
+    if low in ("2", "two", "second"):
+        return "following"
+    if low in ("3", "three", "third"):
+        return "series"
+    if any(w in flat for w in ("never mind", "nevermind", "cancel", "stop", "leave it", "no thanks", "dont delete")):
+        return "cancel"
+    if any(w in flat for w in ("series", "entire", "whole series", "all events", "all of them",
+                               "everything", "all occurrences", "all instances", "the whole thing")):
+        return "series"
+    if any(w in flat for w in ("following", "future", "onward", "onwards", "from now",
+                               "and after", "rest of", "this and")):
+        return "following"
+    if any(w in flat for w in ("just this", "only this", "this one", "this event", "this occurrence",
+                               "this instance", "single", "just today", "only today", "this")):
+        return "instance"
+    return "unclear"
 
 
 # Intents whose action operates on an existing event, so a carried `event_id`
@@ -944,7 +1190,23 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
         client_ip=client_ip, on_chunk=on_chunk,
     )
     _attach_followups(user, config, message, conversation_id, result)
+    _sync_pending_confirm(conversation_id, result)
     return result
+
+
+def _sync_pending_confirm(conversation_id, result: dict) -> None:
+    """Keep the server-side pending-confirmation stash in step with this turn: save
+    it when the assistant asks a confirm question (so a client that drops `state`
+    can recover it), and drop it once the turn resolves — the action executed, or
+    the flow moved on to anything that isn't another confirm prompt."""
+    if not conversation_id or not isinstance(result, dict):
+        return
+    reply = result.get("reply")
+    state = result.get("state")
+    if reply in _CONFIRM_REPLIES and isinstance(state, dict):
+        _remember_pending_confirm(conversation_id, state)
+    else:
+        _clear_pending_confirm(conversation_id)
 
 
 def _attach_followups(user, config, message: str, conversation_id, result) -> None:
@@ -1006,7 +1268,10 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         if answer:
             return {"matched": False, "reply": "knowledge_reply", "message": answer,
                     "referenced_attachment": referenced, **kdebug}
-        tool = None
+        # The knowledge base had nothing — re-detect against live connectors so a
+        # recall-shaped request ("emails from Taj") still does a live search
+        # instead of dead-ending on an empty answer.
+        tool = _detect_tool(config, message, history=history_text, now=now, skip_knowledge=True)
     if tool == "daily_overview":
         answer = daily_overview.build_answer(user, now, daily_overview.resolve_overview_date(message, now))
         return {"matched": False, "reply": "daily_overview", "message": answer,
@@ -1133,6 +1398,66 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     return schema, collected, asked
 
 
+def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_context: dict) -> dict:
+    """Run a fully-collected WRITE against the live service and build the executed
+    response — a structured success card plus the prose summary, with the affected
+    event recorded in conversation memory so the next turn can act on it ("move
+    it"). Because the frontend used to trigger this via a second ``/approve`` call,
+    doing it here makes the assistant persist the action itself and return the
+    result in one turn.
+
+    On a hard failure returns an ``executed: False`` error reply (never a raw 500).
+    Idempotency: like the old ``/approve``, a retried turn could double-create —
+    a client idempotency key is the intended follow-up, out of scope here.
+    """
+    attempts = 0
+    error_message = None
+    outcome = None
+    while True:
+        attempts += 1
+        try:
+            outcome = execution_policy.run(user, schema.tool, payload, confirmed=True)
+            break
+        except UpstreamServiceError as exc:
+            # Mirror the orchestrator's one-retry-on-transient-upstream pattern
+            # (orchestrator/engine.py) before giving up.
+            if attempts < 2:
+                continue
+            error_message = getattr(exc, "message", str(exc))
+        except IntegrationError as exc:
+            error_message = getattr(exc, "message", str(exc))
+        except Exception:  # noqa: BLE001 — a connector bug must not 500 the chat turn
+            log.exception("collect: execute failed for %s", schema.tool)
+            error_message = "Something went wrong applying that. Please try again."
+        break
+
+    if outcome is None:
+        return {
+            "complete": True, "executed": False, "reply": "execute_error",
+            "message": error_message or "Something went wrong applying that.",
+            "missing_fields": [], "questions": [],
+            "state": _build_state(schema.intent, collected, [], calendar_context),
+        }
+
+    result = outcome.get("result")
+    # Record the affected event into conversation memory (same call /approve makes)
+    # so "move it"/"delete it" resolves the just-created event by reference.
+    chat_state = calendar_flow.enrich_execute_response(
+        schema.tool, payload, result, {"calendar_context": calendar_context},
+    )
+    return {
+        "complete": True,
+        "executed": True,
+        "reply": "executed",
+        "result": result,
+        "summary": action_summary.describe(schema.intent, payload, result),
+        "success": action_summary.success(schema.intent, payload, result),
+        "missing_fields": [],
+        "questions": [],
+        "state": chat_state or _build_state(schema.intent, collected, [], calendar_context),
+    }
+
+
 def _collect_impl(user, config, message: str, state: dict | None, now: datetime | None = None,
                   conversation_id: str | None = None, user_location: dict | None = None,
                   attachment_ids: list | None = None, timezone: str | None = None,
@@ -1141,6 +1466,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     message = (message or "").strip()
     now = now or _now(config, timezone)
     state = state or {}
+    # Recover a pending confirmation the client dropped: if this turn carries no
+    # in-progress state but the user is answering a confirm prompt ("yes", "no", a
+    # number, an email), reload the confirmation stashed server-side so the
+    # workflow resumes instead of dead-ending. Guarded to confirm-shaped answers
+    # so a genuinely new command still starts fresh.
+    if not state.get("intent") and _looks_like_confirm_answer(message):
+        recovered = _recall_pending_confirm(conversation_id)
+        if recovered:
+            state = recovered
     user_location = location_mod.normalize_user_location(user_location)
     # Fall back to the last live location the device pinged so we never ask
     # "where are you?" when we already know — but only if that fix is fresh
@@ -1214,6 +1548,35 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
 
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
+
+    # Resume a pending action stashed when the user switched topics ("continue
+    # the dinner event"). Rehydrate the saved intent/collected so we pick up
+    # where we left off instead of restarting. Only when the client isn't
+    # already carrying that same in-progress action forward.
+    _pending = _recall_pending_action(conversation_id)
+    # Never resume over a still-in-progress DIFFERENT action: only when there is
+    # no live incomplete collection this turn (a completed/terminal carried
+    # state, or none at all). Otherwise "finish this" mid-setup could clobber the
+    # active action with a stale stash of another intent.
+    _carried_incomplete = carried_schema is not None and not carried_schema.is_complete(carried_collected)
+    if (
+        _pending
+        and _RESUME_RE.search(message)
+        and not _carried_incomplete
+        and (carried_schema is None or carried_schema.intent != _pending.get("intent"))
+    ):
+        _resumed_schema = intent_schemas.for_intent(_pending.get("intent"))
+        if _resumed_schema is not None:
+            carried_schema = _resumed_schema
+            carried_collected = dict(_pending.get("collected") or {})
+            state = {
+                **state,
+                "intent": _pending.get("intent"),
+                "collected": carried_collected,
+                "asked": list(_pending.get("asked") or []),
+            }
+            _clear_pending_action(conversation_id)
+
     carried_complete = bool(carried_schema and carried_schema.is_complete(carried_collected))
 
     # A mutating calendar action awaiting a card tap resumes directly on its
@@ -1249,9 +1612,18 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         carried_schema and pending_attendee_confirm
         and carried_schema.intent == pending_attendee_confirm.get("intent")
     )
+    # A "this / following / series" prompt for deleting a recurring event (see
+    # the resolved-event block below). Schema-complete already — that's why it
+    # paused — so it needs its own resumption flag, mirroring pending_conflict.
+    pending_delete_scope = calendar_context.get("pending_delete_scope")
+    resuming_delete_scope = bool(
+        carried_schema and pending_delete_scope
+        and carried_schema.intent == pending_delete_scope.get("intent")
+    )
     mid_collection = bool(
         carried_schema
-        and (not carried_complete or resuming_resolution or resuming_conflict or resuming_attendee_confirm)
+        and (not carried_complete or resuming_resolution or resuming_conflict
+             or resuming_attendee_confirm or resuming_delete_scope)
     )
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
@@ -1377,6 +1749,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                     if isinstance(result, dict):
                         return result
                     schema, collected, asked = result
+                elif not (slot_filler.find_times(message) or slot_filler.resolve_date(message, now)):
+                    # Same-topic reply that neither switches tools nor supplies a
+                    # new time/date. It isn't a recognized yes/no and isn't a
+                    # refinement, so the spec's rule "suggestions must never block
+                    # the user's intent" applies: accept and create rather than
+                    # re-prompting the identical conflict forever. A reply that
+                    # DOES carry a new time/date falls through so normal
+                    # extraction picks it up and the check re-runs on that time.
+                    collected["_conflict_ack"] = True
         elif resuming_attendee_confirm:
             outcome = attendee_resolution.interpret_reply(message, pending_attendee_confirm)
             action = outcome["action"]
@@ -1386,6 +1767,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 if email and email not in existing:
                     existing.append(email)
                 collected["attendees"] = existing
+                # The confirmed contact is enough to create the event — close the
+                # optional "anyone else?" round so it completes and executes now,
+                # rather than asking for more invitees (contact lookup is only an
+                # intermediate step; title/start/end are what a meeting needs).
+                collected["attendees_done"] = True
+                # Remember this person so a later "invite him too" resolves from
+                # memory (the hint the user typed is the best name we have).
+                _remember_person(calendar_context, pending_attendee_confirm.get("hint"), email)
                 calendar_context.pop("pending_attendee_confirm", None)
             elif action == "reject":
                 calendar_context.pop("pending_attendee_confirm", None)
@@ -1422,6 +1811,49 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                         "state": _build_state(schema.intent, collected, list(asked), calendar_context),
                         "referenced_attachment": referenced,
                     }
+        elif resuming_delete_scope:
+            choice = _interpret_delete_scope(message)
+            if choice in ("instance", "following", "series"):
+                # Fold the chosen scope + the remembered event id back in, then
+                # fall through: resolve_event short-circuits on the event_id and
+                # the recurrence re-check below is skipped (`_delete_scope_ack`).
+                collected["event_id"] = pending_delete_scope.get("event_id")
+                collected["calendar_id"] = pending_delete_scope.get("calendar_id") or collected.get("calendar_id")
+                if pending_delete_scope.get("title") and not collected.get("title"):
+                    collected["title"] = pending_delete_scope["title"]
+                collected["delete_scope"] = choice
+                collected["_delete_scope_ack"] = True
+                calendar_context.pop("pending_delete_scope", None)
+            elif choice == "cancel":
+                calendar_context.pop("pending_delete_scope", None)
+                return {
+                    "matched": False, "reply": "delete_scope_cancelled",
+                    "message": "Okay, I've left that recurring event as it is.",
+                    "referenced_attachment": referenced,
+                }
+            else:  # unclear
+                # Latest intent outranks the pending prompt: a genuinely new,
+                # unrelated request re-routes. Otherwise re-ask — deletion is
+                # destructive, so never proceed on an ambiguous reply.
+                switch_tool = _detect_tool(config, message, history=history_text, now=now)
+                if switch_tool and switch_tool != schema.tool:
+                    calendar_context.pop("pending_delete_scope", None)
+                    result = _route_detected_tool(
+                        user, config, message, switch_tool, conversation_id, calendar_context,
+                        carried_schema, carried_collected, list(state.get("asked") or []),
+                        history_text, now, referenced, on_chunk,
+                    )
+                    if isinstance(result, dict):
+                        return result
+                    schema, collected, asked = result
+                else:
+                    return {
+                        "matched": False, "reply": "delete_scope",
+                        "message": _delete_scope_prompt(pending_delete_scope.get("title")),
+                        "delete_scope_options": _DELETE_SCOPE_OPTIONS,
+                        "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                        "referenced_attachment": referenced,
+                    }
         elif not resuming_resolution:
             # The one mid-collection sub-case with no existing signal that the
             # new message might be unrelated (resuming_conflict/resolution are
@@ -1446,7 +1878,34 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             # the pending question instead of recognizing the topic switch --
             # exactly the reported bug.
             switch_tool = _demote_meet(calendar_flow.classify_calendar_intent(message), message)
-            if switch_tool and switch_tool != schema.tool:
+            # A clearly different-DOMAIN request asked mid-collection (e.g. a
+            # Gmail question while filling in a dinner event) is a real topic
+            # switch. Stash the unfinished action first so "continue the dinner"
+            # can resume it, then answer the new request — instead of ignoring
+            # it (the old behaviour: the calendar-only classifier returned None
+            # for a Gmail question, so the email ask was silently dropped and the
+            # pending question re-asked). Uses the full detector, but gated on a
+            # different connector so a genuine field answer ("client meeting",
+            # "7pm") never trips it.
+            if not switch_tool:
+                detected = _detect_tool(config, message, history=history_text, now=now)
+                if detected and _different_domain(detected, schema.tool):
+                    _remember_pending_action(conversation_id, schema.intent, collected, asked)
+                    result = _route_detected_tool(
+                        user, config, message, detected, conversation_id, calendar_context,
+                        None, {}, [], history_text, now, referenced, on_chunk,
+                    )
+                    if isinstance(result, dict):
+                        return result
+                    schema, collected, asked = result
+            elif switch_tool and switch_tool != schema.tool:
+                # Same-domain topic switch (e.g. glancing at the calendar —
+                # "what do I have tomorrow?" — mid create). Stash the unfinished
+                # action first so "continue the dinner" can resume it, then route
+                # the new request. Safe to stash here (unlike the broad-detector
+                # path above) because classify_calendar_intent is the precise,
+                # trusted signal, so this is never a misread field answer.
+                _remember_pending_action(conversation_id, schema.intent, collected, asked)
                 # Confirmed switch -- route this turn fresh, mirroring the
                 # `else:` branch below (route by connection, resolve schema,
                 # seed collected) instead of continuing the stale schema.
@@ -1518,7 +1977,16 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # returns None once the message already carries a literal email instead.
     if schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm:
         hint = slot_filler.extract_attendee_name_hint(message, asked)
-        if hint:
+        # "invite him too" / "add her" — resolve the pronoun to the person we
+        # already resolved this conversation, instead of a fresh contact search.
+        recalled = None if hint else _recalled_person_email(calendar_context, message)
+        if recalled:
+            existing = list(collected.get("attendees") or [])
+            if recalled not in existing:
+                existing.append(recalled)
+            collected["attendees"] = existing
+            collected["attendees_done"] = True
+        elif hint:
             outcome = attendee_resolution.resolve_hint(user, hint)
             if outcome["status"] == attendee_resolution.NEEDS_CONFIRM:
                 prompt = attendee_resolution.build_prompt(hint, outcome["candidates"])
@@ -1571,6 +2039,29 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         ),
         "referenced_attachment": referenced,
     }
+
+    # "When am I free tomorrow?" — a find-free-time read that names a date but
+    # no explicit time window gets the day's REAL open gaps computed across the
+    # whole working day (via free_time), answered as prose, instead of the
+    # schema's 1-hour freebusy default (startTime defaults to 09:00 in compile).
+    # A message that DID name a window ("free between 2 and 6") carries a
+    # startTime, so it falls through to the normal windowed freebusy path.
+    if (
+        schema.tool == "calendar_find_free_time"
+        and collected.get("startDate")
+        and not collected.get("startTime")
+        and base["connected"]
+    ):
+        gaps = free_time.compute_free_windows(
+            user, _provider_for_tool(schema.tool), collected["startDate"], now.tzinfo,
+        )
+        if gaps is not None:
+            return {
+                "matched": False,
+                "reply": "free_time",
+                "message": free_time.phrase_availability(gaps),
+                "referenced_attachment": referenced,
+            }
 
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
@@ -1721,6 +2212,42 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         payload = {**payload, **resolved}
         collected = {**collected, **resolved}
 
+        # Recurring-delete scope: if the resolved cancel target is part of a
+        # series, pause and ask whether to remove just this occurrence, this and
+        # all following, or the whole series — unless the user already chose
+        # (`_delete_scope_ack`, set by the resume branch above). One live GET on
+        # the resolved id (path-independent — works for a tapped selection card,
+        # which carries only the id). Google only. Never blocks: a failed lookup
+        # reports "not recurring", so a plain delete proceeds.
+        if (
+            schema.tool == "calendar_cancel_event"
+            and not collected.get("delete_scope")
+            and not collected.get("_delete_scope_ack")
+            and base["connected"]
+        ):
+            rec = calendar_flow.recurrence_info(
+                user, "google", resolved.get("event_id"), resolved.get("calendar_id"),
+            )
+            if rec.get("is_recurring"):
+                calendar_context["pending_delete_scope"] = {
+                    "intent": schema.intent,
+                    "event_id": resolved.get("event_id"),
+                    "calendar_id": resolved.get("calendar_id"),
+                    "title": resolved.get("title"),
+                }
+                prompt = _delete_scope_prompt(resolved.get("title"))
+                base.update({
+                    "complete": False,
+                    "missing_fields": [],
+                    "questions": [],
+                    "reply": "delete_scope",
+                    "ask": prompt,
+                    "message": prompt,
+                    "delete_scope_options": _DELETE_SCOPE_OPTIONS,
+                    "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                })
+                return base
+
     # Resolve a task's title -> id, but only when connected (the list call needs a
     # live connection; an unconnected user just gets the connect prompt instead).
     if schema.tool in _TASK_RESOLVE_TOOLS and base["connected"]:
@@ -1785,6 +2312,21 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             }
 
     collected.pop("_conflict_ack", None)
+    collected.pop("_delete_scope_ack", None)
+    # This action is now fully collected — drop any stashed copy of the same
+    # action so a later "continue …" doesn't resurrect a finished one.
+    _clear_pending_action(conversation_id, only_intent=schema.intent)
+
+    # Backend-owned execution: once every required field is present and the write's
+    # provider is connected, run the tool now, persist to the live service, and
+    # return a structured success — instead of handing a bare payload back for the
+    # client to approve in a second call. Reads keep their client-driven /execute
+    # path; an unconnected user keeps the preview (payload-only) response so the
+    # "connect this first" flow and its tests are unchanged.
+    if schema.mode == "write" and base["connected"]:
+        base.update(_execute_write_now(user, schema, payload, collected, calendar_context))
+        return base
+
     base.update({
         "complete": True,
         "missing_fields": [],

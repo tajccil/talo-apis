@@ -45,6 +45,11 @@ def _rrule_from_recurrence(recurrence: dict) -> str | None:
         parts.append(f"COUNT={int(end['count'])}")
     elif end.get("type") == "on_date" and end.get("date"):
         parts.append(f"UNTIL={str(end['date']).replace('-', '')}T235959Z")
+    elif end.get("type") == "until_exact" and end.get("datetime"):
+        # A pre-formatted UTC UNTIL (``YYYYMMDDTHHMMSSZ``) — second-precision,
+        # so truncating a *timed* series "this and following" excludes the chosen
+        # instance itself (a day-granularity UNTIL would wrongly keep it).
+        parts.append(f"UNTIL={end['datetime']}")
     return "RRULE:" + ";".join(parts)
 
 
@@ -133,6 +138,65 @@ def _merge_recurrence(base: dict, change: dict) -> dict:
     if change.get("end") is not None:
         merged["end"] = change["end"]
     return merged
+
+
+def _event_start_dt(event: dict | None):
+    """A Google event's start as an aware ``datetime`` (``dateTime`` or all-day
+    ``date``), or ``None``. Kept tolerant — a parse failure is treated as "no
+    start", never an exception, so a scoped cancel degrades to a plain delete."""
+    from datetime import datetime, timezone
+    node = (event or {}).get("start") or {}
+    raw = node.get("dateTime") or node.get("date") if isinstance(node, dict) else None
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _plan_cancel(scope: str, *, event_id: str, recurring_event_id: str | None,
+                 instance_start, master_recurrence, master_start) -> dict:
+    """Pure decision for a scoped recurring cancel — no network, fully testable.
+
+    Returns one of:
+      * ``{"op": "delete", "event_id": <id>}`` — delete that id outright.
+      * ``{"op": "truncate", "master_id": <id>, "recurrence": [<RRULE>]}`` —
+        patch the master so the series ends before ``instance_start``.
+
+    ``scope`` is "instance" | "following" | "series". Anything not a recurring
+    instance (no ``recurring_event_id``) or that can't be truncated safely
+    degrades to a straightforward delete.
+    """
+    from datetime import timedelta, timezone
+
+    if scope == "series":
+        return {"op": "delete", "event_id": recurring_event_id or event_id}
+
+    if scope != "following":  # "instance" / unknown -> just this occurrence
+        return {"op": "delete", "event_id": event_id}
+
+    # --- "this and following" -------------------------------------------------
+    if not recurring_event_id:
+        return {"op": "delete", "event_id": event_id}  # not an instance of a series
+    if instance_start is None:
+        return {"op": "delete", "event_id": recurring_event_id}  # can't place UNTIL -> whole series
+
+    until_dt = instance_start.astimezone(timezone.utc) - timedelta(seconds=1)
+    # First-instance guard: an UNTIL at//before the series start would leave an
+    # empty rule — that's just "delete the whole series".
+    if master_start is not None and until_dt <= master_start.astimezone(timezone.utc):
+        return {"op": "delete", "event_id": recurring_event_id}
+
+    base = _recurrence_from_rrule(_first_rrule(master_recurrence))
+    if not base:
+        return {"op": "delete", "event_id": recurring_event_id}  # no usable rule -> whole series
+    base = {**base, "end": {"type": "until_exact", "datetime": until_dt.strftime("%Y%m%dT%H%M%SZ")}}
+    rrule = _rrule_from_recurrence(base)
+    if not rrule:
+        return {"op": "delete", "event_id": recurring_event_id}
+    return {"op": "truncate", "master_id": recurring_event_id, "recurrence": [rrule]}
 
 
 class CalendarConnector(GoogleConnector):
@@ -279,6 +343,12 @@ class CalendarConnector(GoogleConnector):
             "location": e.get("location"),
             "hangout_link": e.get("hangoutLink"),
             "status": e.get("status"),  # "confirmed" | "cancelled"
+            # Recurrence signals (used by the scoped-cancel flow to decide whether
+            # to offer "this / following / series"): ``recurring_event_id`` is set
+            # on an *instance* and points to its master; ``recurrence`` is the RRULE
+            # list carried by a *master*.
+            "recurring_event_id": e.get("recurringEventId"),
+            "recurrence": e.get("recurrence"),
             "attendees": [
                 {"email": (a.get("email") or "").lower(), "response_status": a.get("responseStatus")}
                 for a in (e.get("attendees") or [])
@@ -444,13 +514,50 @@ class CalendarConnector(GoogleConnector):
         }
 
     def execute_cancel_event(self, params: dict) -> dict:
-        self._service().events().delete(
-            calendarId=params.get("calendar_id", "primary"),
-            eventId=params["event_id"],
-            sendUpdates="all",
-        ).execute()
-        return {
-            "status": "cancelled",
-            "event_id": params["event_id"],
-            "title": params.get("title"),
-        }
+        cal_id = params.get("calendar_id", "primary")
+        event_id = params["event_id"]
+        scope = (params.get("delete_scope") or "instance").lower()
+
+        # Plain single-event delete (the default and the non-recurring case):
+        # no extra reads, exactly the original behaviour.
+        if scope not in ("series", "following"):
+            self._service().events().delete(
+                calendarId=cal_id, eventId=event_id, sendUpdates="all",
+            ).execute()
+            return {"status": "cancelled", "event_id": event_id,
+                    "title": params.get("title"), "delete_scope": "instance"}
+
+        # Scoped recurring delete: fetch the instance (and its master) so the
+        # pure planner can decide delete-vs-truncate. Best-effort reads — on any
+        # failure fall back to deleting the single event rather than erroring.
+        try:
+            event = self._service().events().get(calendarId=cal_id, eventId=event_id).execute()
+        except Exception:  # noqa: BLE001
+            event = {"id": event_id}
+        master_id = event.get("recurringEventId")
+        master = None
+        if master_id:
+            try:
+                master = self._service().events().get(calendarId=cal_id, eventId=master_id).execute()
+            except Exception:  # noqa: BLE001
+                master = None
+
+        plan = _plan_cancel(
+            scope,
+            event_id=event_id,
+            recurring_event_id=master_id,
+            instance_start=_event_start_dt(event),
+            master_recurrence=(master or {}).get("recurrence"),
+            master_start=_event_start_dt(master) if master else None,
+        )
+        if plan["op"] == "truncate":
+            self._service().events().patch(
+                calendarId=cal_id, eventId=plan["master_id"],
+                body={"recurrence": plan["recurrence"]}, sendUpdates="all",
+            ).execute()
+        else:
+            self._service().events().delete(
+                calendarId=cal_id, eventId=plan["event_id"], sendUpdates="all",
+            ).execute()
+        return {"status": "cancelled", "event_id": event_id,
+                "title": params.get("title"), "delete_scope": scope}

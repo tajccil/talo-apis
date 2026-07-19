@@ -172,19 +172,69 @@ def test_cancel_execute_records_and_forgets_for_resolution():
 # --- end-to-end through /api/automation/collect ----------------------------
 
 def _mock_calendar_list(monkeypatch, items):
-    from app.integrations.google.calendar_connector import CalendarConnector
+    """Stateful in-memory Google Calendar: list serves the seeded ``items`` and
+    write calls (insert/patch/delete) mutate the same store, so a resolved
+    cancel/update now actually executes (the backend owns execution) instead of
+    only being previewed."""
+    from app.integrations.core.base_connector import GoogleConnector
+
+    store = {e["id"]: e for e in items}
+    seq = {"n": 0}
+
+    class _Exec:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def execute(self):
+            return self._payload
 
     class Svc:
         def events(self):
             return self
 
-        def list(self, **kwargs):
-            class R:
-                def execute(self_inner):
-                    return {"items": items}
-            return R()
+        def calendarList(self):
+            class C:
+                def list(self_inner):
+                    return _Exec({"items": [{"id": "primary", "summary": "Primary", "primary": True}]})
+            return C()
 
-    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+        def freebusy(self):
+            class F:
+                def query(self_inner, body=None):
+                    ids = [i["id"] for i in (body or {}).get("items", [])] or ["primary"]
+                    return _Exec({"calendars": {i: {"busy": []} for i in ids}})
+            return F()
+
+        def list(self, q=None, **kwargs):
+            vals = [e for e in store.values() if e.get("status") != "cancelled"]
+            if q:
+                vals = [e for e in vals if q.lower() in (e.get("summary") or "").lower()]
+            return _Exec({"items": vals})
+
+        def get(self, calendarId="primary", eventId=None, **kwargs):
+            return _Exec(store.get(eventId, {"id": eventId}))
+
+        def insert(self, calendarId="primary", body=None, conferenceDataVersion=0, sendUpdates=None, **kwargs):
+            seq["n"] += 1
+            eid = f"new{seq['n']}"
+            ev = dict(body or {})
+            ev.update({"id": eid, "htmlLink": f"https://cal/{eid}", "status": "confirmed"})
+            if conferenceDataVersion:
+                ev["hangoutLink"] = f"https://meet.google.com/{eid}"
+            store[eid] = ev
+            return _Exec(ev)
+
+        def patch(self, calendarId="primary", eventId=None, body=None, sendUpdates=None, **kwargs):
+            ev = store.setdefault(eventId, {"id": eventId})
+            ev.update(body or {})
+            return _Exec(ev)
+
+        def delete(self, calendarId="primary", eventId=None, sendUpdates=None, **kwargs):
+            store.pop(eventId, None)
+            return _Exec({})
+
+    monkeypatch.setattr(GoogleConnector, "_service", lambda self: Svc())
+    return store
 
 
 def test_collect_multiple_matches_returns_event_selection(client, make_user, auth_headers, connect_account, monkeypatch):
@@ -227,7 +277,9 @@ def test_collect_resume_by_event_id_after_selection(client, make_user, auth_head
     r = _collect(client, headers, "that one", state=state)
     assert r["complete"] is True
     assert r["mode"] == "write"
-    assert r["payload"]["event_id"] == "e2"
+    # Connected write now executes against the live service (backend-owned).
+    assert r["executed"] is True
+    assert r["success"]["event_id"] == "e2"
 
 
 def test_collect_no_match_is_friendly_not_stuck(client, make_user, auth_headers, connect_account, monkeypatch):
@@ -262,4 +314,5 @@ def test_collect_move_it_after_create_uses_memory(client, make_user, auth_header
     r = _collect(client, headers, "move it to 6 pm", state=seed_state)
     assert r["intent"] == "update_calendar_event"
     assert r["complete"] is True
-    assert r["payload"]["event_id"] == "evt_created"
+    assert r["executed"] is True
+    assert r["success"]["event_id"] == "evt_created"

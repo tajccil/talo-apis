@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from app.automation import collect_service, intent_schemas, slot_filler
+from tests.test_event_resolution import _mock_calendar_list
 
 
 # --- low-level parser units ------------------------------------------------
@@ -479,25 +480,10 @@ def test_cancel_meeting_resolves_event_id(client, make_user, auth_headers, conne
     connect_account(user, [CAL])
     headers = auth_headers(user)
 
-    class Svc:
-        def events(self):
-            return self
-
-        def list(self, **kwargs):
-            class R:
-                def execute(self_inner):
-                    return {
-                        "items": [{
-                            "id": "evt_testing_talo",
-                            "summary": "Testing Talo",
-                            "start": {"dateTime": "2026-07-07T10:00:00"},
-                            "end": {"dateTime": "2026-07-07T11:00:00"},
-                        }],
-                    }
-
-            return R()
-
-    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    _mock_calendar_list(monkeypatch, [{
+        "id": "evt_testing_talo", "summary": "Testing Talo",
+        "start": {"dateTime": "2026-07-07T10:00:00"}, "end": {"dateTime": "2026-07-07T11:00:00"},
+    }])
 
     r = _collect(client, headers, "cancel the meeting which is testing talo")
     assert r["matched"] is True
@@ -505,8 +491,10 @@ def test_cancel_meeting_resolves_event_id(client, make_user, auth_headers, conne
     assert r["tool"] == "calendar_cancel_event"
     assert r["complete"] is True
     assert r["mode"] == "write"
-    assert r["payload"]["event_id"] == "evt_testing_talo"
-    assert r["payload"]["title"] == "Testing Talo"
+    # Backend-owned execution: the resolved event is cancelled live.
+    assert r["executed"] is True
+    assert r["success"]["event_id"] == "evt_testing_talo"
+    assert r["success"]["title"] == "Testing Talo"
 
 
 def test_find_free_time_completes(client, make_user, auth_headers):
@@ -530,68 +518,34 @@ def test_list_calendars_completes(client, make_user, auth_headers):
 
 
 def test_update_event_resolves_title(client, make_user, auth_headers, connect_account, monkeypatch):
-    from app.integrations.google.calendar_connector import CalendarConnector
-
     CAL = "https://www.googleapis.com/auth/calendar.events"
     user = make_user()
     connect_account(user, [CAL])
     headers = auth_headers(user)
 
-    class Svc:
-        def events(self):
-            return self
-
-        def list(self, **kwargs):
-            class R:
-                def execute(self_inner):
-                    return {
-                        "items": [{
-                            "id": "evt1",
-                            "summary": "Testing Talo",
-                            "start": {"dateTime": "2026-07-07T10:00:00"},
-                            "end": {"dateTime": "2026-07-07T11:00:00"},
-                        }],
-                    }
-
-            return R()
-
-    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    _mock_calendar_list(monkeypatch, [{
+        "id": "evt1", "summary": "Testing Talo",
+        "start": {"dateTime": "2026-07-07T10:00:00"}, "end": {"dateTime": "2026-07-07T11:00:00"},
+    }])
 
     r = _collect(client, headers, "move testing talo to 3 pm tomorrow")
     assert r["matched"] is True
     assert r["intent"] == "update_calendar_event"
     assert r["complete"] is True
-    assert r["payload"]["event_id"] == "evt1"
-    assert "start" in r["payload"]
+    assert r["executed"] is True
+    assert r["success"]["event_id"] == "evt1"
 
 
 def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, connect_account, monkeypatch):
-    from app.integrations.google.calendar_connector import CalendarConnector
-
     CAL = "https://www.googleapis.com/auth/calendar.events"
     user = make_user()
     connect_account(user, [CAL])
     headers = auth_headers(user)
 
-    class Svc:
-        def events(self):
-            return self
-
-        def list(self, **kwargs):
-            class R:
-                def execute(self_inner):
-                    return {
-                        "items": [{
-                            "id": "evt_ctx",
-                            "summary": "Testing Talo",
-                            "start": {"dateTime": "2026-07-07T10:00:00"},
-                            "end": {"dateTime": "2026-07-07T11:00:00"},
-                        }],
-                    }
-
-            return R()
-
-    monkeypatch.setattr(CalendarConnector, "_service", lambda self: Svc())
+    _mock_calendar_list(monkeypatch, [{
+        "id": "evt_ctx", "summary": "Testing Talo",
+        "start": {"dateTime": "2026-07-07T10:00:00"}, "end": {"dateTime": "2026-07-07T11:00:00"},
+    }])
 
     state = {
         "intent": "list_events",
@@ -608,7 +562,8 @@ def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, co
     }
     r = _collect(client, headers, "cancel testing talo", state)
     assert r["complete"] is True
-    assert r["payload"]["event_id"] == "evt_ctx"
+    assert r["executed"] is True
+    assert r["success"]["event_id"] == "evt_ctx"
 
 
 def test_classify_calendar_intent_matrix():

@@ -89,6 +89,12 @@ interface CollectResponse {
   questions?: Question[];
   ask?: string | null; // Gemini-phrased follow-up question (falls back to `questions`)
   payload?: Record<string, unknown>;
+  // Backend-owned execution (a connected write runs server-side in one turn):
+  // `executed` is true on success (with `summary`/`success`), false on a handled
+  // execute error (with `message`); absent for reads and unconnected previews.
+  executed?: boolean;
+  summary?: string;
+  success?: Record<string, unknown>;
   state?: unknown;
   // Present when a cancel/update matched several events: the tappable cards the
   // user chooses from (rendered by CollectingCard, resolved via pickEvent).
@@ -1014,7 +1020,11 @@ export default function AutomationChat() {
       // Not an automation: the backend classifies it as small talk (greeting,
       // thanks, "what can you do") or an off-topic ask, and always returns a
       // friendly reply — so render it as a normal bubble, not a warning.
-      setFlow(null);
+      // BUT a matched:false reply can still carry pending state that must
+      // round-trip (attendee_confirm / schedule_conflict / delete_scope, like
+      // clarify_provider above) — keep it so the next "yes" resolves instead of
+      // dead-ending. Replies with no state (greetings/offtopic) still reset.
+      setFlow((data as CollectResponse).state ? data : null);
       activeResultRef.current = null;
       // A streamed prose reply already grew its own bubble chunk-by-chunk
       // (see streamCollect) — pushing another one here would duplicate it.
@@ -1086,6 +1096,34 @@ export default function AutomationChat() {
       return;
     }
 
+    // Backend-owned execution: a connected write already ran server-side this
+    // turn (see collect_service._execute_write_now) and returned its result — so
+    // render it directly and NEVER call /approve again (that would double-run the
+    // action). `executed === false` is a handled execute error.
+    if (data.executed !== undefined) {
+      const refined = !!(prevFlow && prevFlow.matched && prevFlow.complete && data.intent === prevFlow.intent);
+      if (data.executed) {
+        // Carry forward only the memory/calendar-context the backend returned (so
+        // "move it" resolves the just-created event), never the executed request.
+        setFlow(data.state ? ({ matched: true, state: data.state } as CollectResponse) : null);
+        const text = data.summary || describeAction(data.intent, data.payload);
+        commitResult(
+          {
+            role: "assistant", kind: "result", text,
+            suggestions: data.suggestions?.length ? data.suggestions : undefined,
+          },
+          refined,
+        );
+        if (cid) persistMessage(cid, "assistant", { kind: "result", text, tool: data.tool, result: data.success });
+      } else {
+        setFlow(null);
+        const text = data.message || "Something went wrong applying that. Please try again.";
+        push({ role: "assistant", kind: "text", tone: "warn", text });
+        if (cid) persistMessage(cid, "assistant", { kind: "text", text });
+      }
+      return;
+    }
+
     // Auto-run immediately: read via /execute, write via /approve.
     // Replace the previous result in place only when this turn refines the SAME
     // request; a new/different intent gets its own result bubble.
@@ -1101,6 +1139,9 @@ export default function AutomationChat() {
       intent: data.intent,
       params: data.payload,
       state: data.state,
+      // So the backend can stash a mail search's result set against this
+      // conversation for follow-ups ("open the first one", "summarise it").
+      conversation_id: cid,
     });
     // The action just genuinely ran — its pending intent is done. Carry
     // forward only whatever memory/calendar-context `chat_state` the backend
@@ -1189,12 +1230,14 @@ export default function AutomationChat() {
     if (!text || busy) return;
 
     const prevFlow = flow;
-    // A pending "Google or Microsoft?" question (matched: false, reply:
-    // "clarify_provider") must still carry its state into this next turn —
-    // otherwise the backend has no memory of the question it just asked and
-    // "both"/"google"/etc. just re-triggers the same prompt forever.
+    // Carry the prior turn's state whenever it has one — a matched slot-filling
+    // flow, OR any matched:false reply that still holds pending state (a
+    // "Google or Microsoft?" clarify, an attendee confirm, a scheduling-conflict
+    // or delete-scope prompt). Without this the backend loses the question it
+    // just asked and a "yes"/"go ahead" dead-ends. (The backend also stashes the
+    // confirmation server-side as a fallback — see _remember_pending_confirm.)
     const carryState =
-      prevFlow && (prevFlow.matched || prevFlow.reply === "clarify_provider") ? prevFlow.state : null;
+      prevFlow && (prevFlow.matched || prevFlow.state) ? prevFlow.state : null;
     const sentAttachments = attachments;
     push({ role: "user", kind: "text", text, attachments: sentAttachments.length ? sentAttachments : undefined });
     setInput("");

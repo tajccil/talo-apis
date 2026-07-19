@@ -77,7 +77,7 @@ def interpret_reply(message: str, pending: dict) -> dict:
             return {"action": "select", "email": candidates[idx]["email"]}
         return {"action": "unclear", "email": None}
     if len(candidates) == 1:
-        if _AFFIRM_RE.match(text):
+        if _AFFIRM_RE.match(text) or slot_filler.is_affirmation(text):
             return {"action": "confirm", "email": candidates[0]["email"]}
         if slot_filler.is_decline(text):
             return {"action": "reject", "email": None}
