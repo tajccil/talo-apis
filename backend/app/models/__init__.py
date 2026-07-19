@@ -49,6 +49,20 @@ from app.models.knowledge_item import (
     ITEM_TASK,
     KnowledgeItem,
 )
+from app.models.suggestion import (
+    ACTIVE_STATUSES,
+    ALL_STATUSES,
+    STATUS_ACCEPTED,
+    STATUS_COMPLETED,
+    STATUS_DISMISSED,
+    STATUS_DISPLAYED,
+    STATUS_EXPIRED,
+    STATUS_GENERATED,
+    STATUS_SNOOZED,
+    STATUS_VIEWED,
+    InvalidTransition,
+    Suggestion,
+)
 from app.models.sync_state import (
     CURSOR_DELTA,
     CURSOR_NEXT,
@@ -202,4 +216,16 @@ __all__ = [
     "JOB_COMPLETED",
     "JOB_FAILED",
     "JOB_CANCELLED",
+    "Suggestion",
+    "InvalidTransition",
+    "ALL_STATUSES",
+    "ACTIVE_STATUSES",
+    "STATUS_GENERATED",
+    "STATUS_DISPLAYED",
+    "STATUS_VIEWED",
+    "STATUS_ACCEPTED",
+    "STATUS_DISMISSED",
+    "STATUS_SNOOZED",
+    "STATUS_COMPLETED",
+    "STATUS_EXPIRED",
 ]
