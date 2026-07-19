@@ -61,6 +61,7 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.memory import memory_bp
     from app.api.profile import profile_bp
     from app.api.suggestions import suggestions_bp
+    from app.api.voice import voice_bp
     from app.api.weather import weather_bp
     from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
@@ -82,6 +83,7 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(family_members_bp)
     app.register_blueprint(weather_bp)
     app.register_blueprint(suggestions_bp)
+    app.register_blueprint(voice_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp
