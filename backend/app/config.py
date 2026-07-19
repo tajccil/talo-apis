@@ -141,6 +141,26 @@ class Config:
     # Upstream provider timeout (seconds); paired with the shared circuit breaker.
     VOICE_TIMEOUT_SECONDS = int(os.getenv("VOICE_TIMEOUT_SECONDS", "10"))
 
+    # --- Push notifications (US-E7-API-1) ---
+    # Master switch for outbound push. Default OFF until FCM/APNs credentials
+    # exist (blocked on Lucy hosting + FCM/APNs). While off, the device registry
+    # endpoints stay live but every send is a structured "push disabled" no-op —
+    # never a faked delivery (see app/push/push_client.py::DisabledPushClient).
+    PUSH_ENABLED = _bool("PUSH_ENABLED", False)
+    # Real delivery credentials, consulted ONLY when PUSH_ENABLED=True. Android via
+    # FCM, iOS via APNs. Absent -> the real client is never selected and sends stay
+    # disabled no-ops (a half-configured deployment degrades, never crashes).
+    FCM_SERVER_KEY = os.getenv("FCM_SERVER_KEY", "")
+    APNS_KEY_ID = os.getenv("APNS_KEY_ID", "")
+    APNS_TEAM_ID = os.getenv("APNS_TEAM_ID", "")
+    APNS_AUTH_KEY = os.getenv("APNS_AUTH_KEY", "")
+    # Per-send upstream timeout (seconds); paired with the shared circuit breaker,
+    # so an unresponsive FCM/APNs call fails closed instead of hanging the caller.
+    PUSH_SEND_TIMEOUT_SECONDS = int(os.getenv("PUSH_SEND_TIMEOUT_SECONDS", "10"))
+    # Max pushes per user per device-local calendar day (Feature 7: "capped at
+    # 2/day"). Counted against PushNotificationLog rows for the device-local date.
+    PUSH_DAILY_CAP = int(os.getenv("PUSH_DAILY_CAP", "2"))
+
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")

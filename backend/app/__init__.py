@@ -60,6 +60,7 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.maps import maps_bp
     from app.api.memory import memory_bp
     from app.api.profile import profile_bp
+    from app.api.push import push_bp
     from app.api.suggestions import suggestions_bp
     from app.api.voice import voice_bp
     from app.api.weather import weather_bp
@@ -84,6 +85,7 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(weather_bp)
     app.register_blueprint(suggestions_bp)
     app.register_blueprint(voice_bp)
+    app.register_blueprint(push_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp

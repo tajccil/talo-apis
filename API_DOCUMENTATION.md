@@ -3743,3 +3743,108 @@ Synthesizes speech audio from text.
 | 502 | `voice_upstream_error` | The active provider failed. |
 | 503 | `voice_unavailable` | Provider not configured/available. |
 | 504 | `voice_timeout` | The provider timed out. |
+
+---
+
+## Push notifications (Epic E7 — US-E7-API-1)
+
+Device push-token registry plus the server-side send-eligibility engine (2/day
+cap + 21:00–07:00 device-local quiet hours). Push delivery ships **disabled**
+(`PUSH_ENABLED=false`, the default) until FCM/APNs credentials exist: the
+registry endpoints below are fully live, but every send is a structured "push
+disabled" no-op — a send is **never** faked. Every response carries an
+`X-Request-Id` header; error bodies are `{ "error", "message", "request_id" }`
+(the `401` from the shared session guard uses the standard auth envelope).
+
+All queries are scoped to the signed-in user — a device token belonging to
+another user is never read, mutated, or exposed, and the stored `push_token` is
+never returned in any response.
+
+### `POST /api/push/register`
+
+Registers (or updates) the signed-in user's device push token. Idempotent by
+`(user, push_token)`: a repeat call updates the existing row and revives one that
+was previously unregistered — it never creates a duplicate.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "push_token": "ExponentPushToken[abc123]",
+  "platform": "ios",
+  "timezone_offset_minutes": -300
+}
+```
+
+- `push_token` (string, required) — the device push token (Expo/FCM/APNs). Never
+  echoed back in any response.
+- `platform` (string, required) — `ios` or `android`. Anything else → 400.
+- `timezone_offset_minutes` (integer, required) — minutes to **add to UTC** for
+  device-local time (east-positive), e.g. `0` = UTC, `60` = BST, `-300` =
+  America/New_York (EST). Must be an integer in `-720..840`. Drives quiet hours
+  and the per-device-day cap.
+
+**Response:** `200`
+
+```json
+{
+  "id": "6f1c…",
+  "platform": "ios",
+  "enabled": true,
+  "timezone_offset_minutes": -300,
+  "created_at": "2026-07-19T12:00:00+00:00",
+  "updated_at": "2026-07-19T12:00:00+00:00"
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_platform` | `platform` is not `ios`/`android`. |
+| 400 | `invalid_push_token` | `push_token` missing or empty. |
+| 400 | `invalid_timezone` | `timezone_offset_minutes` missing, non-integer, or out of range. |
+| 400 | `validation_error` | Body is not a JSON object / malformed JSON. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+
+**Example error:**
+
+```json
+{
+  "error": "invalid_platform",
+  "message": "'platform' must be one of ios, android.",
+  "request_id": "b1c2d3e4f5a6…"
+}
+```
+
+### `POST /api/push/unregister`
+
+Soft-deletes the signed-in user's device push token (stamps `deleted_at`,
+disables it). Idempotent and non-leaky: once the token is well-formed it always
+returns `200`, whether or not a row actually matched — so it never reveals
+another user's token.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "push_token": "ExponentPushToken[abc123]" }
+```
+
+- `push_token` (string, required) — the device push token to remove.
+
+**Response:** `200`
+
+```json
+{ "unregistered": true }
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | `push_token` missing/empty, or body is not a JSON object. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
