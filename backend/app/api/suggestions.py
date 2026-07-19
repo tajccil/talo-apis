@@ -67,6 +67,14 @@ def accept_suggestion(suggestion_id):
     return _transition_response(suggestion, error)
 
 
+@suggestions_bp.post("/<suggestion_id>/complete")
+@login_required
+def complete_suggestion(suggestion_id):
+    """Mark an already-accepted suggestion as completed."""
+    suggestion, error = svc.complete(g.current_user, suggestion_id)
+    return _transition_response(suggestion, error)
+
+
 @suggestions_bp.post("/<suggestion_id>/dismiss")
 @login_required
 def dismiss_suggestion(suggestion_id):

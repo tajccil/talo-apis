@@ -14,6 +14,7 @@ from mongoengine.errors import ValidationError
 
 from app.models.suggestion import (
     STATUS_ACCEPTED,
+    STATUS_COMPLETED,
     STATUS_DISMISSED,
     STATUS_DISPLAYED,
     STATUS_EXPIRED,
@@ -23,6 +24,7 @@ from app.models.suggestion import (
     Suggestion,
 )
 from app.models.types import utcnow
+from app.services import activity_log_service
 
 
 def get_suggestion(user, suggestion_id) -> Suggestion | None:
@@ -80,7 +82,21 @@ def view(user, suggestion_id) -> tuple[Suggestion | None, str | None]:
 
 
 def accept(user, suggestion_id) -> tuple[Suggestion | None, str | None]:
-    return _transition(user, suggestion_id, STATUS_ACCEPTED)
+    """Accept a suggestion -- an outcome (Epic E5), so it's also recorded to
+    the user-facing activity log, linked by `suggestion_id`."""
+    suggestion, error = _transition(user, suggestion_id, STATUS_ACCEPTED)
+    if suggestion is not None:
+        activity_log_service.record_suggestion_outcome(user, suggestion, "suggestion_accepted")
+    return suggestion, error
+
+
+def complete(user, suggestion_id) -> tuple[Suggestion | None, str | None]:
+    """Mark an already-accepted suggestion as completed -- an outcome (Epic
+    E5), so it's also recorded to the user-facing activity log."""
+    suggestion, error = _transition(user, suggestion_id, STATUS_COMPLETED)
+    if suggestion is not None:
+        activity_log_service.record_suggestion_outcome(user, suggestion, "suggestion_completed")
+    return suggestion, error
 
 
 def dismiss(user, suggestion_id) -> tuple[Suggestion | None, str | None]:

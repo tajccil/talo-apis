@@ -60,6 +60,8 @@ _PATH_PARAM_SCHEMAS: dict[str, dict] = {
 }
 
 _TAG_DESCRIPTIONS = {
+    "activity": "Product-facing feed of approved writes and suggestion outcomes "
+                "(Epic E5) -- distinct from the internal audit trail below.",
     "audit": "Read-only audit trail, scoped to the signed-in user.",
     "auth": "Registration, sign-in, and OAuth sign-in flows.",
     "automation": "Workflow interpretation, approval, and execution.",
@@ -204,6 +206,20 @@ _OVERLAY: dict[tuple[str, str], dict] = {
 
     # --- audit ---
     ("/api/audit/logs", "get"): {
+        "parameters": [
+            _q(
+                "limit",
+                {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "Clamped to 1..200. Unparseable values fall back to 50.",
+            )
+        ],
+    },
+
+    # --- activity (Epic E5 — distinct from the audit trail above) ---
+    ("/api/activity", "get"): {
+        "description": "Product-facing feed of approved writes and suggestion "
+                       "accept/complete outcomes. Distinct from `/api/audit/logs` "
+                       "(internal audit trail of every connector call).",
         "parameters": [
             _q(
                 "limit",
@@ -668,6 +684,13 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "200": {"description": "Suggestion accepted."},
             "404": {"description": "`not_found` — unknown or owned by another user."},
             "409": {"description": "`invalid_transition` — current status can't move to accepted."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/complete", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion marked completed (records an Epic E5 activity log entry)."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to completed."},
         },
     },
     ("/api/suggestions/{suggestion_id}/dismiss", "post"): {

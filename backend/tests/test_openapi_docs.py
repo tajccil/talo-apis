@@ -272,6 +272,7 @@ def test_every_post_and_patch_route_declares_a_body_or_is_deliberate(spec):
         ("/api/suggestions/{suggestion_id}/dismiss", "post"),
         ("/api/suggestions/{suggestion_id}/expire", "post"),
         ("/api/suggestions/{suggestion_id}/archive", "post"),
+        ("/api/suggestions/{suggestion_id}/complete", "post"),
         ("/api/suggestions/generate", "post"),
     }
 

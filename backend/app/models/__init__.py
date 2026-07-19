@@ -12,6 +12,7 @@ from app.models.async_job import (
     JOB_RUNNING,
     AsyncJob,
 )
+from app.models.activity_log import ActivityLog
 from app.models.brief_cache import CACHE_TRAVEL, CACHE_WEATHER, BriefCache
 from app.models.audit_log import AuditLog
 from app.models.automation_run import (
@@ -216,6 +217,7 @@ __all__ = [
     "JOB_COMPLETED",
     "JOB_FAILED",
     "JOB_CANCELLED",
+    "ActivityLog",
     "Suggestion",
     "InvalidTransition",
     "ALL_STATUSES",

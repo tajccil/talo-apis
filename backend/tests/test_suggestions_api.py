@@ -60,6 +60,44 @@ def test_lifecycle_dismiss(client, user, auth_headers):
     assert r.get_json()["status"] == "dismissed"
 
 
+def test_complete_transition(client, user, auth_headers):
+    """Epic E5: complete() only reachable from accepted (per the model's
+    allowed-transitions table), and records an activity log entry."""
+    from app.models.activity_log import ActivityLog
+
+    headers = auth_headers(user)
+    s = _seed(user)
+    # Can't complete a freshly-generated suggestion -- must accept first.
+    r = client.post(f"/api/suggestions/{s.id}/complete", headers=headers)
+    assert r.status_code == 409
+
+    client.post(f"/api/suggestions/{s.id}/accept", headers=headers)
+    r = client.post(f"/api/suggestions/{s.id}/complete", headers=headers)
+    assert r.status_code == 200
+    assert r.get_json()["status"] == "completed"
+
+    entries = ActivityLog.objects(user_id=str(user.id), activity_type="suggestion_completed")
+    assert entries.count() == 1
+    assert entries.first().suggestion_id == str(s.id)
+
+
+def test_complete_unknown_and_malformed_id_both_404(client, user, auth_headers):
+    headers = auth_headers(user)
+    assert client.post("/api/suggestions/64b5f0000000000000000000/complete", headers=headers).status_code == 404
+    assert client.post("/api/suggestions/not-an-id/complete", headers=headers).status_code == 404
+
+
+def test_complete_scoped_to_user(client, make_user, auth_headers):
+    a = make_user(email="a@example.com")
+    b = make_user(email="b@example.com")
+    s = _seed(a, status="accepted")
+
+    r = client.post(f"/api/suggestions/{s.id}/complete", headers=auth_headers(b))
+    assert r.status_code == 404
+    s.reload()
+    assert s.status == "accepted"  # untouched by B
+
+
 def test_snooze_sets_snoozed_until(client, user, auth_headers):
     s = _seed(user)
     until = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
