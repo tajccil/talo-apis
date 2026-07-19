@@ -66,6 +66,28 @@ _DEEP_READ_CUES = (
     "what's it about", "whats it about",
 )
 
+# A "give me a BATCH of recent mail" broad-listing request -- "the top emails",
+# "the latest mails", "show recent emails" -- as opposed to a reference to a
+# SINGLE specific item ("the top one", "the latest one", both handled by
+# _selected_index below) or a genuine deep-read question about ONE named
+# message ("read the latest EMAIL from Taj" -- singular, so not matched here).
+# Requires the plural noun specifically (trailing "s" mandatory) so it can
+# never swallow a singular deep-read target.
+_RECENT_LISTING_RE = re.compile(
+    r"\b(?:top|latest|newest|recent)\s+(?:\d+\s+)?(?:e-?mails|mails|messages)\b",
+    re.I,
+)
+
+
+def is_recent_listing(message: str) -> bool:
+    """True for a plural "top/latest/recent N emails" listing request. Used to
+    keep both ``wants_deep_read`` and ``resolve_referenced_email`` from
+    treating a fresh request for a BATCH of recent mail as a reference to (or
+    deep-read of) a single specific message -- the bug where "read the top
+    emails" collapsed to re-reading just the newest remembered email instead
+    of listing several."""
+    return bool(_RECENT_LISTING_RE.search((message or "").lower()))
+
 # A follow-up that clearly names ANOTHER domain isn't an email reference even if
 # it happens to carry a read verb ("read my calendar", "open the meeting"). Note:
 # "notes"/"attachment" are deliberately NOT here — "the notes"/"the attachment"
@@ -106,6 +128,10 @@ _REFERENCE_STOPWORDS = {
 def wants_deep_read(message: str) -> bool:
     """True when the user wants the actual CONTENT of an email (read/check/
     summarise/explain/what does it say/notes), not just a list of subject lines."""
+    if is_recent_listing(message):
+        # "read the top emails" carries the cue word "read", but plural "top
+        # emails" asks for a LIST of several messages, not one message's content.
+        return False
     low = (message or "").lower()
     return any(cue in low for cue in _DEEP_READ_CUES)
 
@@ -218,6 +244,14 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     # A follow-up that names another domain ("read my calendar") isn't an email
     # reference, even though it carries a read verb — let it route normally.
     if _OTHER_DOMAIN_RE.search(low):
+        return None
+    # "the top emails"/"the latest mails" is a fresh request for a BATCH of
+    # recent mail, not a reference to a single remembered item -- even though
+    # the bare word "emails" would otherwise trip `mail_ref` below, and "top"/
+    # "latest" would otherwise trip `_selected_index`'s single-item pick.
+    # Without this, "read the top emails" after any earlier email search
+    # collapsed to re-reading just the newest remembered message.
+    if is_recent_listing(message):
         return None
     has_reference = any(hint in low for hint in _REFERENCE_HINTS)
     # Also treat a bare mail-noun reference as a follow-up: "the invoice email",
@@ -366,6 +400,19 @@ def answer_with_content(config, user, question: str, message_id: str) -> str | N
         log.warning("email_flow: synthesis returned unparseable output: %s", exc)
         return None
     return (text or "").strip() or None
+
+
+def count_reply_text(query: str | None, count: int) -> str:
+    """Plain-language answer for a "how many"/"count" question -- phrased
+    against what was actually counted (unread vs. the whole inbox vs. a
+    filtered query), never a bare number with no context."""
+    query = (query or "").strip()
+    plural = "" if count == 1 else "s"
+    if "is:unread" in query:
+        return f"You have {count} unread email{plural}."
+    if not query or query == "in:inbox":
+        return f"You have {count} email{plural} in your inbox."
+    return f'{count} email{plural} matched "{query}".'
 
 
 def no_match_message(hint: str, candidate_names: list[str] | None = None) -> str:

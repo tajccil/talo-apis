@@ -100,6 +100,7 @@ _PROVIDER_TWINS = [
     ("gmail_send_message", "outlook_mail_send_message", "gmail", "outlook_mail"),
     ("gmail_search_messages", "outlook_mail_search_messages", "gmail", "outlook_mail"),
     ("gmail_list_unread", "outlook_mail_list_unread", "gmail", "outlook_mail"),
+    ("gmail_count_messages", "outlook_mail_count_messages", "gmail", "outlook_mail"),
     ("calendar_create_event", "outlook_calendar_create_event", "calendar", "outlook_calendar"),
     # A "meet" maps to a Teams online meeting, which lives on the Outlook calendar.
     ("meet_create_meeting", "outlook_calendar_create_meeting", "meet", "outlook_calendar"),
@@ -2328,6 +2329,22 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             return base
         if resolved:
             payload = resolved
+
+    # "How many unread emails?" / "count my emails" wants a NUMBER, answered
+    # now (instead of deferring to /execute, which has no natural-language
+    # rendering for a bare {query, count} shape -- there's no "list" for the
+    # client to render). A failure here (not connected, upstream error) falls
+    # through to the normal read path below, which surfaces the standard
+    # connect-prompt/error handling instead of a special case here.
+    if schema.tool in ("gmail_count_messages", "outlook_mail_count_messages"):
+        try:
+            result = tool_registry.run_read(user, schema.tool, payload)
+        except Exception:  # noqa: BLE001 — best-effort; fall through to the normal path
+            result = None
+        if result is not None:
+            return {"matched": False, "reply": "email_count_result",
+                    "message": email_flow.count_reply_text(result.get("query"), result.get("count", 0)),
+                    "referenced_attachment": referenced}
 
     # A fresh "check emails from Taj" / "what does the Gemini email say" style
     # question wants CONTENT, not just a list of subjects: search now (instead

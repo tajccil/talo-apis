@@ -105,6 +105,35 @@ def list_messages(account, *, search=None, unread_only=False, max_results=10) ->
     return [_normalize(m) for m in raw]
 
 
+def _do_count(access_token: str, unread_only: bool) -> int:
+    """The TRUE total via Graph's ``$count=true`` (``@odata.count``), which
+    reflects the whole matching set regardless of ``$top`` -- never
+    ``len()`` of a capped listing page (see ``count_messages`` docstring).
+    ``$top=1`` keeps this a cheap single call; the messages themselves are
+    never needed. ``ConsistencyLevel: eventual`` is required by Graph
+    whenever ``$count`` is used, same as the existing ``$search`` call above.
+    """
+    params: dict = {"$count": "true", "$top": "1", "$select": "id"}
+    if unread_only:
+        params["$filter"] = "isRead eq false"
+    resp = requests.get(
+        _GRAPH_MESSAGES,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "ConsistencyLevel": "eventual",
+        },
+        params=params,
+        timeout=GRAPH_TIMEOUT_SECONDS,
+    )
+    resp.raise_for_status()
+    return resp.json().get("@odata.count", 0)
+
+
+def count_messages(account, *, unread_only=False) -> int:
+    token = _access_token(account)
+    return _wrap_graph(_do_count, token, unread_only)
+
+
 def _do_read(access_token: str, message_id: str) -> dict:
     resp = requests.get(
         f"{_GRAPH_MESSAGES}/{message_id}",

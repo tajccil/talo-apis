@@ -970,6 +970,15 @@ _SCHEMAS: list[IntentSchema] = [
         intent="list_unread", tool="gmail_list_unread", mode="read", fields=[], requirements=[],
     ),
     IntentSchema(
+        # "How many unread emails?" / "count my emails" -- a bare number, not a
+        # list. `query` is always auto-filled by the router from the message
+        # text (gmail_query.build_gmail_query), so this completes and answers
+        # in one turn, same as `search_emails`.
+        intent="count_messages", tool="gmail_count_messages", mode="read",
+        fields=[Field("query", "What should I count?", "text", "is:unread")],
+        requirements=[Requirement("query", ("query",), "What should I count?", "text", "is:unread")],
+    ),
+    IntentSchema(
         # Lists the Drafts folder (read) -- distinct from the old "create a
         # draft" write intent, which no longer exists for Gmail.
         intent="list_drafts", tool="gmail_list_drafts", mode="read", fields=[], requirements=[],
@@ -1141,6 +1150,7 @@ _MS_TWINS = {
     "gmail_send_message": ("send_email_outlook", "outlook_mail_send_message"),
     "gmail_search_messages": ("search_emails_outlook", "outlook_mail_search_messages"),
     "gmail_list_unread": ("list_unread_outlook", "outlook_mail_list_unread"),
+    "gmail_count_messages": ("count_messages_outlook", "outlook_mail_count_messages"),
     # Calendar: Google Calendar -> Outlook Calendar. `meet_create_meeting` maps to
     # a dedicated Outlook capability that adds a Teams online meeting (the Google
     # Meet equivalent), so it needs its own tool distinct from a plain event.

@@ -76,10 +76,15 @@ _FILLER = {
     "tell", "them", "they", "it", "its", "us", "we", "he", "she", "him", "her",
     "let", "know", "miss", "missed", "receiving", "gotten", "summarize",
     "summarise", "summary", "explain", "explaining", "body", "content",
-    "contents", "latest", "newest", "oldest", "want", "wanna", "need", "needs",
+    "contents", "latest", "newest", "oldest", "top", "want", "wanna", "need", "needs",
     "everything", "anything", "something", "whatever", "just", "then", "up",
     "out", "back", "again", "did", "does", "say", "says", "said", "sending",
     "sends", "send",
+    # "How many unread emails?" / "count my emails" / "total unread" -- count
+    # phrasing that must compile to the same clean query a plain listing
+    # would ("is:unread" / "in:inbox"), never leak "how many"/"count"/"total"
+    # in as literal full-text search terms.
+    "count", "counting", "how", "many", "there", "total", "number",
 }
 
 _DOW = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}

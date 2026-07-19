@@ -13,6 +13,23 @@ from app.automation import gmail_query, location
 
 # (keywords -> tool). First match wins per phrase; multiple suggestions returned.
 _RULES = [
+    # Count/"how many" questions want a NUMBER, not a list -- checked before
+    # every other mail rule (including the bare "unread" listing rule right
+    # below) so "how many unread emails"/"count unread emails" is never
+    # mis-routed to a listing tool and truncated to that list's max_results.
+    (("count", "unread"), "gmail_count_messages"),
+    (("count", "email"), "gmail_count_messages"),
+    (("count", "mail"), "gmail_count_messages"),
+    (("how", "many", "unread"), "gmail_count_messages"),
+    (("how", "many", "email"), "gmail_count_messages"),
+    (("how", "many", "mail"), "gmail_count_messages"),
+    (("number", "of", "unread"), "gmail_count_messages"),
+    (("number", "of", "email"), "gmail_count_messages"),
+    (("number", "of", "mail"), "gmail_count_messages"),
+    (("unread", "count"), "gmail_count_messages"),
+    (("total", "unread"), "gmail_count_messages"),
+    (("total", "email"), "gmail_count_messages"),
+    (("total", "mail"), "gmail_count_messages"),
     (("unread",), "gmail_list_unread"),
     # "draft" now lists the Drafts folder (read-only) -- Gmail has no
     # compose/create-draft capability any more.
@@ -293,7 +310,7 @@ def _clean_location(raw: str) -> str | None:
 
 def _extract_params(tool: str, text: str) -> dict:
     params: dict = {}
-    if tool == "gmail_search_messages":
+    if tool in ("gmail_search_messages", "gmail_count_messages"):
         params["query"] = gmail_query.build_gmail_query(text)
     elif tool == "onenote_search_pages":
         params["query"] = text

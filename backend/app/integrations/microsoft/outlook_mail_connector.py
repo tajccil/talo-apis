@@ -45,6 +45,13 @@ class OutlookMailConnector(MicrosoftConnector):
         {"name": "list_unread", "mode": READ,
          "description": "List unread Outlook emails.",
          "params": {"max_results": "int <= 25"}},
+        {"name": "count_messages", "mode": READ,
+         "description": "Count Outlook emails (all, or unread only) WITHOUT listing them -- "
+                         "for \"how many\"/\"count\" questions. Accurate regardless of any "
+                         "listing max_results cap.",
+         "params": {"query": "string (Gmail-style syntax from the shared router; only the "
+                              "presence of 'is:unread' is honoured -- everything else counts "
+                              "all mail, since Outlook has no equivalent free-text query count)"}},
         {"name": "read_message", "mode": READ,
          "description": "Read one Outlook email's headers and body.",
          "params": {"message_id": "string"}},
@@ -70,6 +77,20 @@ class OutlookMailConnector(MicrosoftConnector):
             account, unread_only=True, max_results=params.get("max_results", 10)
         )
         return {"messages": messages, "count": len(messages)}
+
+    def read_count_messages(self, params: dict) -> dict:
+        """See CAPABILITIES description: the shared router only ever compiles
+        a Gmail-syntax query string (this is a provider twin of
+        ``gmail_count_messages``), and Outlook has no equivalent free-text
+        query-count endpoint -- so only the one filter Outlook itself
+        natively supports (unread) is honoured; anything else counts the
+        whole mailbox, same as a bare `in:inbox` does for Gmail.
+        """
+        account = self._account_or_raise()
+        query = (params.get("query") or "").strip()
+        unread_only = "is:unread" in query
+        count = graph.count_messages(account, unread_only=unread_only)
+        return {"query": query or "in:inbox", "count": count}
 
     def read_read_message(self, params: dict) -> dict:
         account = self._account_or_raise()

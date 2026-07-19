@@ -28,6 +28,11 @@ class GmailConnector(GoogleConnector):
         {"name": "list_unread", "mode": READ,
          "description": "List unread emails.",
          "params": {"max_results": "int <= 25"}},
+        {"name": "count_messages", "mode": READ,
+         "description": "Count emails matching a Gmail search query (e.g. is:unread, in:inbox) "
+                         "WITHOUT listing them -- for \"how many\"/\"count\" questions. Accurate "
+                         "regardless of any listing max_results cap.",
+         "params": {"query": "string (Gmail search syntax; defaults to in:inbox)"}},
         {"name": "list_drafts", "mode": READ,
          "description": "List Gmail drafts (does not create or send one).",
          "params": {"max_results": "int <= 25"}},
@@ -112,6 +117,30 @@ class GmailConnector(GoogleConnector):
 
     def read_list_unread(self, params: dict) -> dict:
         return self._list("is:unread", params.get("max_results", 10))
+
+    def read_count_messages(self, params: dict) -> dict:
+        """The TRUE count of messages matching ``query`` -- read straight off
+        the API's own ``resultSizeEstimate``, never ``len()`` of a listing
+        page. A listing call (``_list``/``read_list_unread``) caps at
+        ``max_results`` (10 by default, 25 at most), so counting "how many"
+        by the length of that page silently truncates to whatever the cap
+        happened to be -- e.g. reporting "10 unread" when the mailbox
+        actually has 15. ``resultSizeEstimate`` reflects the WHOLE match set
+        regardless of ``maxResults``/pagination (Gmail API reference,
+        ``users.messages.list``), so ``maxResults=1`` here is just keeping
+        the single HTTP call cheap -- we never need the messages themselves.
+
+        Spam and Trash are excluded by default (Gmail only includes them when
+        ``includeSpamTrash`` is set, which this deliberately never sets) --
+        that matches Gmail's own displayed unread/mailbox count, not an
+        omission to fix. Drafts and Sent are naturally excluded too: a Sent
+        message is never unread, and Drafts aren't real messages `is:unread`
+        (or a bare `in:inbox`) would ever match.
+        """
+        query = (params.get("query") or "in:inbox").strip() or "in:inbox"
+        svc = self._service()
+        resp = svc.users().messages().list(userId="me", q=query, maxResults=1).execute()
+        return {"query": query, "count": resp.get("resultSizeEstimate", 0)}
 
     def read_list_drafts(self, params: dict) -> dict:
         # Gmail's own "in:drafts" search operator, same as typing it into the
