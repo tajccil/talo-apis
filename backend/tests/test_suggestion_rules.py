@@ -170,7 +170,9 @@ def test_gmail_time_sensitive_does_not_fire_on_other_groups(user):
 
 # --- guarded/inert rules ---------------------------------------------------
 
-def test_term_date_always_returns_none(user):
+def test_term_date_returns_none_without_upcoming_dates(user):
+    # No family members / no term dates for this user -> nothing to surface.
+    # (The firing behaviour lives in test_suggestion_rules_term_date.py.)
     assert TermDateRule().evaluate(user, {"calendar": [], "date": "2026-07-19"}) is None
 
 

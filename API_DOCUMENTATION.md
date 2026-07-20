@@ -2679,12 +2679,20 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?da
   "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
   "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
   "greeting": "Good afternoon, Alex! You have 1 event today.",
-  "suggestions": ["Leave by 1:20 PM to arrive comfortably."]
+  "suggestions": ["Leave by 1:20 PM to arrive comfortably."],
+  "termReminders": [
+    { "family_member_id": "665b…", "child_name": "Jamie", "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "days_until": 12 }
+  ]
 }
 ```
 
 `weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
 client can null-check to show or hide each card.
+
+`termReminders` (Epic E8) lists each child's school term dates whose start or end
+falls within the next 14 days — one entry per upcoming term, sorted soonest-first
+by `days_until` (the day-count to the nearer in-window date). It is a
+checked-but-empty list `[]` (never `null`) when no child has an upcoming term.
 
 **Errors**
 
