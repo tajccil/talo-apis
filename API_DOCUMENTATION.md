@@ -2679,12 +2679,20 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?da
   "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
   "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
   "greeting": "Good afternoon, Alex! You have 1 event today.",
-  "suggestions": ["Leave by 1:20 PM to arrive comfortably."]
+  "suggestions": ["Leave by 1:20 PM to arrive comfortably."],
+  "termReminders": [
+    { "family_member_id": "665b…", "child_name": "Jamie", "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "days_until": 12 }
+  ]
 }
 ```
 
 `weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
 client can null-check to show or hide each card.
+
+`termReminders` (Epic E8) lists each child's school term dates whose start or end
+falls within the next 14 days — one entry per upcoming term, sorted soonest-first
+by `days_until` (the day-count to the nearer in-window date). It is a
+checked-but-empty list `[]` (never `null`) when no child has an upcoming term.
 
 **Errors**
 
@@ -3944,3 +3952,103 @@ guarantees each event is applied once). Handles `checkout.session.completed`,
 |---|---|---|
 | 400 | `invalid_signature` | Bad or missing `Stripe-Signature`. |
 | 503 | `stripe_not_configured` | No webhook secret configured. |
+
+---
+
+## School Term Dates (Epic E8 — US-E8-API-1)
+
+Extract school term/holiday dates from a PDF/photo the parent uploaded in chat,
+then save them to a child's family-member profile **only after the parent
+confirms** (and optionally edits) them. The extraction step persists nothing — the
+mandatory confirm step is the only writer, so an unconfirmed extraction is never
+saved. Term dates are children's personal data (CAT 12); they live embedded on the
+`family_members` document and are removed by the existing account-erasure flow.
+
+All responses carry a `request_id` (and the `X-Request-Id` header); error bodies
+are `{"error", "message", "request_id"}` (CAT 15). Ownership failures return `404`
+(existence is never leaked).
+
+### `POST /api/term-dates/extract`
+
+Extract candidate term dates from a previously uploaded attachment. **Persists
+nothing.**
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "attachment_id": "665a…" }
+```
+
+> `attachment_id` is the id returned by `POST /api/chat/attachments`. Required,
+> non-empty string.
+
+**Response:** `200 OK`
+
+```json
+{
+  "candidates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23" }
+  ],
+  "children": [ { "id": "665b…", "name": "Jamie" } ],
+  "ambiguous_child": false,
+  "auto_assigned_family_member_id": "665b…"
+}
+```
+
+- `candidates` — extracted ranges; **`[]`** when extraction fails, times out, or
+  finds nothing usable (the client falls back to manual entry). Malformed ranges
+  (missing/invalid dates, end before start, no label) are dropped, never guessed.
+- With exactly one child, `ambiguous_child` is `false` and
+  `auto_assigned_family_member_id` is that child's id; with zero or several
+  children it is `true` and the id is `null` (the client asks which child).
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Body is not a JSON object, or `attachment_id` is missing/empty. |
+| 401 | `unauthorized` | No valid session. |
+| 404 | `not_found` | `attachment_id` is unknown, malformed, or not the caller's. |
+
+### `POST /api/term-dates/confirm`
+
+Save the parent-confirmed term dates onto their child's family-member document.
+This is the only endpoint that writes term dates.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "family_member_id": "665b…",
+  "term_dates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23" }
+  ]
+}
+```
+
+> Each term date requires a non-empty `label` and ISO `YYYY-MM-DD` `start_date`
+> and `end_date` with `end_date` on or after `start_date`. The confirmed list
+> **replaces** the member's existing term dates (a repeated confirm is idempotent).
+
+**Response:** `200 OK`
+
+```json
+{
+  "family_member_id": "665b…",
+  "term_dates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "source": "chat_upload" }
+  ]
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Body not a JSON object; `family_member_id` missing/empty; `term_dates` not a non-empty list; any item has a missing label, non-ISO date, or `end_date` before `start_date` (with a `details` map). |
+| 401 | `unauthorized` | No valid session. |
+| 404 | `not_found` | `family_member_id` is unknown, deleted, or not the caller's — no write occurs. |

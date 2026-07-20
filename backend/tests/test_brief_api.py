@@ -93,14 +93,57 @@ def test_daily_brief_response_envelope_has_null_placeholders(client, make_user, 
     r = client.get("/api/brief/daily", headers=auth_headers(make_user()))
     body = r.get_json()
     # The stable envelope native builds against. "knowledge" is an additive
-    # nullable placeholder (populated only when the knowledge base is enabled).
-    assert set(body) == {"date", "events", "weather", "travel", "greeting", "suggestions", "knowledge"}
+    # nullable placeholder (populated only when the knowledge base is enabled);
+    # "termReminders" is an additive list field (US-E8-API-2), [] not null.
+    assert set(body) == {
+        "date", "events", "weather", "travel", "greeting", "suggestions",
+        "termReminders", "knowledge",
+    }
     # With no live location and no calendar, weather/travel can't be computed and
     # stay null — but the greeting is always present for today's brief.
     assert body["weather"] is None
     assert body["travel"] is None
     assert isinstance(body["greeting"], str) and body["greeting"]
     assert body["suggestions"] == []
+    # termReminders is a checked-but-empty list (no children/terms), never null.
+    assert body["termReminders"] == []
+
+
+# --- term reminders (US-E8-API-2) -------------------------------------------
+def _seed_term(user, name, start, end, label="Autumn Term"):
+    from app.models.family_member import FamilyMember, TermDate
+    m = FamilyMember(user_id=str(user.id), name=name)
+    m.term_dates = [TermDate(label=label, start_date=start, end_date=end)]
+    return m.save()
+
+
+def test_daily_brief_includes_term_reminders_when_upcoming(
+    client, make_user, auth_headers, monkeypatch, today_utc,
+):
+    monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
+                        lambda user, start, end: [])
+    user = make_user()
+    member = _seed_term(user, "Jamie", today_utc + timedelta(days=5), today_utc + timedelta(days=40))
+    r = client.get("/api/brief/daily", headers=auth_headers(user))
+    body = r.get_json()
+    assert len(body["termReminders"]) == 1
+    entry = body["termReminders"][0]
+    assert entry["family_member_id"] == str(member.id)
+    assert entry["child_name"] == "Jamie"
+    assert entry["label"] == "Autumn Term"
+    assert entry["days_until"] == 5
+
+
+def test_daily_brief_term_reminders_empty_when_no_upcoming_dates(
+    client, make_user, auth_headers, monkeypatch, today_utc,
+):
+    monkeypatch.setattr(brief_service.calendar_aggregator, "get_unified_events",
+                        lambda user, start, end: [])
+    user = make_user()
+    # A term far outside the 14-day window contributes nothing.
+    _seed_term(user, "Jamie", today_utc + timedelta(days=60), today_utc + timedelta(days=90))
+    r = client.get("/api/brief/daily", headers=auth_headers(user))
+    assert r.get_json()["termReminders"] == []
 
 
 # --- edge cases -------------------------------------------------------------

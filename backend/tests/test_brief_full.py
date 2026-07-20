@@ -372,6 +372,6 @@ def test_daily_route_still_works(client, make_user, auth_headers, monkeypatch):
                         lambda u, s, e: [])
     r = client.get("/api/brief/daily", headers=auth_headers(make_user()))
     assert r.status_code == 200
-    # the events-only envelope is unchanged
+    # the events-only envelope, plus the additive termReminders list (US-E8-API-2)
     assert set(r.get_json()) == {"date", "events", "weather", "travel", "greeting",
-                                 "suggestions", "knowledge"}
+                                 "suggestions", "termReminders", "knowledge"}
