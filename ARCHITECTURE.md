@@ -39,6 +39,23 @@ There are **three deployable pieces** in this repo:
 
 **Resilience convention (important):** every optional backend — Qdrant, Redis, Stripe, Gemini — **degrades gracefully**. If it's down, that feature returns empty/no-op rather than raising into the request. So a broken Qdrant means "no long-term memory," not a 500.
 
+### Decision — document identifiers: MongoDB `ObjectId`, not app-level UUID
+
+Every persisted document keys on MongoDB's native **`ObjectId`**, surfaced in
+API responses as a 24-character hex string (`str(self.id)`). This is deliberate
+and uniform across `backend/app/models/`, and the OpenAPI spec pins the shape
+(`_OBJECT_ID` in `app/api/docs.py`: `pattern ^[0-9a-fA-F]{24}$`), so path params
+render and validate consistently.
+
+We considered migrating to application-generated UUIDs and **decided against it**:
+`ObjectId` already gives collision-free, roughly time-ordered, index-friendly keys
+for free; a migration would touch every model, every `id`/`*_id` field in the API
+contract, and every test, for no functional gain and real risk. The one UUID in the
+data layer is `ConversationEmbedding.qdrant_point_id` — a *vector-store* identifier
+(Qdrant point IDs must be UUID/int), deterministically derived via
+`uuid5(conversation_id)`. That is not the document's identity (the row still keys on
+`ObjectId`); it is a Qdrant requirement, and the sole intentional exception.
+
 ---
 
 ## 3. Request flow — the chat/automation loop (the core)
