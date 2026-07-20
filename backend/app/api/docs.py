@@ -581,19 +581,25 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     },
     ("/api/profile/erasure", "delete"): {
         "description": "GDPR / CAT 12 account erasure. A verified request: re-confirm your "
-                       "account password in `password`. Hard-deletes all household data "
-                       "(profile, family members — including children's records — and future "
-                       "user-owned collections), writes a single non-personal audit record, and "
-                       "invalidates every active session (the current token 401s on its next "
-                       "request). The User login record itself is retained (out of scope).",
+                       "identity. Password accounts send their password in `password`; "
+                       "OAuth-only accounts (no password) send their own account email in "
+                       "`confirm_email` (matched case-insensitively). Hard-deletes all "
+                       "household data (profile, family members — including children's records "
+                       "— and future user-owned collections), writes a single non-personal audit "
+                       "record, and invalidates every active session (the current token 401s on "
+                       "its next request). The User login record itself is retained (out of scope).",
         "requestBody": _body(
-            {"password": {"type": "string",
-                          "description": "Your account password, re-entered to verify the request."}},
-            ["password"],
+            {
+                "password": {"type": "string",
+                             "description": "Password accounts: your account password, re-entered."},
+                "confirm_email": {"type": "string",
+                                  "description": "OAuth-only accounts: your account email, re-typed."},
+            },
         ),
         "responses": {
             "200": {"description": "`{success: true, message: \"Account data erased successfully.\"}`."},
-            "403": {"description": "`{error: \"Password verification failed.\"}`."},
+            "403": {"description": "`{error: \"Password verification failed.\"}` (password accounts) "
+                                   "or `{error: \"Email confirmation failed.\"}` (OAuth-only accounts)."},
         },
     },
 

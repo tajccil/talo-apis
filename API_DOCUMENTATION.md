@@ -3335,23 +3335,37 @@ Permanently erase the signed-in user's personal/household data.
 **Authentication:** required. Requests without a valid session (cookie or
 `Authorization: Bearer <token>`) receive `401 Unauthorized` before any body handling.
 
-**Verification (password re-confirmation).** The request must re-confirm the caller's
-identity by supplying their account password, validated with the shared
-`verify_password` (Argon2id) helper:
+**Verification (identity re-confirmation).** The request must re-confirm the caller's
+identity before the irreversible delete. Because identity can be a password *or* an
+OAuth provider, the required proof depends on the account type:
 
-```json
-{ "password": "user_password" }
-```
+- **Password accounts** (`password_hash` set) supply their password, validated with the
+  shared `verify_password` (Argon2id) helper:
 
-If the password is missing or incorrect the endpoint returns `403 Forbidden` with the
-exact body `{"error": "Password verification failed."}` and **nothing is deleted**.
+  ```json
+  { "password": "user_password" }
+  ```
 
-> **Design decision — password, not email confirmation.** For this pilot,
-> verification is by password re-confirmation only. Email-confirmation was
-> deliberately **not** implemented. **Known limitation:** OAuth-only accounts (Google,
-> Microsoft, Apple sign-in) have no `password_hash`, so they cannot self-serve erasure
-> through this endpoint yet — `verify_password(None, …)` fails and returns `403`. A
-> follow-up story should add an email/OAuth-based verification path for those accounts.
+  A missing/incorrect password returns `403 Forbidden` with the exact body
+  `{"error": "Password verification failed."}` and **nothing is deleted**.
+
+- **OAuth-only accounts** (Google/Microsoft/Apple sign-in, no `password_hash`) re-confirm
+  by re-typing their own account email (matched case-insensitively). The session cookie
+  already proves the OAuth login; the typed email is the deliberate "yes, really" step:
+
+  ```json
+  { "confirm_email": "user@example.com" }
+  ```
+
+  A missing/mismatched email returns `403 Forbidden` with the exact body
+  `{"error": "Email confirmation failed."}` and **nothing is deleted**.
+
+> **Design decision — dual verification.** Right-to-erasure must work for **every**
+> user, so verification adapts to the account type rather than assuming a password
+> exists. Password accounts prove identity with their password; OAuth-only accounts
+> (which have no `password_hash`) prove it by re-typing their account email over an
+> already-authenticated session. The password branch is authoritative when a
+> `password_hash` is present — a typed email is never a substitute for it.
 
 **Hard delete.** On success it hard-deletes **every** document owned by the user across
 a data-driven collection list, and removes any file it stored on disk. Every
@@ -3380,8 +3394,8 @@ user-generated personal record is covered — currently:
 | `entity_links` | `EntityLink` | Cross-app knowledge graph: edges between the above. |
 | `profiles` | `Profile` | The household profile. |
 | `family_members` | `FamilyMember` | **All** members, including soft-deleted ones and children's records (with `date_of_birth`) — full severity, no soft-retention. |
-| `suggestions` | `Suggestion` (US-E4-API-1) | Skipped gracefully while the model does not exist. |
-| `activity_logs` | `ActivityLog` (US-E5-API-1) | Skipped gracefully while the model does not exist. |
+| `suggestions` | `Suggestion` (US-E4-API-1) | Proactive suggestions — erased for completeness. |
+| `activity_logs` | `ActivityLog` (US-E5-API-1) | User-facing "TALO did X for me" trust feed — erased for completeness. |
 
 The cascade is generic: each entry is a `(Model, owner-field)` pair, so future
 user-owned collections join by adding one line — no route change. Collections whose
