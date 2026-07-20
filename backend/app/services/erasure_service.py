@@ -17,11 +17,11 @@ foreign keys of its own, so nothing is ever left pointing at an
 already-deleted parent if a later step fails. ``ChatAttachment`` additionally
 removes the file it points at on disk, not just the Mongo row.
 
-The always-present collections are imported directly; collections that belong
-to not-yet-implemented stories (``Suggestion`` from US-E4-API-1, ``ActivityLog``
-from US-E5-API-1) are resolved optionally and skipped gracefully when their
-model does not exist yet — the endpoint never fails because a future
-collection is absent.
+The always-present collections are imported directly; other collections
+(including ``Suggestion`` from US-E4-API-1 and ``ActivityLog`` from US-E5-API-1,
+both now implemented and erased) are resolved through a generic optional path
+that skips any model not importable in this deployment — so the endpoint keeps
+working unchanged as future collections are added or removed.
 
 The ``User``/``ConnectedAccount`` records (and the OAuth tokens on the latter)
 are deliberately NOT erased here (out of scope per the issue; a documented
