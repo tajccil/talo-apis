@@ -89,6 +89,8 @@ _TAG_DESCRIPTIONS = {
     "family_members": "Household family members (children, partner) with ages and schools.",
     "suggestions": "Proactive suggestion lifecycle (Epic E4): list, view, accept, "
                    "dismiss, snooze, expire, and archive.",
+    "term_dates": "School term-date extraction from an uploaded PDF/photo and the "
+                  "confirm-to-save step (Epic E8).",
     "system": "Health and diagnostics.",
     "voice": "Speech-to-text and text-to-speech behind a pluggable provider "
              "(a local stub by default; Google/Azure/OpenAI/ElevenLabs pluggable).",
@@ -624,6 +626,47 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "responses": {
             "200": {"description": "`{deleted: true, id}`. Soft delete (stamps `deleted_at`)."},
             "404": {"description": "`not_found` — unknown, already deleted, or owned by another user."},
+        },
+    },
+
+    # --- term dates (Epic E8: extract from an upload, then confirm-to-save) ---
+    ("/api/term-dates/extract", "post"): {
+        "requestBody": _body(
+            {
+                "attachment_id": {"type": "string",
+                                  "description": "Id from `POST /api/chat/attachments`."},
+            },
+            ["attachment_id"],
+        ),
+        "responses": {
+            "200": {"description": "Candidate term dates, the caller's children, and "
+                                   "ambiguity flags. Persists nothing (confirm step follows)."},
+            "400": {"description": "`validation_error` — 'attachment_id' is required."},
+            "404": {"description": "`not_found` — unknown, or not the caller's, attachment."},
+        },
+    },
+    ("/api/term-dates/confirm", "post"): {
+        "requestBody": _body(
+            {
+                "family_member_id": {"type": "string"},
+                "term_dates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "maxLength": 255},
+                            "start_date": {"type": "string", "format": "date"},
+                            "end_date": {"type": "string", "format": "date"},
+                        },
+                    },
+                },
+            },
+            ["family_member_id", "term_dates"],
+        ),
+        "responses": {
+            "200": {"description": "Confirmed term dates saved onto the family member."},
+            "400": {"description": "`validation_error` with a `details` map of field errors."},
+            "404": {"description": "`not_found` — member unknown or not the caller's."},
         },
     },
 
