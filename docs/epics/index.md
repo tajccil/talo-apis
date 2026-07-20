@@ -40,48 +40,46 @@
 - ✅ [US-E3-API-2 Brief weather and travel integration](E3-02-brief-weather-and-travel-integration.md) · P0 · W4 · due 2026-08-01
 - ✅ [US-E3-API-3 Template personalised greeting](E3-03-template-personalised-greeting.md) · P1 · W3 · due 2026-07-25
 
-## E4 — Generic Suggestion Engine  ·  `feature/E4-generic-suggestion-engine`
+## E4 — Generic Suggestion Engine  ·  `feature/E4-generic-suggestion-engine` ✅
 
-_Verified 2026-07-18: genuinely not started — no model, service, API, or plugin code
-exists for any story below (not stale, unlike E0–E3 above)._
+_Implemented & merged into `1-epic-e0-chat-assistant-core` (2026-07-20); see the solution docs._
 
-- ⬜ **[Epic E4](E4-00-epic-generic-suggestion-engine.md)** · P1 · due 2026-08-08
-- ⬜ [US-E4-API-1 Suggestions model and lifecycle API](E4-01-suggestions-model-and-lifecycle-api.md) · P0 · W5 · due 2026-08-08
-- ⬜ [US-E4-API-2 Suggestion engine and rule plugin framework](E4-02-suggestion-engine-and-rule-plugin-framework.md) · P0 · W5 · due 2026-08-08
-- ⬜ [US-E4-API-3 August live rule plugins calendar travel weather gift tasks meet gmail](E4-03-august-live-rule-plugins-calendar-travel-weather-gift-tasks-meet-gmail.md) · P1 · W5 · due 2026-08-08
-- ⬜ [US-E4-API-4 Suggestion AI ranking and copy personalisation](E4-04-suggestion-ai-ranking-and-copy-personalisation.md) · P1 · W5 · due 2026-08-08
-- ⬜ [US-E4-API-5 Post-August plugin stubs Chat Groups News Keep Travel](E4-05-post-august-plugin-stubs-chat-groups-news-keep-travel.md) · P2 · W5 · due 2026-08-08
+- ✅ **[Epic E4](E4-00-epic-generic-suggestion-engine.md)** · P1 · due 2026-08-08
+- ✅ [US-E4-API-1 Suggestions model and lifecycle API](E4-01-suggestions-model-and-lifecycle-api.md) · P0 · W5 · due 2026-08-08
+- ✅ [US-E4-API-2 Suggestion engine and rule plugin framework](E4-02-suggestion-engine-and-rule-plugin-framework.md) · P0 · W5 · due 2026-08-08
+- ✅ [US-E4-API-3 August live rule plugins calendar travel weather gift tasks meet gmail](E4-03-august-live-rule-plugins-calendar-travel-weather-gift-tasks-meet-gmail.md) · P1 · W5 · due 2026-08-08
+- ✅ [US-E4-API-4 Suggestion AI ranking and copy personalisation](E4-04-suggestion-ai-ranking-and-copy-personalisation.md) · P1 · W5 · due 2026-08-08
+- ✅ [US-E4-API-5 Post-August plugin stubs Chat Groups News Keep Travel](E4-05-post-august-plugin-stubs-chat-groups-news-keep-travel.md) · P2 · W5 · due 2026-08-08
 
-## E5 — Trust and Activity Log  ·  `feature/E5-trust-and-activity-log`
+## E5 — Trust and Activity Log  ·  `feature/E5-trust-and-activity-log` ✅
 
-_Verified 2026-07-18: genuinely not started (no `ActivityLog` model/API)._
+_Implemented & merged into `1-epic-e0-chat-assistant-core` (2026-07-20); see the solution docs._
 
-- ⬜ **[Epic E5](E5-00-epic-trust-and-activity-log.md)** · P1 · due 2026-08-08
-- ⬜ [US-E5-API-1 Product activity log API](E5-01-product-activity-log-api.md) · P1 · W5 · due 2026-08-08
+- ✅ **[Epic E5](E5-00-epic-trust-and-activity-log.md)** · P1 · due 2026-08-08
+- ✅ [US-E5-API-1 Product activity log API](E5-01-product-activity-log-api.md) · P1 · W5 · due 2026-08-08
 
-## E6 — Voice STT and TTS  ·  `feature/E6-voice-stt-and-tts`
+## E6 — Voice STT and TTS  ·  `feature/E6-voice-stt-and-tts` ✅
 
-_Verified 2026-07-18: genuinely not started (no voice/speech code anywhere)._
+_Implemented & merged into `1-epic-e0-chat-assistant-core` (2026-07-20); see the solution docs._
 
-- ⬜ **[Epic E6](E6-00-epic-voice-stt-and-tts.md)** · P1 · due 2026-08-15
-- ⬜ [US-E6-API-1 Google STT and TTS endpoints](E6-01-google-stt-and-tts-endpoints.md) · P1 · W6 · due 2026-08-15
+- ✅ **[Epic E6](E6-00-epic-voice-stt-and-tts.md)** · P1 · due 2026-08-15
+- ✅ [US-E6-API-1 Google STT and TTS endpoints](E6-01-google-stt-and-tts-endpoints.md) · P1 · W6 · due 2026-08-15
 
-## E7 — Notifications and Paywall  ·  `feature/E7-notifications-and-paywall`
+## E7 — Notifications and Paywall  ·  `feature/E7-notifications-and-paywall` ✅
 
-_Verified 2026-07-18: genuinely not started (no push/billing models, routes, or config)._
+_Implemented & merged into `1-epic-e0-chat-assistant-core` (2026-07-20); see the solution docs._
 
-- ⬜ **[Epic E7](E7-00-epic-notifications-and-paywall.md)** · P1 · due 2026-08-22
-- ⬜ [US-E7-API-1 Hybrid push service and device registry](E7-01-hybrid-push-service-and-device-registry.md) · P1 · W6 · due 2026-08-15
-- ⬜ [US-E7-API-2 Stripe billing and day-7 paywall flags](E7-02-stripe-billing-and-day-7-paywall-flags.md) · P2 · W7 · due 2026-08-22
+- ✅ **[Epic E7](E7-00-epic-notifications-and-paywall.md)** · P1 · due 2026-08-22
+- ✅ [US-E7-API-1 Hybrid push service and device registry](E7-01-hybrid-push-service-and-device-registry.md) · P1 · W6 · due 2026-08-15
+- ✅ [US-E7-API-2 Stripe billing and day-7 paywall flags](E7-02-stripe-billing-and-day-7-paywall-flags.md) · P2 · W7 · due 2026-08-22
 
-## E8 — School Term Dates via Chat  ·  `feature/E8-school-term-dates-via-chat`
+## E8 — School Term Dates via Chat  ·  `feature/E8-school-term-dates-via-chat` ✅
 
-_Verified 2026-07-18: genuinely not started (no `term_date` code; blocked on E4's rule
-framework for US-E8-API-2 specifically)._
+_Implemented & merged into `1-epic-e0-chat-assistant-core` (2026-07-20); see the solution docs._
 
-- ⬜ **[Epic E8](E8-00-epic-school-term-dates-via-chat.md)** · P2 · due 2026-08-22
-- ⬜ [US-E8-API-1 Term date extraction and confirm flow](E8-01-term-date-extraction-and-confirm-flow.md) · P1 · W6 · due 2026-08-15
-- ⬜ [US-E8-API-2 Term reminders in brief and suggestion rules](E8-02-term-reminders-in-brief-and-suggestion-rules.md) · P2 · W7 · due 2026-08-22
+- ✅ **[Epic E8](E8-00-epic-school-term-dates-via-chat.md)** · P2 · due 2026-08-22
+- ✅ [US-E8-API-1 Term date extraction and confirm flow](E8-01-term-date-extraction-and-confirm-flow.md) · P1 · W6 · due 2026-08-15
+- ✅ [US-E8-API-2 Term reminders in brief and suggestion rules](E8-02-term-reminders-in-brief-and-suggestion-rules.md) · P2 · W7 · due 2026-08-22
 
 ## E9 — UAT and Release  ·  `feature/E9-uat-and-release` ✅
 
