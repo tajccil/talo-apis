@@ -36,6 +36,7 @@ connecting a React (or any JS/TS) app to this Flask backend.
 22. [Profile API](#22-profile-api)
 23. [Family Members API](#23-family-members-api)
 24. [Account Erasure API](#24-account-erasure-api)
+27. [Voice APIs (Epic E6)](#27-voice-apis-epic-e6)
 
 > **Every endpoint requires an authenticated session unless explicitly marked
 > "Auth required: No".** The only unauthenticated endpoints are the sign-in
@@ -3621,3 +3622,124 @@ Most recent activity entries for the signed-in user, newest first.
 `contact_deleted` · `suggestion_accepted` / `suggestion_completed`.
 
 **Errors:** `401 unauthorized` (missing/invalid session).
+
+---
+
+## 27. Voice APIs (Epic E6)
+
+Speech-to-text and text-to-speech behind a **pluggable provider**. The default
+provider is a dependency-free local **stub**, so these endpoints are live and the
+backend boots with **no** Google Speech credentials and **without** the Google
+client libraries installed. The stub never contacts any third party; it returns
+an obvious placeholder so it is clear no real speech processing occurred.
+
+Switching to a real provider (Google today; Azure / OpenAI Audio / ElevenLabs in
+future) is a configuration change plus a small adapter — the API contract below
+does not change. See `docs/E6-voice-endpoints.md` for the provider architecture,
+the full edge-case matrix, and the Google migration guide.
+
+**Provider selection** is controlled by the `VOICE_PROVIDER` env var
+(`stub` by default; `google` for the future Google provider). The Google
+provider additionally requires `GOOGLE_SPEECH_CREDENTIALS` (a service-account
+JSON path; falls back to `GOOGLE_APPLICATION_CREDENTIALS`) and the optional
+`google-cloud-speech` / `google-cloud-texttospeech` packages.
+
+**Common behaviour**
+
+- **Auth required:** Yes (session cookie or `Authorization: Bearer <jwt>`).
+- Every response carries an `X-Request-Id` header. Error bodies are
+  `{"error", "message", "request_id"}`; success bodies are exactly as specified
+  below (the request id is on the header only). Stack traces are never exposed.
+- Missing credentials / unavailable provider → **503 `voice_unavailable`**,
+  never 500.
+
+---
+
+### `POST /api/voice/transcribe`
+
+Transcribes base64-encoded audio to text.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "audio_base64": "AAECAwQ=",
+  "encoding": "LINEAR16",
+  "sample_rate_hz": 16000
+}
+```
+
+- `audio_base64` (string, required) — base64-encoded audio bytes. Decoded size
+  must be ≤ `VOICE_MAX_AUDIO_BYTES` (default 10 MB).
+- `encoding` (string, required) — one of `LINEAR16`, `FLAC`, `MULAW`,
+  `OGG_OPUS`, `AMR`, `AMR_WB`, `WEBM_OPUS`.
+- `sample_rate_hz` (integer, required) — positive integer.
+
+**Response:** `200`
+
+```json
+{ "text": "hello world" }
+```
+
+Silent or unrecognizable audio returns `200` with `{ "text": "" }` — **not** an
+error. With the default stub provider, non-silent audio returns
+`{ "text": "[stub transcription]" }`.
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Missing/invalid body, non-JSON content type, malformed JSON, missing/invalid `audio_base64`, invalid base64, missing/unsupported `encoding`, missing/non-positive `sample_rate_hz`. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 413 | `payload_too_large` | Decoded audio exceeds `VOICE_MAX_AUDIO_BYTES`. |
+| 502 | `voice_upstream_error` | The active provider failed. |
+| 503 | `voice_unavailable` | Provider not configured/available (e.g. Google credentials or SDK missing), or circuit breaker open. |
+| 504 | `voice_timeout` | The provider timed out. |
+
+**Example error:**
+
+```json
+{
+  "error": "voice_unavailable",
+  "message": "Voice provider 'google' is not configured (set GOOGLE_SPEECH_CREDENTIALS to a service-account JSON path).",
+  "request_id": "b1c2d3e4f5a6..."
+}
+```
+
+---
+
+### `POST /api/voice/synthesize`
+
+Synthesizes speech audio from text.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "text": "hello" }
+```
+
+- `text` (string, required) — non-empty after trimming; length ≤
+  `VOICE_MAX_TEXT_CHARS` (default 5000).
+
+**Response:** `200`
+
+```json
+{
+  "audio_base64": "U1RVQldBVgBoZWxsbw==",
+  "mime_type": "audio/mpeg"
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Missing/empty/whitespace `text`, non-string `text`, non-JSON body, or `text` longer than the limit. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 502 | `voice_upstream_error` | The active provider failed. |
+| 503 | `voice_unavailable` | Provider not configured/available. |
+| 504 | `voice_timeout` | The provider timed out. |

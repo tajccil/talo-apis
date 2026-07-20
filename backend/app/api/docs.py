@@ -86,6 +86,8 @@ _TAG_DESCRIPTIONS = {
     "suggestions": "Proactive suggestion lifecycle (Epic E4): list, view, accept, "
                    "dismiss, snooze, expire, and archive.",
     "system": "Health and diagnostics.",
+    "voice": "Speech-to-text and text-to-speech behind a pluggable provider "
+             "(a local stub by default; Google/Azure/OpenAI/ElevenLabs pluggable).",
     "weather": "Current conditions and multi-day forecast (server-side provider call).",
 }
 
@@ -649,6 +651,44 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "400": {"description": "`bad_request` — 'location' is required."},
             "502": {"description": "`upstream_service_error` — provider error (e.g. Weather API not enabled for the key)."},
             "503": {"description": "`maps_not_configured` — GOOGLE_MAPS_API_KEY is unset."},
+        },
+    },
+
+    # --- voice (STT/TTS; pluggable provider, stub by default) ---
+    ("/api/voice/transcribe", "post"): {
+        "requestBody": _body(
+            {
+                "audio_base64": {"type": "string", "format": "byte",
+                                 "description": "Base64-encoded audio bytes."},
+                "encoding": {"type": "string",
+                             "enum": ["LINEAR16", "FLAC", "MULAW", "OGG_OPUS", "AMR", "AMR_WB", "WEBM_OPUS"],
+                             "description": "Audio encoding of the decoded bytes."},
+                "sample_rate_hz": {"type": "integer", "minimum": 1,
+                                   "description": "Sample rate in Hz (positive integer)."},
+            },
+            ["audio_base64", "encoding", "sample_rate_hz"],
+        ),
+        "responses": {
+            "200": {"description": "`{text}` — transcript; empty string for silent/unrecognizable audio."},
+            "400": {"description": "`validation_error` — missing/invalid body, base64, encoding, or sample rate."},
+            "413": {"description": "`payload_too_large` — decoded audio exceeds VOICE_MAX_AUDIO_BYTES."},
+            "502": {"description": "`voice_upstream_error` — the active provider failed."},
+            "503": {"description": "`voice_unavailable` — provider not configured/available (e.g. Google creds missing)."},
+            "504": {"description": "`voice_timeout` — the provider timed out."},
+        },
+    },
+    ("/api/voice/synthesize", "post"): {
+        "requestBody": _body(
+            {"text": {"type": "string", "minLength": 1, "maxLength": 5000,
+                      "description": "Text to synthesize (1..VOICE_MAX_TEXT_CHARS chars)."}},
+            ["text"],
+        ),
+        "responses": {
+            "200": {"description": "`{audio_base64, mime_type}` — synthesized audio (default `audio/mpeg`)."},
+            "400": {"description": "`validation_error` — missing/empty text or over the length limit."},
+            "502": {"description": "`voice_upstream_error` — the active provider failed."},
+            "503": {"description": "`voice_unavailable` — provider not configured/available."},
+            "504": {"description": "`voice_timeout` — the provider timed out."},
         },
     },
 
