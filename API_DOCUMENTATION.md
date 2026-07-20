@@ -3506,10 +3506,14 @@ excluded by default).
 
 **Response `200`:** `{"suggestions": [{...}, ...]}`
 
-### `POST /api/suggestions/<id>/view` · `/accept` · `/dismiss` · `/expire` · `/archive`
+### `POST /api/suggestions/<id>/view` · `/accept` · `/complete` · `/dismiss` · `/expire` · `/archive`
 
 Each transitions the suggestion (or, for `archive`, sets `archived_at`) and
-returns the updated suggestion.
+returns the updated suggestion. `complete` is only valid from `accepted`
+(mirrors the model's allowed-transitions table). `accept` and `complete` are
+suggestion **outcomes** (Epic E5) — each also records an entry in the
+user-facing Activity Log (§26), linked by `suggestion_id`; the other
+transitions (`view`/`dismiss`/`snooze`/`expire`/`archive`) do not.
 
 **Response `200`:** the updated suggestion object. **Errors:** `404
 not_found` (unknown or owned by another user) · `409 invalid_transition`
@@ -3554,3 +3558,66 @@ Registered but permanently inert pending a future dependency:
 Registered as intentional no-op stubs proving the plugin interface
 generalises to future sources: `chat_stub`, `groups_stub`, `news_stub`,
 `keep_stub`, `travel_stub`.
+
+---
+
+## 26. Activity Log API (Epic E5)
+
+A **product-facing** feed of approved writes and suggestion accept/complete
+outcomes — "what did TALO do for me." Deliberately distinct from the
+internal `AuditLog` (§11, `GET /api/audit/logs`), which records every
+connector call (reads, previews, and executes alike, redacted JSON blobs)
+for security/compliance purposes. The two logs coexist and are written
+independently: an approved write is recorded to `AuditLog` (as always) *and*,
+only for the specific actions below, to `ActivityLog` too.
+
+**What is logged:** calendar event created/updated/deleted (Google and
+Outlook), Google Meet/Outlook Teams meeting created, task created/updated/
+completed/deleted (Google Tasks and Microsoft To Do), contact created/
+updated/deleted (Google Contacts; Outlook Contacts is create-only), and
+suggestion accepted/completed (§25) — the last two linked back to the
+suggestion via `suggestion_id`.
+
+**What is never logged:** any read-only query (Gmail search/count/unread/
+deep-read, calendar/task/contact reads), Daily Brief generation, suggestion
+generation, clarification questions, pending/rejected confirmations, and
+ordinary chat messages/AI responses — none of these ever reach the write
+choke point (`BaseConnector.execute_approved_action`) this log hooks into,
+so exclusion is structural, not a per-call-site judgment call.
+
+### `GET /api/activity`
+
+Most recent activity entries for the signed-in user, newest first.
+
+**Auth required:** Yes
+
+**Query params:**
+
+| Param | Default | Max |
+|---|---|---|
+| `limit` | `50` | `200` |
+
+**Response:**
+
+```json
+{
+  "activity": [
+    {
+      "id": "665f1234abcd",
+      "activity_type": "calendar_event_created",
+      "title": "Calendar event created",
+      "description": "Client meeting",
+      "suggestion_id": null,
+      "source": "chat",
+      "created_at": "2026-08-08T09:00:00+00:00"
+    }
+  ]
+}
+```
+
+`activity_type` values: `calendar_event_created` / `calendar_event_updated` /
+`calendar_event_deleted` · `task_created` / `task_updated` /
+`task_completed` / `task_deleted` · `contact_created` / `contact_updated` /
+`contact_deleted` · `suggestion_accepted` / `suggestion_completed`.
+
+**Errors:** `401 unauthorized` (missing/invalid session).

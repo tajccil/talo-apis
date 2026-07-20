@@ -21,6 +21,7 @@ from googleapiclient.discovery import build
 import requests
 
 from app.integrations.core import audit_service, scope_registry, token_manager
+from app.services import activity_log_service
 from app.integrations.core import permission_policy as pp
 
 READ = "read"
@@ -277,6 +278,12 @@ class BaseConnector(ABC):
             confirmation_required=True,
             confirmed_by_user=True,
         )
+        # Epic E5 — a second, narrower, user-facing log alongside the audit
+        # trail above (never replacing it). A no-op for any (connector, action)
+        # not on activity_log_service's explicit list, so reads/previews
+        # (which never reach this method at all) and unlisted write actions
+        # are naturally excluded.
+        activity_log_service.record_write(self.user, self.key, action, result)
         return result
 
 
