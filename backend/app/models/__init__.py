@@ -95,6 +95,18 @@ from app.models.connected_account import (
     CONNECTION_REVOKED,
     ConnectedAccount,
 )
+from app.models.device_token import (
+    ALLOWED_PLATFORMS,
+    PLATFORM_ANDROID,
+    PLATFORM_IOS,
+    DeviceToken,
+)
+from app.models.push_notification_log import (
+    NOTIFICATION_BRIEF_READY,
+    NOTIFICATION_GIFT,
+    NOTIFICATION_TRAVEL,
+    PushNotificationLog,
+)
 from app.models.erasure_audit import EVENT_ACCOUNT_ERASED, ErasureAudit
 from app.models.family_member import (
     RELATIONSHIP_CHILD,
@@ -218,6 +230,14 @@ __all__ = [
     "JOB_FAILED",
     "JOB_CANCELLED",
     "ActivityLog",
+    "DeviceToken",
+    "PLATFORM_IOS",
+    "PLATFORM_ANDROID",
+    "ALLOWED_PLATFORMS",
+    "PushNotificationLog",
+    "NOTIFICATION_BRIEF_READY",
+    "NOTIFICATION_TRAVEL",
+    "NOTIFICATION_GIFT",
     "Suggestion",
     "InvalidTransition",
     "ALL_STATUSES",

@@ -147,6 +147,10 @@ _CORE_COLLECTIONS: list[tuple[type, str]] = [
 _OPTIONAL_COLLECTIONS: list[tuple[str, str, str]] = [
     ("app.models.suggestion", "Suggestion", "user_id"),
     ("app.models.activity_log", "ActivityLog", "user_id"),
+    # Push device registry + send ledger (US-E7-API-1). Device tokens are device
+    # PII and the send log is user activity, so both are purged on erasure.
+    ("app.models.device_token", "DeviceToken", "user_id"),
+    ("app.models.push_notification_log", "PushNotificationLog", "user_id"),
 ]
 
 

@@ -82,6 +82,9 @@ _TAG_DESCRIPTIONS = {
     "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
     "profile": "Household profile (display name, partner, locale/country/postcode) and "
                "the GDPR account-erasure endpoint.",
+    "push": "Device push-token registry (Epic E7). Register/unregister the device that "
+            "receives proactive notifications, delivered within a 2/day cap and "
+            "21:00-07:00 device-local quiet hours.",
     "family_members": "Household family members (children, partner) with ages and schools.",
     "suggestions": "Proactive suggestion lifecycle (Epic E4): list, view, accept, "
                    "dismiss, snooze, expire, and archive.",
@@ -690,6 +693,40 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "503": {"description": "`voice_unavailable` — provider not configured/available."},
             "504": {"description": "`voice_timeout` — the provider timed out."},
         },
+    },
+
+    # --- push (device registry; Epic E7) ---
+    ("/api/push/register", "post"): {
+        "description": "Register (or update) the signed-in user's device push token. Idempotent "
+                       "by `(user, push_token)` — a repeat call updates the row and revives a "
+                       "previously unregistered one. The stored token is never echoed back.",
+        "requestBody": _body(
+            {
+                "push_token": {"type": "string", "description": "The device push token (e.g. an "
+                               "Expo/FCM/APNs token). Never returned in any response."},
+                "platform": {"type": "string", "enum": ["ios", "android"]},
+                "timezone_offset_minutes": {
+                    "type": "integer",
+                    "description": "Minutes to ADD to UTC for device-local time (east-positive), "
+                                   "e.g. -300 = America/New_York (EST). Drives quiet hours + the cap.",
+                },
+            },
+            ["push_token", "platform", "timezone_offset_minutes"],
+        ),
+        "responses": {
+            "200": {"description": "`{id, platform, enabled, timezone_offset_minutes, created_at, updated_at}`."},
+            "400": {"description": "`invalid_platform` / `invalid_push_token` / `invalid_timezone` / "
+                                   "`validation_error`, each with a `request_id`."},
+        },
+    },
+    ("/api/push/unregister", "post"): {
+        "description": "Soft-delete the signed-in user's device push token. Idempotent and "
+                       "non-leaky: always 200 `{unregistered: true}`, whether or not a row matched.",
+        "requestBody": _body(
+            {"push_token": {"type": "string", "description": "The device push token to remove."}},
+            ["push_token"],
+        ),
+        "responses": {"200": {"description": "`{unregistered: true}`."}},
     },
 
     ("/api/suggestions/generate", "post"): {
