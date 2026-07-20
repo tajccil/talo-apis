@@ -289,6 +289,9 @@ def test_every_post_and_patch_route_declares_a_body_or_is_deliberate(spec):
         ("/api/suggestions/{suggestion_id}/archive", "post"),
         ("/api/suggestions/{suggestion_id}/complete", "post"),
         ("/api/suggestions/generate", "post"),
+        # Checkout is deliberately body-less: auth via session, idempotency via the
+        # Idempotency-Key header (US-E7-API-2).
+        ("/api/billing/checkout", "post"),
     }
 
 

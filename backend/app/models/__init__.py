@@ -107,6 +107,8 @@ from app.models.push_notification_log import (
     NOTIFICATION_TRAVEL,
     PushNotificationLog,
 )
+from app.models.subscription import Subscription
+from app.models.webhook_event import WebhookEvent
 from app.models.erasure_audit import EVENT_ACCOUNT_ERASED, ErasureAudit
 from app.models.family_member import (
     RELATIONSHIP_CHILD,
@@ -238,6 +240,8 @@ __all__ = [
     "NOTIFICATION_BRIEF_READY",
     "NOTIFICATION_TRAVEL",
     "NOTIFICATION_GIFT",
+    "Subscription",
+    "WebhookEvent",
     "Suggestion",
     "InvalidTransition",
     "ALL_STATUSES",
