@@ -21,6 +21,7 @@ from app.automation import (
     attendee_resolution,
     calendar_flow,
     chat_reply,
+    confirmation,
     conflict_check,
     conversation_context,
     daily_overview,
@@ -58,6 +59,7 @@ _PROSE_REPLY_KINDS = {
     "attachment_answer", "attachment_unreadable", "greeting", "thanks",
     "capabilities", "offtopic", "howareyou", "farewell",
     "stress", "tired", "forgot", "conflict_cancelled",
+    "delete_scope_cancelled", "workflow_cancelled",
 }
 
 
@@ -324,18 +326,74 @@ def _clear_pending_confirm(conversation_id) -> None:
 
 def _looks_like_confirm_answer(message: str) -> bool:
     """True when a bare message reads as an answer to a yes/no/pick confirm prompt
-    — an affirmation, a decline, a bare number, or a typed email — the only cases
-    where recovering a dropped pending confirmation is safe (a fresh command must
-    still start fresh)."""
+    — an affirmation, a decline, a cancellation, a bare number, or a typed email —
+    the only cases where recovering a dropped pending confirmation is safe (a
+    fresh command must still start fresh). A cancellation counts so a dropped-state
+    "never mind" still recovers the workflow just long enough to tear it down."""
     text = (message or "").strip()
     if not text:
         return False
     return (
         slot_filler.is_affirmation(text)
         or slot_filler.is_decline(text)
+        or confirmation.is_cancellation(text)
         or text.isdigit()
         or bool(slot_filler.find_emails(text))
     )
+
+
+# Cancellation replies per pending-confirm kind. Flows that already had their own
+# "cancelled" reply keep it (so existing clients/tests render the same thing);
+# everything else — general slot-filling, the "anyone else?" round, the provider
+# prompt — shares one generic teardown reply. The DECISION to cancel and the
+# state teardown are centralised (see _cancel_pending_workflow); only the surface
+# string is per-kind.
+_CANCEL_REPLY_CONFLICT = (
+    "conflict_cancelled",
+    "No problem — I won't schedule that. Let me know if you'd like to try a "
+    "different time.",
+)
+_CANCEL_REPLY_DELETE_SCOPE = (
+    "delete_scope_cancelled",
+    "Okay, I've left that recurring event as it is.",
+)
+_CANCEL_REPLY_GENERIC = (
+    "workflow_cancelled",
+    "Okay, I've cancelled that — nothing was changed. Let me know if there's "
+    "anything else I can help with.",
+)
+
+
+def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced) -> dict:
+    """Abort whatever workflow is mid-flight and clear ALL of its pending state.
+
+    Central to the confirmation pipeline: called the moment the user's reply is a
+    cancellation (see confirmation.is_cancellation) while any workflow is waiting
+    on a follow-up question or a confirmation. Crucially this NEVER routes the
+    message onward to a tool, so a mid-workflow "cancel it" can't be re-read as a
+    fresh "cancel <an event>" delete request. Returns the reply payload directly.
+    """
+    # Pick the friendliest surface string for whatever was pending, but tear down
+    # every kind of pending state regardless so nothing is left half-alive.
+    if calendar_context.get("pending_conflict"):
+        reply_name, message = _CANCEL_REPLY_CONFLICT
+    elif calendar_context.get("pending_delete_scope"):
+        reply_name, message = _CANCEL_REPLY_DELETE_SCOPE
+    else:
+        reply_name, message = _CANCEL_REPLY_GENERIC
+
+    for key in ("pending_conflict", "pending_attendee_confirm",
+                "pending_delete_scope", "pending_provider", "_pending_attendee_hint"):
+        calendar_context.pop(key, None)
+    _clear_pending_action(conversation_id)
+    _clear_pending_confirm(conversation_id)
+
+    return {
+        "matched": False,
+        "reply": reply_name,
+        "message": message,
+        "referenced_attachment": referenced,
+    }
 
 
 def _different_domain(tool_a: str | None, tool_b: str | None) -> bool:
@@ -1631,6 +1689,18 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
              or resuming_attendee_confirm or resuming_delete_scope)
     )
 
+    # Central cancellation: if ANY workflow is waiting on a follow-up question or a
+    # confirmation and the user explicitly bails ("cancel", "cancel it", "never
+    # mind", "stop", "forget it"...), tear the pending workflow down here — before
+    # the reply is ever routed to a tool. This is the shared fix that stops a
+    # mid-workflow "cancel it" from being re-read as a fresh "cancel <an event>"
+    # delete request, and applies uniformly to every flow (calendar, email, tasks,
+    # reminders, meetings, provider prompts). A plain decline ("no", "that's all")
+    # is deliberately NOT a cancellation, so an "anyone else? -> no" still books
+    # the meeting (see confirmation.is_cancellation).
+    if (mid_collection or resuming_provider) and confirmation.is_cancellation(message):
+        return _cancel_pending_workflow(conversation_id, calendar_context, referenced)
+
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
     # routing, which would misfire (a content question isn't a Gmail search).
@@ -2064,10 +2134,22 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             # question re-asks naturally below since collected["attendees"]
             # is still blank, exactly like today's behavior.
 
-    # The optional "anyone else?" round closes only on an explicit decline. Any
-    # other reply re-asks: completing here books the meeting and emails everyone
-    # invited, which is far worse than one more question.
-    if "attendees_done" in asked and slot_filler.is_decline(message):
+    # The optional "anyone else?" round closes on an explicit decline ("no",
+    # "that's everyone"): mark it done so the schema is complete and the meeting
+    # books now, merging every value collected so far. Any other reply re-asks —
+    # completing on an unclear reply would book the meeting and email everyone
+    # invited, far worse than one more question. Robust to a client that dropped
+    # the carried `asked`: we ALSO detect the round from the schema's own current
+    # question, so a decline can never strand a fully-specified meeting on a
+    # follow-up question it already answered.
+    if (
+        not collected.get("attendees_done")
+        and slot_filler.is_decline(message)
+        and (
+            "attendees_done" in asked
+            or any(q.get("field") == "attendees_more" for q in schema.questions_for(collected))
+        )
+    ):
         collected["attendees_done"] = True
 
     # Gmail search: translate the plain-English request ("mails I got today",
