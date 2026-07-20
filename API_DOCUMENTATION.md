@@ -2739,6 +2739,7 @@ MVP); new clients should use `/api/brief`.
 | `importantEmails` | array | Read-only digest of important recent mail, grouped. |
 | `summary` | string | One–two plain-English sentences describing the day. |
 | `suggestions` | array of string | Actionable, each backed by real data. |
+| `topSuggestion` | object \| null | The single AI-ranked suggestion from the Generic Suggestion Engine (Epic E4, §25) — additive; `null` when no rule fires. Distinct from `suggestions` above (E3's own deterministic one-liners). |
 
 **Calendar item fields:** `id`, `title`, `start_time`, `end_time`, `all_day`
 (bool), `duration_minutes` (int \| null; null for all-day), `location`,
@@ -3453,3 +3454,103 @@ anonymisation of the `User`/connected-account records is a documented follow-up 
 | 401 | `{"error": "unauthorized", …}` | Missing/invalid session. |
 | 403 | `{"error": "Password verification failed."}` | Password missing or incorrect (also OAuth-only accounts with no password). |
 | 500 | `{"error": "internal_error", …}` | Unexpected server error (project-wide handler). |
+
+---
+
+## 25. Suggestion Engine & Lifecycle API (Epic E4)
+
+A proactive-suggestion layer: rule plugins (`app/automation/suggestion_rules/`)
+each independently inspect the same read-only data the Daily Brief already
+assembles (calendar, tasks, weather, travel, important email, family members)
+and propose a candidate suggestion; the engine
+(`app/automation/suggestion_engine.py`) collects every firing candidate,
+AI-ranks and personalises the winner (Gemini, with a deterministic
+priority-based fallback when AI is unavailable), and saves it. **Purely
+additive**: it never executes calendar/email/task actions, and it never
+changes the behaviour of any existing CRUD/read endpoint.
+
+**One suggestion surfaces per Daily Brief load** — see `topSuggestion` on
+`GET /api/brief` (§17), which is `null` whenever no rule fires or the engine
+degrades on any failure.
+
+### Lifecycle
+
+```
+generated → displayed → viewed → accepted → completed
+        ↘ dismissed          ↘ snoozed → (resurfaces once due) → displayed/viewed/…
+                              ↘ expired
+```
+Every transition not shown above is rejected with `409 invalid_transition`
+rather than a silent no-op (e.g. dismissing an already-`completed`
+suggestion). `archived` is a separate, orthogonal flag (like `deleted_at`
+elsewhere in this codebase) — it hides a suggestion from the default list
+view from **any** status, terminal or not.
+
+### `POST /api/suggestions/generate`
+
+Runs the suggestion engine now against a freshly-built brief context and
+returns the winner (or `null`). The Daily Brief also runs this itself on
+every load via its own `topSuggestion` field — this endpoint is the
+manual/on-demand trigger.
+
+**Response `200`:** `{"suggestion": {...} | null}`
+
+### `GET /api/suggestions`
+
+This user's suggestions, newest first. Resurfaces any `snoozed` suggestion
+whose `snoozed_until` has passed (flips it to `displayed`) before returning.
+
+**Query:** `status` (optional, filter to one lifecycle status) ·
+`include_archived` (optional, `true` to include archived suggestions —
+excluded by default).
+
+**Response `200`:** `{"suggestions": [{...}, ...]}`
+
+### `POST /api/suggestions/<id>/view` · `/accept` · `/dismiss` · `/expire` · `/archive`
+
+Each transitions the suggestion (or, for `archive`, sets `archived_at`) and
+returns the updated suggestion.
+
+**Response `200`:** the updated suggestion object. **Errors:** `404
+not_found` (unknown or owned by another user) · `409 invalid_transition`
+(current status can't move there).
+
+### `POST /api/suggestions/<id>/snooze`
+
+**Request:** `{"until": "<ISO-8601 datetime, must be in the future>"}`
+
+**Response `200`:** the updated suggestion, `status: "snoozed"`,
+`snoozed_until` set. **Errors:** `400 bad_request` (missing/malformed/past
+`until`) · `404 not_found` · `409 invalid_transition`.
+
+### Suggestion object
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | |
+| `source` | string | The rule plugin's name, e.g. `calendar_schedule`, `gift_reminder`. |
+| `title` | string | Plain, rule-generated. |
+| `short_message` | string \| null | User-facing copy; AI-personalised when ranking succeeds. |
+| `reason` | string \| null | Why it matters; filled only by AI ranking, `null` on the placeholder fallback. |
+| `priority` | int | Rule-assigned; the placeholder-ranking fallback picks the highest. |
+| `status` | string | `generated`\|`displayed`\|`viewed`\|`accepted`\|`dismissed`\|`snoozed`\|`completed`\|`expired`. |
+| `snoozed_until` | string \| null | ISO datetime. |
+| `metadata` | object | Source-specific payload (event/task/family-member ids, ...). |
+| `archived` | bool | Independent of `status`. |
+| `created_at` / `updated_at` | string | ISO datetime. |
+
+### Rule plugins (August MVP)
+
+`calendar_schedule` (back-to-back meetings) · `travel_time` (long
+commute/heavy traffic) · `weather_context` (rain before commute) ·
+`gift_reminder` (birthday in 7 days, from `FamilyMember.date_of_birth`) ·
+`tasks_due` (overdue task) · `meet_upcoming` (video meeting starting soon) ·
+`gmail_time_sensitive` (high-priority/action-required unread email).
+
+Registered but permanently inert pending a future dependency:
+`term_date` (needs US-E8-API-1's term-date extraction) and `public_holiday`
+(no holiday data source exists in this codebase yet).
+
+Registered as intentional no-op stubs proving the plugin interface
+generalises to future sources: `chat_stub`, `groups_stub`, `news_stub`,
+`keep_stub`, `travel_stub`.

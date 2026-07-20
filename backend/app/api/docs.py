@@ -81,6 +81,8 @@ _TAG_DESCRIPTIONS = {
     "profile": "Household profile (display name, partner, locale/country/postcode) and "
                "the GDPR account-erasure endpoint.",
     "family_members": "Household family members (children, partner) with ages and schools.",
+    "suggestions": "Proactive suggestion lifecycle (Epic E4): list, view, accept, "
+                   "dismiss, snooze, expire, and archive.",
     "system": "Health and diagnostics.",
     "weather": "Current conditions and multi-day forecast (server-side provider call).",
 }
@@ -357,8 +359,10 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     # --- daily brief (Epic E3) ---
     ("/api/brief", "get"): {
         "description": "Full Daily Brief: greeting, calendar, tasks, reminders, read-only "
-                       "important email, weather, travel, a summary, and suggestions. Every "
-                       "section degrades gracefully; always 200 with a complete JSON envelope.",
+                       "important email, weather, travel, a summary, suggestions, and a "
+                       "single AI-ranked `topSuggestion` (Epic E4, additive — null when no "
+                       "rule fires). Every section degrades gracefully; always 200 with a "
+                       "complete JSON envelope.",
         "parameters": [
             _q("date", {"type": "string", "format": "date"},
                "Target day (`YYYY-MM-DD`). Defaults to today in the user's timezone. "
@@ -629,6 +633,63 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "400": {"description": "`bad_request` — 'location' is required."},
             "502": {"description": "`upstream_service_error` — provider error (e.g. Weather API not enabled for the key)."},
             "503": {"description": "`maps_not_configured` — GOOGLE_MAPS_API_KEY is unset."},
+        },
+    },
+
+    ("/api/suggestions/generate", "post"): {
+        "responses": {"200": {"description": "`{suggestion: {...} | null}` — runs the engine now; null if nothing fired."}},
+    },
+    ("/api/suggestions", "get"): {
+        "parameters": [
+            _q("status", {"type": "string"}, "Filter to one lifecycle status (e.g. `generated`, `dismissed`)."),
+            _q("include_archived", {"type": "boolean"}, "Include archived suggestions (excluded by default)."),
+        ],
+        "responses": {"200": {"description": "This user's suggestions, newest first. Resurfaces due-snoozed ones."}},
+    },
+    ("/api/suggestions/{suggestion_id}/snooze", "post"): {
+        "requestBody": _body(
+            {"until": {"type": "string", "format": "date-time", "description": "ISO-8601, must be in the future."}},
+            ["until"],
+        ),
+        "responses": {
+            "200": {"description": "Suggestion snoozed."},
+            "400": {"description": "`bad_request` — 'until' missing, malformed, or not in the future."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to snoozed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/view", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion marked viewed."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to viewed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/accept", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion accepted."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to accepted."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/dismiss", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion dismissed."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to dismissed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/expire", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion force-expired."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to expired."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/archive", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion archived (hidden from the default list; works from any status)."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
         },
     },
 }

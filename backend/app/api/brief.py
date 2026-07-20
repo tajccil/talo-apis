@@ -17,7 +17,8 @@ brief_bp = Blueprint("brief", __name__, url_prefix="/api/brief")
 @brief_bp.get("")
 @login_required
 def full_brief():
-    """The full Daily Brief for the signed-in user (Epic E3).
+    """The full Daily Brief for the signed-in user (Epic E3), plus an
+    additive ``topSuggestion`` (Epic E4 — Generic Suggestion Engine).
 
     An intelligent, whole-day overview combining calendar, tasks, reminders,
     read-only email, weather, travel, a personalised greeting, a summary, and
@@ -37,6 +38,7 @@ def full_brief():
             cache_ttl_seconds=current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900),
             section_timeout=current_app.config.get("BRIEF_SECTION_TIMEOUT_SECONDS", 6.0),
             parallel=current_app.config.get("BRIEF_PARALLEL_ENABLED", True),
+            suggestion_config=current_app.config,
         )
     except ValueError:
         return jsonify({
