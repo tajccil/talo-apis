@@ -328,7 +328,7 @@ SPA) are returned — they share the same session JWT.
 ```json
 {
   "email": "parent@example.com",
-  "password": "at-least-8-characters",
+  "password": "at-least-12-characters",
   "display_name": "Alex"
 }
 ```

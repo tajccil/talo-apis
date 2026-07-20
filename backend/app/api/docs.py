@@ -26,6 +26,8 @@ import re
 
 from flask import Blueprint, current_app, jsonify, render_template_string
 
+from app.auth.password_service import MIN_PASSWORD_LENGTH
+
 docs_bp = Blueprint("docs", __name__, url_prefix="/api")
 
 # Flask "<int:workflow_id>" / "<service>" -> OpenAPI "{workflow_id}" / "{service}"
@@ -124,7 +126,7 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "requestBody": _body(
             {
                 "email": {"type": "string", "format": "email"},
-                "password": {"type": "string", "format": "password", "minLength": 8},
+                "password": {"type": "string", "format": "password", "minLength": MIN_PASSWORD_LENGTH},
                 "display_name": {"type": "string", "description": "Defaults to the email local-part."},
             },
             ["email", "password"],
@@ -149,7 +151,7 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "requestBody": _body(
             {
                 "token": {"type": "string", "description": "Single-use token from the reset email."},
-                "new_password": {"type": "string", "format": "password", "minLength": 8},
+                "new_password": {"type": "string", "format": "password", "minLength": MIN_PASSWORD_LENGTH},
             },
             ["token", "new_password"],
         ),

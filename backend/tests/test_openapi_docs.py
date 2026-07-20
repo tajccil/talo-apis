@@ -248,6 +248,21 @@ def test_reset_password_documents_new_password_not_password(spec):
     assert "password" not in schema["properties"]
 
 
+def test_password_minlength_matches_the_service_constant(spec):
+    """Guard the 8-vs-12 drift: the documented minLength for register/reset MUST
+    track password_service.MIN_PASSWORD_LENGTH, the real validation source."""
+    from app.auth.password_service import MIN_PASSWORD_LENGTH
+
+    register = spec["paths"]["/api/auth/register"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["properties"]["password"]
+    reset = spec["paths"]["/api/auth/reset-password"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["properties"]["new_password"]
+    assert register["minLength"] == MIN_PASSWORD_LENGTH
+    assert reset["minLength"] == MIN_PASSWORD_LENGTH
+
+
 def test_attachment_upload_is_multipart_not_json(spec):
     body = spec["paths"]["/api/chat/attachments"]["post"]["requestBody"]
     assert "multipart/form-data" in body["content"]
