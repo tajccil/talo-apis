@@ -69,20 +69,7 @@ def find_matching_senders(user, hint: str) -> list[dict]:
     matches: list[Person] = []
     for person in persons:
         names = [person.display_name] + list(person.names or [])
-        name_hit = any(
-            norm_hint in _norm(n) or _norm(n) in norm_hint
-            for n in names if n
-        )
-        if not name_hit:
-            name_hit = any(
-                SequenceMatcher(None, norm_hint, _norm(n)).ratio() >= _FUZZY_THRESHOLD
-                for n in names if n
-            )
-        local_hit = any(
-            norm_hint in _norm(_local_part(e)) or _norm(_local_part(e)) in norm_hint
-            for e in (person.emails or []) if e
-        )
-        if name_hit or local_hit:
+        if _matches_hint(norm_hint, names, person.emails or []):
             matches.append(person)
 
     return [
@@ -92,14 +79,42 @@ def find_matching_senders(user, hint: str) -> list[dict]:
     ]
 
 
-def resolve_person_candidates(user, hint: str) -> list[dict]:
-    """The full cascade for "who did they mean": Contacts/Person DB first
+def _matches_hint(norm_hint: str, names, emails) -> bool:
+    """Case-insensitive, partial/fuzzy match of a spoken name against a person's
+    display names, aliases, and the local-part of their addresses -- the single
+    predicate shared by the Person-DB scan and the live Contacts filter so
+    "Harish"/"Hari"/"Haris" all resolve the same way everywhere."""
+    name_hit = any(
+        norm_hint in _norm(n) or _norm(n) in norm_hint
+        for n in names if n
+    )
+    if not name_hit:
+        name_hit = any(
+            SequenceMatcher(None, norm_hint, _norm(n)).ratio() >= _FUZZY_THRESHOLD
+            for n in names if n
+        )
+    local_hit = any(
+        norm_hint in _norm(_local_part(e)) or _norm(_local_part(e)) in norm_hint
+        for e in emails if e
+    )
+    return name_hit or local_hit
+
+
+def resolve_person_candidates(user, hint: str, *, include_contacts: bool = False) -> list[dict]:
+    """The full cascade for "who did they mean": synced Person DB first
     (:func:`find_matching_senders`), then -- only if that comes back empty --
     a live Gmail search, then a live Outlook Mail search. Each stage runs
     only when every prior stage found nothing, so someone who's already
     synced into Person never pays for a live API call. Same contract as
     :func:`find_matching_senders` (``[{"name","emails"}]``, never raises,
     never writes) -- this just widens where "found" can come from.
+
+    ``include_contacts`` inserts a live Google + Outlook **Contacts** stage
+    between the Person DB and mail history. It is OPT-IN so mail search (which
+    wants "who emailed me", i.e. mail history) is unchanged byte-for-byte;
+    attendee resolution opts in because inviting someone should prefer an
+    address book entry over a random past sender. Cascade when enabled:
+    Person DB -> Contacts (Google + Outlook) -> mail history.
     """
     hint = (hint or "").strip()
     if not hint:
@@ -107,10 +122,77 @@ def resolve_person_candidates(user, hint: str) -> list[dict]:
     candidates = find_matching_senders(user, hint)
     if candidates:
         return candidates
+    if include_contacts:
+        candidates = _search_contacts(user, hint)
+        if candidates:
+            return candidates
     candidates = _live_search_gmail(user, hint)
     if candidates:
         return candidates
     return _live_search_outlook_mail(user, hint)
+
+
+def _search_contacts(user, hint: str) -> list[dict]:
+    """Live Google + Outlook Contacts lookup, filtered to rows that genuinely
+    match ``hint`` (the connectors' own server-side matching is prefix/partial
+    and can over-return) and deduped by address. Normalized to the shared
+    ``[{"name","emails":[...]}]`` shape."""
+    rows = _search_google_contacts(user, hint) + _search_outlook_contacts(user, hint)
+    norm_hint = _norm(hint)
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for row in rows:
+        emails = [e.lower() for e in (row.get("emails") or []) if e]
+        if not emails:
+            continue
+        # Only surface real matches -- the user was explicit: don't invent or
+        # show unrelated contacts. Reuse the exact Person-DB predicate.
+        if not _matches_hint(norm_hint, [row.get("name")], emails):
+            continue
+        fresh = [e for e in emails if e not in seen]
+        if not fresh:
+            continue
+        seen.update(fresh)
+        kept.append({"name": row.get("name") or fresh[0], "emails": fresh})
+    return kept
+
+
+def _search_google_contacts(user, hint: str) -> list[dict]:
+    if not pp.has_service(user, "contacts"):
+        return []
+    try:
+        from app.integrations.google.contacts_connector import ContactsConnector
+        result = ContactsConnector(user).execute_read_action(
+            "search_contacts", {"query": hint, "max_results": 15},
+        )
+    except Exception as exc:  # noqa: BLE001 -- a live contacts lookup is best-effort
+        log.warning("sender_resolution: Google contacts search failed for %r: %s", hint, exc)
+        return []
+    out = []
+    for c in (result or {}).get("contacts") or []:
+        email = c.get("email")  # google _format returns a single primary address
+        if email:
+            out.append({"name": c.get("display_name"), "emails": [email]})
+    return out
+
+
+def _search_outlook_contacts(user, hint: str) -> list[dict]:
+    if not pp.has_service(user, "outlook_contacts"):
+        return []
+    try:
+        from app.integrations.microsoft.outlook_contacts_connector import OutlookContactsConnector
+        result = OutlookContactsConnector(user).execute_read_action(
+            "search_contacts", {"query": hint, "max_results": 15},
+        )
+    except Exception as exc:  # noqa: BLE001 -- a live contacts lookup is best-effort
+        log.warning("sender_resolution: Outlook contacts search failed for %r: %s", hint, exc)
+        return []
+    out = []
+    for c in (result or {}).get("contacts") or []:
+        emails = [e for e in (c.get("emails") or []) if e]  # outlook normalize: list
+        if emails:
+            out.append({"name": c.get("name"), "emails": emails})
+    return out
 
 
 def _parse_gmail_from(raw: str | None) -> tuple[str, str] | None:

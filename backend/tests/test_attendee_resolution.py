@@ -9,15 +9,29 @@ from app.automation import attendee_resolution as ar
 def test_resolve_hint_needs_email_when_no_candidates(monkeypatch):
     monkeypatch.setattr(
         "app.automation.attendee_resolution.resolve_person_candidates",
-        lambda user, hint: [],
+        lambda user, hint, **kwargs: [],
     )
     assert ar.resolve_hint(object(), "Zzyzx") == {"status": ar.NEEDS_EMAIL}
+
+
+def test_resolve_hint_opts_into_contacts(monkeypatch):
+    """Attendee resolution must search Contacts (Google + Outlook), not just
+    mail history -- so it passes include_contacts=True through to the cascade."""
+    seen = {}
+
+    def fake(user, hint, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr("app.automation.attendee_resolution.resolve_person_candidates", fake)
+    ar.resolve_hint(object(), "Taj")
+    assert seen.get("include_contacts") is True
 
 
 def test_resolve_hint_single_candidate_needs_confirm(monkeypatch):
     monkeypatch.setattr(
         "app.automation.attendee_resolution.resolve_person_candidates",
-        lambda user, hint: [{"name": "Shaik Tajuddin", "emails": ["taj.shaik@cortexcraft.ai"]}],
+        lambda user, hint, **kwargs: [{"name": "Shaik Tajuddin", "emails": ["taj.shaik@cortexcraft.ai"]}],
     )
     result = ar.resolve_hint(object(), "Taj")
     assert result == {
@@ -49,20 +63,24 @@ def test_resolve_hint_dedupes_the_same_address_across_candidates():
 
 def test_build_prompt_single_candidate():
     prompt = ar.build_prompt("Taj", [{"name": "Shaik Tajuddin", "email": "taj@x.com"}])
+    assert prompt == 'I found Shaik Tajuddin — taj@x.com for "Taj" — is this who you meant? (yes/no)'
+
+
+def test_build_prompt_single_candidate_no_name_falls_back_to_email():
+    prompt = ar.build_prompt("Taj", [{"name": None, "email": "taj@x.com"}])
     assert prompt == 'I found taj@x.com for "Taj" — is this who you meant? (yes/no)'
 
 
 def test_build_prompt_multiple_candidates_numbered():
-    """Only the email address is shown -- never the display name/alias
-    (US: "Always display only email addresses during contact selection")."""
+    """Each candidate is shown as "Name — email" so the user can tell people
+    apart (per the "show only the matching candidates as name + address"
+    requirement); falls back to the bare address when no name is known."""
     prompt = ar.build_prompt("Taj", [
         {"name": "Shaik Tajuddin", "email": "taj@x.com"},
         {"name": "Taj Events", "email": "events@x.com"},
     ])
-    assert "1. taj@x.com" in prompt
-    assert "2. events@x.com" in prompt
-    assert "Shaik Tajuddin" not in prompt
-    assert "Taj Events" not in prompt
+    assert "1. Shaik Tajuddin — taj@x.com" in prompt
+    assert "2. Taj Events — events@x.com" in prompt
     assert "number" in prompt.lower()
 
 

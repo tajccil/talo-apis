@@ -283,6 +283,18 @@ def find_emails(text: str) -> list[str]:
     return _EMAIL_RE.findall(text or "")
 
 
+# A whole-string check: is this value ITSELF a single email address? Unlike
+# ``find_emails`` (which scans for substrings), this anchors both ends so a bare
+# name like "harish" or "Taj Shaik" returns False. Used to gate attendee values
+# before a calendar write — a non-email must be resolved to an address or asked
+# for, never handed to the provider (which rejects it as an invalid attendee).
+_STRICT_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def is_email(value: str) -> bool:
+    return bool(_STRICT_EMAIL_RE.match((value or "").strip()))
+
+
 # "no", "that's everyone", "bob@x.com and that's all" — the ways a user closes an
 # optional "anyone else?" round.
 _DECLINE = re.compile(

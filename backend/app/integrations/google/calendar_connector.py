@@ -9,6 +9,8 @@ import uuid
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
 
+# Whole-string address check for the attendee backstop below.
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _RRULE_FREQ = {"daily": "DAILY", "weekly": "WEEKLY", "monthly": "MONTHLY", "yearly": "YEARLY"}
 _RRULE_DAY = {
     "monday": "MO", "tuesday": "TU", "wednesday": "WE", "thursday": "TH",
@@ -285,6 +287,15 @@ class CalendarConnector(GoogleConnector):
             # each existing guest's responseStatus survives the patch.
             body["attendees"] = params["_attendees_objs"]
         elif params.get("attendees"):
+            # Backstop: a bare name here (e.g. "harish") makes Google 400 with
+            # "Invalid attendee email". Attendee names are meant to be resolved to
+            # addresses upstream (see attendee_resolution); if one slips through,
+            # fail loud rather than dropping the guest silently or 400-ing raw.
+            invalid = [e for e in params["attendees"] if not _EMAIL_RE.match((e or "").strip())]
+            if invalid:
+                raise IntegrationError(
+                    "attendee is not an email address: " + ", ".join(map(str, invalid))
+                )
             body["attendees"] = [{"email": e} for e in params["attendees"]]
         if params.get("recurrence"):
             rrule = _rrule_from_recurrence(params["recurrence"])
@@ -446,6 +457,14 @@ class CalendarConnector(GoogleConnector):
         # attendee's responseStatus/organizer flags. Passed as `_attendees_objs`
         # so _build_event_body sends the merged roster rather than replacing it.
         if adding_attendees:
+            invalid = [e for e in params.get("attendees") or [] if not _EMAIL_RE.match((e or "").strip())]
+            if invalid:
+                # Backstop, mirroring _build_event_body: a bare name here would
+                # 400 ("Invalid attendee email"); it should have been resolved
+                # upstream (attendee_resolution), so fail loud, don't 400 raw.
+                raise IntegrationError(
+                    "attendee is not an email address: " + ", ".join(map(str, invalid))
+                )
             existing = master.get("attendees") or []
             seen = {(a.get("email") or "").lower() for a in existing}
             merged = list(existing)

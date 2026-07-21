@@ -35,6 +35,7 @@ from app.automation import (
     knowledge_reply,
     llm_extractor,
     location as location_mod,
+    reasoning,
     slot_filler,
     smalltalk,
     status_verification,
@@ -382,8 +383,9 @@ def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced
     else:
         reply_name, message = _CANCEL_REPLY_GENERIC
 
-    for key in ("pending_conflict", "pending_attendee_confirm",
-                "pending_delete_scope", "pending_provider", "_pending_attendee_hint"):
+    for key in ("pending_conflict", "pending_attendee_confirm", "pending_attendee_email",
+                "pending_delete_scope", "pending_provider", "_pending_attendee_hint",
+                "_attendee_name_queue"):
         calendar_context.pop(key, None)
     _clear_pending_action(conversation_id)
     _clear_pending_confirm(conversation_id)
@@ -660,6 +662,17 @@ def _detect_tool(config, message: str, history: str | None = None,
     if daily_overview.is_overview_request(message):
         return "daily_overview"
 
+    # A question about whether an account/integration is CONNECTED ("Do I have
+    # Teams calendar?", "is my Outlook connected?") is not a request for calendar
+    # or email DATA — answer it from the live connection state, never by showing
+    # the calendar. Checked BEFORE the calendar classifier, whose broad "…
+    # calendar" match would otherwise hijack it. The reasoning layer only returns
+    # "connection" for genuine connection questions (a data/time cue always wins),
+    # so this never steals "what's on my calendar today". "capability" ("what can
+    # you do") is deliberately left to the existing smalltalk fallback.
+    if reasoning.classify_inquiry(config, message, history=history) == "connection":
+        return "connection_status"
+
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
         return _demote_meet(cal_tool, message)
@@ -897,6 +910,66 @@ def _remember_person(calendar_context: dict, name: str | None, email: str | None
     reference ("invite him too") resolves without another contact search."""
     if email:
         calendar_context["last_person"] = {"name": name, "email": email}
+
+
+def _queue_attendee_names(calendar_context: dict, names) -> None:
+    """Stash attendee names that still need resolving so the write gate picks
+    them up on a later turn (multi-guest "add Alice and Bob" where each needs a
+    confirm/ask). Names are already stripped from ``collected['attendees']``."""
+    names = [n for n in (names or []) if n]
+    if names:
+        queue = list(calendar_context.get("_attendee_name_queue") or [])
+        queue.extend(names)
+        calendar_context["_attendee_name_queue"] = queue
+
+
+def _gate_write_attendees(user, schema, collected, calendar_context, asked, referenced):
+    """Ensure every attendee on a calendar WRITE is a real email address.
+
+    Any value that isn't itself an email — a bare name the LLM extractor or a
+    prior answer left in ``collected['attendees']`` — is pulled out and resolved
+    one at a time: a contact / mail-history hit asks the user to confirm; zero
+    hits asks for the literal address (which also accepts another name). Only
+    valid addresses are left on ``collected`` so a bare name can never reach the
+    provider (which rejects it as an invalid attendee email — the original bug).
+
+    Returns an ask-result dict when it needs the user, else ``None`` (the write
+    proceeds with the addresses already validated)."""
+    raw = list(collected.get("attendees") or [])
+    emails = [a for a in raw if slot_filler.is_email(a)]
+    inline_names = [a for a in raw if not slot_filler.is_email(a)]
+    queued_names = list(calendar_context.pop("_attendee_name_queue", None) or [])
+    names = queued_names + inline_names
+    if not names:
+        # Nothing to resolve. Leave `collected['attendees']` untouched -- creating
+        # an empty list here would make a still-unanswered attendees field look
+        # answered and skip the "who should I invite?" question.
+        return None
+    collected["attendees"] = emails  # bare names stripped; only addresses reach the connector
+
+    hint, remaining = names[0], names[1:]
+    common = {
+        "intent": schema.intent, "hint": hint, "remaining_names": remaining,
+        "event_id": collected.get("event_id"),
+        "calendar_id": collected.get("calendar_id"),
+        "title": collected.get("title"),
+    }
+    outcome = attendee_resolution.resolve_hint(user, hint)
+    if outcome["status"] == attendee_resolution.NEEDS_CONFIRM:
+        prompt = attendee_resolution.build_prompt(hint, outcome["candidates"])
+        calendar_context["pending_attendee_confirm"] = {
+            **common, "candidates": outcome["candidates"], "prompt": prompt,
+        }
+        reply = "attendee_confirm"
+    else:  # NEEDS_EMAIL — nobody matched, so ask for the address itself.
+        prompt = attendee_resolution.build_email_prompt(hint)
+        calendar_context["pending_attendee_email"] = {**common, "prompt": prompt}
+        reply = "attendee_email"
+    return {
+        "matched": False, "reply": reply, "message": prompt,
+        "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+        "referenced_attachment": referenced,
+    }
 
 
 def _recalled_person_email(calendar_context: dict, message: str) -> str | None:
@@ -1343,6 +1416,12 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         answer = status_verification.verify_last_event(user, calendar_context, message)
         return {"matched": False, "reply": "status_check", "message": answer,
                 "referenced_attachment": referenced}
+    if tool == "connection_status":
+        # "Do I have Teams calendar?" / "is my Outlook connected?" — answered
+        # truthfully from permission_policy, never by touching the calendar/mail.
+        answer = reasoning.answer_connection_inquiry(user, config, message)
+        return {"matched": False, "reply": "connection_status", "message": answer,
+                "referenced_attachment": referenced}
     tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
     tool, ask_provider, provider = _route_by_connection(
         user, tool, message, preferred=_recall_provider(conversation_id))
@@ -1675,6 +1754,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         carried_schema and pending_attendee_confirm
         and carried_schema.intent == pending_attendee_confirm.get("intent")
     )
+    # A "what's their email address?" prompt raised when a name resolved to zero
+    # known addresses (see _gate_write_attendees / build_email_prompt). Same
+    # schema-complete-already reasoning as pending_attendee_confirm, so it gets
+    # its own resumption flag.
+    pending_attendee_email = calendar_context.get("pending_attendee_email")
+    resuming_attendee_email = bool(
+        carried_schema and pending_attendee_email
+        and carried_schema.intent == pending_attendee_email.get("intent")
+    )
     # A "this / following / series" prompt for deleting a recurring event (see
     # the resolved-event block below). Schema-complete already — that's why it
     # paused — so it needs its own resumption flag, mirroring pending_conflict.
@@ -1686,7 +1774,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     mid_collection = bool(
         carried_schema
         and (not carried_complete or resuming_resolution or resuming_conflict
-             or resuming_attendee_confirm or resuming_delete_scope)
+             or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
     )
 
     # Central cancellation: if ANY workflow is waiting on a follow-up question or a
@@ -1869,12 +1957,27 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 # Remember this person so a later "invite him too" resolves from
                 # memory (the hint the user typed is the best name we have).
                 _remember_person(calendar_context, pending_attendee_confirm.get("hint"), email)
+                # Hand any still-unresolved names back to the gate below so a
+                # "add Alice and Bob" that needed both confirmed resolves Bob next.
+                _queue_attendee_names(calendar_context, pending_attendee_confirm.get("remaining_names"))
                 calendar_context.pop("pending_attendee_confirm", None)
             elif action == "reject":
+                # "no, that's not them" -- fall back to asking for the address
+                # itself (which also accepts a different name to look up), rather
+                # than dead-ending. Reuses the zero-candidate email ask.
                 calendar_context.pop("pending_attendee_confirm", None)
+                prompt = "No problem — what's their email address? (or give me a different name)"
+                calendar_context["pending_attendee_email"] = {
+                    "intent": schema.intent, "hint": pending_attendee_confirm.get("hint"),
+                    "prompt": prompt,
+                    "event_id": collected.get("event_id"),
+                    "calendar_id": collected.get("calendar_id"),
+                    "title": collected.get("title"),
+                    "remaining_names": pending_attendee_confirm.get("remaining_names") or [],
+                }
                 return {
-                    "matched": False, "reply": "attendee_rejected",
-                    "message": "No problem — please type their email address directly.",
+                    "matched": False, "reply": "attendee_email",
+                    "message": prompt,
                     "state": _build_state(schema.intent, collected, list(asked), calendar_context),
                     "referenced_attachment": referenced,
                 }
@@ -1902,6 +2005,64 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                     return {
                         "matched": False, "reply": "attendee_confirm",
                         "message": pending_attendee_confirm["prompt"],
+                        "state": _build_state(schema.intent, collected, list(asked), calendar_context),
+                        "referenced_attachment": referenced,
+                    }
+        elif resuming_attendee_email:
+            outcome = attendee_resolution.interpret_email_reply(message)
+            action = outcome["action"]
+            # Keep the pinned event on `collected` so an UPDATE patches it (rather
+            # than creating a new event), same as the confirm branch above.
+            for _k in ("event_id", "calendar_id", "title"):
+                if not collected.get(_k) and pending_attendee_email.get(_k):
+                    collected[_k] = pending_attendee_email[_k]
+            if action == "typed_email":
+                _skip_reply_extract = schema.tool in _RESOLVE_TOOLS
+                existing = list(collected.get("attendees") or [])
+                if outcome["email"] not in existing:
+                    existing.append(outcome["email"])
+                collected["attendees"] = existing
+                collected["attendees_done"] = True
+                _remember_person(calendar_context, pending_attendee_email.get("hint"), outcome["email"])
+                _queue_attendee_names(calendar_context, pending_attendee_email.get("remaining_names"))
+                calendar_context.pop("pending_attendee_email", None)
+                # Fall through: the gate below re-runs and resolves any queued name.
+            elif action == "cancel":
+                # Give up on this guest -- create/update the event without them,
+                # discarding any names still queued.
+                calendar_context.pop("pending_attendee_email", None)
+                calendar_context.pop("_attendee_name_queue", None)
+                collected["attendees_done"] = True
+            else:  # retry_name OR unclear -- the reply isn't an email address.
+                # The user's latest intent outranks the pending ask: a genuinely
+                # new, unrelated request ("what do I have in my calendar") must
+                # ESCAPE the email prompt, not be looked up as a contact name.
+                # Check for a tool switch BEFORE treating the reply as a name.
+                switch_tool = _detect_tool(config, message, history=history_text, now=now)
+                if switch_tool and switch_tool != schema.tool:
+                    calendar_context.pop("pending_attendee_email", None)
+                    calendar_context.pop("_attendee_name_queue", None)
+                    result = _route_detected_tool(
+                        user, config, message, switch_tool, conversation_id, calendar_context,
+                        carried_schema, carried_collected, list(state.get("asked") or []),
+                        history_text, now, referenced, on_chunk,
+                    )
+                    if isinstance(result, dict):
+                        return result
+                    schema, collected, asked = result
+                elif action == "retry_name":
+                    # A different name to look up -- hand it to the gate below,
+                    # which resolves it (confirm hit / ask again on miss).
+                    _skip_reply_extract = schema.tool in _RESOLVE_TOOLS
+                    _queue_attendee_names(
+                        calendar_context,
+                        [outcome["hint"], *(pending_attendee_email.get("remaining_names") or [])],
+                    )
+                    calendar_context.pop("pending_attendee_email", None)
+                else:  # unclear -- re-ask the same prompt.
+                    return {
+                        "matched": False, "reply": "attendee_email",
+                        "message": pending_attendee_email["prompt"],
                         "state": _build_state(schema.intent, collected, list(asked), calendar_context),
                         "referenced_attachment": referenced,
                     }
@@ -2057,8 +2218,34 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "message": smalltalk.unavailable_reply(connector_key),
                 "referenced_attachment": referenced}
 
+    # The question the user is ANSWERING this turn is the one that was pending
+    # BEFORE we consume their reply -- capture it now, because extraction below
+    # fills the field (e.g. "5 pm" -> endTime) and would otherwise make attendees
+    # look like the current question, misreading the time answer as an invitee.
+    _qs_before_extract = schema.questions_for(collected)
+    _attendees_is_current = bool(_qs_before_extract) and _qs_before_extract[0].get("field") in (
+        "attendees", "attendees_more",
+    )
+    # Reason about the reply BEFORE extracting it, so a correction ("I said
+    # Jagan", "actually Taj", "no, 3 PM") is understood as a replacement value
+    # rather than searched/stored literally. This is the shared, all-slots
+    # generalisation of the attendee-only lead-in stripping: whatever slot is
+    # being collected, the corrected content — not the framing — is what gets
+    # extracted. LLM-first via reasoning.interpret_followup, deterministic
+    # fallback otherwise. Only a CORRECTION rewrites the text; a plain answer,
+    # a confirmation, a cancellation (handled centrally above) or a genuine new
+    # intent (handled by the switch branches above) all leave it untouched.
+    reply_for_extract = message
+    if not _skip_reply_extract and mid_collection:
+        _pending_fields = [q.get("field") for q in _qs_before_extract if q.get("field")]
+        _verdict = reasoning.interpret_followup(
+            config, message, intent=schema.intent, collected=collected,
+            asked=asked or _pending_fields, history=history_text, now=now,
+        )
+        if _verdict.get("kind") == reasoning.CORRECTION and _verdict.get("value"):
+            reply_for_extract = _verdict["value"]
     if not _skip_reply_extract:
-        updates = _extract(config, schema, collected, asked, message, now, history=history_text)
+        updates = _extract(config, schema, collected, asked, reply_for_extract, now, history=history_text)
         collected = _merge(collected, updates)
 
     # A bare attendee NAME ("invite Taj", "book a meeting with Taj") needs
@@ -2070,8 +2257,20 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # would be wrong. Re-fires correctly for each additional invitee during
     # the "anyone else?" round below, since extract_attendee_name_hint itself
     # returns None once the message already carries a literal email instead.
-    if schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm:
-        hint = slot_filler.extract_attendee_name_hint(message, asked)
+    if schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm and not resuming_attendee_email:
+        # extract_attendee_name_hint treats the WHOLE reply as an attendee name
+        # when "attendees" is in `asked` -- but `asked` accumulates every field
+        # ever presented, so on a title/time turn it would misread "project sync"
+        # or "5 pm" as an invitee. Only allow that whole-reply fallback when
+        # attendees was the question actually being answered this turn (computed
+        # pre-extraction above); explicit cues ("invite Bob") still resolve
+        # regardless, since asked=None still lets the cue regex match.
+        # Use the reasoned reply text so a corrected invitee ("actually Taj",
+        # "I said Jagan") resolves the NAME, not the framing — the same
+        # correction handling now applied to every other slot above.
+        hint = slot_filler.extract_attendee_name_hint(
+            reply_for_extract, asked if _attendees_is_current else None,
+        )
         # A deferred add ("add Rizwan to a meeting" that first needed the event
         # picked from a selection card): once the event is resolved (event_id set),
         # pick the stashed name back up so the attendee resolves now.
@@ -2130,9 +2329,21 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                     "state": _build_state(schema.intent, collected, list(asked), calendar_context),
                     "referenced_attachment": referenced,
                 }
-            # NEEDS_EMAIL: fall through -- the schema's own "attendees"
-            # question re-asks naturally below since collected["attendees"]
-            # is still blank, exactly like today's behavior.
+            else:  # NEEDS_EMAIL — the name matched no contact / mail history.
+                # Hand it to the gate below, which asks for the address ("what's
+                # their email?") instead of silently dropping the guest (the old
+                # behavior) or, worse, letting the bare name reach the provider.
+                _queue_attendee_names(calendar_context, [hint])
+
+    # Gate every calendar WRITE: no attendee without a valid email address may
+    # reach the connector. Runs after extraction/hint handling so it also catches
+    # a bare name the LLM extractor dropped straight into `collected['attendees']`
+    # (the "add harish" -> Google 400 bug). Path-independent: whatever put a
+    # non-email there, this resolves it to an address or asks the user.
+    if schema.tool in _ATTENDEE_HINT_TOOLS:
+        gate = _gate_write_attendees(user, schema, collected, calendar_context, asked, referenced)
+        if gate is not None:
+            return gate
 
     # The optional "anyone else?" round closes on an explicit decline ("no",
     # "that's everyone"): mark it done so the schema is complete and the meeting

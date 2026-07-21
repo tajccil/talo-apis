@@ -345,6 +345,119 @@ def analyze_intents(config, message: str, history: str | None = None) -> list[di
     return out or None
 
 
+# --- reasoning layer (shared by every tool via reasoning.py) ---------------
+#
+# These two calls are the LLM half of the reasoning layer. They deliberately
+# live here (alongside route/extract/analyze) so ALL Gemini prompting stays in
+# one module; the deterministic fallbacks and the public API that decides when
+# to trust which live in ``reasoning.py``. Both return ``None`` on any failure
+# (key off, network, unparseable) so the caller degrades to rules, exactly like
+# every other function in this file.
+
+_INQUIRY_SYSTEM = (
+    "You classify what KIND of question a user is asking a personal-assistant app that "
+    "connects to Google and Microsoft accounts (Gmail, Google/Outlook Calendar, Google "
+    "Tasks / Microsoft To Do, Contacts, OneNote, Microsoft Teams, Maps, Weather).\n"
+    "Return JSON ONLY: {\"kind\": \"connection\"|\"capability\"|\"data\"|\"other\"}.\n"
+    "- \"connection\": the user is asking WHETHER an account/integration is connected, "
+    "linked, set up, or accessible — e.g. 'Do I have Teams?', 'Is my Outlook calendar "
+    "connected?', 'Which accounts have I linked?', 'Can you access my Gmail?', 'Do I have "
+    "Teams calendar?'. The user wants to know about the CONNECTION, not to see data.\n"
+    "- \"capability\": the user is asking what the assistant can DO in general — 'what can "
+    "you do', 'help', 'what are you'.\n"
+    "- \"data\": the user wants their actual data or an action — 'what's on my calendar "
+    "today', 'show my unread email', 'schedule a meeting', 'any meetings tomorrow'. Anything "
+    "naming a time, or asking to see/list/create/send something, is data.\n"
+    "- \"other\": greetings, small talk, or anything else.\n"
+    "When unsure between connection and data, prefer \"data\" — only pick \"connection\" when "
+    "the question is genuinely about whether something is linked/available."
+)
+
+
+def classify_inquiry(config, message: str, history: str | None = None) -> str | None:
+    """Classify a message as a connection/capability/data/other inquiry.
+
+    Returns one of those four strings, or ``None`` on any failure so the caller
+    falls back to the deterministic classifier in ``reasoning.py``.
+    """
+    if not is_enabled(config) or not (message or "").strip():
+        return None
+    prompt = f"{_history_block(history)}User message: {message}"
+    parsed = _post_json(config, _INQUIRY_SYSTEM, prompt)
+    if not parsed:
+        return None
+    kind = parsed.get("kind")
+    return kind if kind in ("connection", "capability", "data", "other") else None
+
+
+_FOLLOWUP_SYSTEM = (
+    "The assistant is in the middle of an ongoing task and is WAITING for one specific "
+    "piece of information from the user (a pending question). Interpret the user's latest "
+    "reply IN THAT CONTEXT and say what they are doing.\n"
+    "You are given the task's intent, what has already been collected, which field(s) were "
+    "just asked for, and (optionally) a numbered list of candidates the user was asked to "
+    "pick from.\n"
+    "Return JSON ONLY, shaped exactly as: "
+    "{\"kind\": \"slot_value\"|\"correction\"|\"confirmation\"|\"selection\"|\"cancellation\""
+    "|\"new_intent\"|\"unclear\", \"value\": <string or null>, \"index\": <integer or null>, "
+    "\"confirm\": <true|false|null>}.\n"
+    "Rules:\n"
+    "- \"slot_value\": a normal answer supplying the asked-for detail. Put the CLEAN answer in "
+    "\"value\" (e.g. reply 'tomorrow at 3pm' -> value 'tomorrow at 3pm').\n"
+    "- \"correction\": the user is fixing/replacing a value, usually with conversational "
+    "framing — 'I said Jagan', 'I meant tomorrow', 'no, 3 PM', 'actually Taj', 'change it to "
+    "the Interview'. Put ONLY the corrected content in \"value\" (e.g. 'I said Jagan' -> "
+    "'Jagan'; 'no, 3 PM' -> '3 PM'; 'actually Taj' -> 'Taj'). Strip the framing words.\n"
+    "- \"selection\": the user is picking from the candidate list — 'first one', 'the second', "
+    "'him', 'that one'. Put the 0-based position in \"index\" (first -> 0).\n"
+    "- \"confirmation\": a yes/no about proceeding. Set \"confirm\" true for yes, false for no.\n"
+    "- \"cancellation\": the user is abandoning the whole task — 'cancel', 'forget it', 'stop'. "
+    "(A plain 'no' answering 'anyone else?' is confirmation with confirm=false, NOT "
+    "cancellation.)\n"
+    "- \"new_intent\": the reply is a DIFFERENT request, unrelated to the pending question "
+    "(e.g. asked for an email address, user asks 'what's on my calendar today?').\n"
+    "- \"unclear\": none of the above.\n"
+    "Set fields you don't use to null."
+)
+
+
+def interpret_followup(config, message: str, *, intent: str, collected: dict,
+                       asked: list, candidates: list | None = None,
+                       history: str | None = None, now: datetime | None = None) -> dict | None:
+    """Interpret a reply while a workflow is awaiting input. Returns the verdict
+    dict, or ``None`` on any failure (caller falls back to deterministic rules)."""
+    if not is_enabled(config) or not (message or "").strip():
+        return None
+    cand_block = ""
+    if candidates:
+        lines = [f"{i}. {c}" for i, c in enumerate(candidates, start=1)]
+        cand_block = "Candidates the user was asked to pick from:\n" + "\n".join(lines) + "\n\n"
+    prompt = (
+        f"{_now_context(config, now)}\n\n"
+        f"{_history_block(history)}"
+        f"Task intent: {intent}\n"
+        f"Already collected (JSON): {json.dumps(collected or {}, ensure_ascii=False)}\n"
+        f"Field(s) just asked: {json.dumps(asked or [], ensure_ascii=False)}\n\n"
+        f"{cand_block}"
+        f"User's latest reply: {message}"
+    )
+    parsed = _post_json(config, _FOLLOWUP_SYSTEM, prompt)
+    if not parsed:
+        return None
+    kind = parsed.get("kind")
+    if kind not in ("slot_value", "correction", "confirmation", "selection",
+                    "cancellation", "new_intent", "unclear"):
+        return None
+    value = parsed.get("value")
+    index = parsed.get("index")
+    return {
+        "kind": kind,
+        "value": value.strip() if isinstance(value, str) and value.strip() else None,
+        "index": index if isinstance(index, int) else None,
+        "confirm": parsed.get("confirm") if isinstance(parsed.get("confirm"), bool) else None,
+    }
+
+
 def _now_context(config, now: datetime | None = None) -> str:
     """Render the "current date/time" prompt line.
 

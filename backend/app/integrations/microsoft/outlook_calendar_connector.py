@@ -12,6 +12,7 @@ Teams online meeting -- the Graph equivalent of a Google Meet link.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from app.integrations.core import permission_policy as pp
@@ -38,6 +39,20 @@ class MicrosoftConnector(BaseConnector):
         """
         account = pp.require_connected_service(self.user, self.service_key)
         return GraphClient(account, self.service_key)
+
+
+# Whole-string address check for the attendee backstop (mirrors the Google
+# calendar connector). Names are resolved to addresses upstream
+# (attendee_resolution); this only fires if one slips through.
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _require_email_attendees(attendees) -> None:
+    invalid = [e for e in (attendees or []) if not _EMAIL_RE.match((e or "").strip())]
+    if invalid:
+        raise IntegrationError(
+            "attendee is not an email address: " + ", ".join(map(str, invalid))
+        )
 
 
 def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
@@ -76,6 +91,7 @@ def _build_event_body(params: dict, *, online_meeting: bool = False) -> dict:
         # PATCH doesn't wipe the guests already on the event.
         body["attendees"] = params["_attendees_objs"]
     elif params.get("attendees"):
+        _require_email_attendees(params["attendees"])
         body["attendees"] = [
             {"emailAddress": {"address": e}, "type": "required"} for e in params["attendees"]
         ]
@@ -397,6 +413,7 @@ class OutlookCalendarConnector(MicrosoftConnector):
         than risk wiping the roster — never replace on failure."""
         if params.get("attendees_mode") != "add" or not params.get("attendees"):
             return params
+        _require_email_attendees(params["attendees"])  # backstop; resolved upstream
         try:
             current = self._graph().get(
                 f"/me/events/{params['event_id']}", params={"$select": "attendees"},

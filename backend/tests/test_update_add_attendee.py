@@ -137,7 +137,8 @@ def test_add_attendee_multi_match_pick_then_patches(app, make_user, connect_acco
     state = {"intent": None, "collected": {}, "asked": [], "calendar_context": ctx}
     r1 = collect_service.collect(user, app.config, "Add Rizwan to that meeting", state=state, now=NOW)
     assert r1["reply"] == "attendee_confirm"
-    assert "1. rizwan.a@work.com" in r1["message"] and "2. sheikrizwansr@gmail.com" in r1["message"]
+    assert "1. Rizwan A — rizwan.a@work.com" in r1["message"]
+    assert "2. Rizwan Sheik — sheikrizwansr@gmail.com" in r1["message"]
 
     r2 = collect_service.collect(user, app.config, "the second one", state=r1["state"], now=NOW)
     assert r2.get("executed") is True, r2
