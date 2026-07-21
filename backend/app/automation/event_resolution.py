@@ -54,11 +54,23 @@ _MEMORY_SLOTS = (
 )
 _SEARCH_RESULTS_KEY = "last_search_results"
 
-# A purely contextual reference — "it", "that meeting", "this one" — carries no
-# identifier of its own, so it must be resolved from conversation memory.
+# A purely contextual reference — "it", "that meeting", "this one", "my previous
+# event", "the calendar we created" — carries no identifier of its own, so it
+# must be resolved from conversation memory. Every alternative is anchored to a
+# referential DETERMINER (that/this/the/previous/last/…​ or "we/I created"); a
+# bare object noun is deliberately excluded so "create a calendar event" is a
+# fresh create, never a pointer at a prior event.
+_EVENT_NOUN = r"(?:calendar\s+)?(?:event|meeting|appointment|call|calendar)"
 _CONTEXTUAL_REF = re.compile(
-    r"\b(that one|that meeting|that event|this meeting|this event|"
-    r"the one|the meeting|the event|this one|it)\b",
+    r"\b("
+    r"that one|that meeting|that event|this meeting|this event|"
+    r"the one|the meeting|the event|this one|it|"
+    # "my previous event", "the last meeting", "that prior appointment"
+    rf"(?:previous|last|prior|earlier|recent|latest)\s+{_EVENT_NOUN}|"
+    # "the event we created", "the calendar we set up", "the one I scheduled"
+    rf"(?:the\s+)?(?:{_EVENT_NOUN}|one)\s+(?:we|i)\s+(?:just\s+)?"
+    r"(?:created|made|set\s*up|setup|scheduled|added|booked|planned)"
+    r")\b",
     re.I,
 )
 

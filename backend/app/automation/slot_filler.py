@@ -414,7 +414,9 @@ def extract_attendee_name_hint(message: str, asked: list[str] | None = None) -> 
         hint = " ".join(words).strip()
         return hint or None
     if asked and "attendees" in asked and not is_decline(text):
-        return text
+        # A whole-reply attendee answer, but never a filler word ("okay", "hmm")
+        # -- those must not become a name to resolve.
+        return None if is_filler(text) else text
     return None
 
 
@@ -440,7 +442,40 @@ _LEAD_RE = re.compile(
     re.I,
 )
 _TRAILING_MARKER = re.compile(r"\b(?:called|titled|named|entitled|about|regarding|re|subject)\b[:\s]*", re.I)
-_OBJECT_NOUNS = {"event", "meeting", "appointment", "call", "reminder", "events", "meetings", ""}
+_OBJECT_NOUNS = {"event", "meeting", "appointment", "call", "reminder", "events", "meetings",
+                 "calendar", "calendars", ""}
+
+# Conversational filler that carries no entity meaning -- it must never become a
+# title, attendee name, or location. Rejected as a whole value ("okay" -> None)
+# and stripped when it only LEADS a phrase ("please review Q3" -> "Review Q3");
+# never removed mid-value, so "please review Q3" keeps "review Q3" intact.
+_FILLER = {
+    "okay", "ok", "okey", "kk", "yeah", "yep", "yup", "yes", "no", "nope", "nah",
+    "please", "kindly", "thanks", "thank", "ty", "try", "sorry", "actually",
+    "hey", "hi", "hello", "yo", "well", "hmm", "hm", "umm", "um", "uh", "er", "eh",
+    "so", "just", "like", "right", "sure", "cool", "great", "oh", "ah", "lol",
+}
+
+
+def _filler_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def is_filler(text: str) -> bool:
+    """True when every word in ``text`` is conversational filler, so it must not
+    be captured as an entity value (title/attendee/location)."""
+    toks = _filler_tokens(text)
+    return bool(toks) and all(t in _FILLER for t in toks)
+
+
+def strip_leading_filler(text: str) -> str:
+    """Drop a run of filler words from the START only, preserving the remainder
+    ("please review Q3" -> "review Q3"). Leaves non-leading filler untouched."""
+    words = (text or "").split()
+    i = 0
+    while i < len(words) and words[i].strip(",.!?;:'\"").lower() in _FILLER:
+        i += 1
+    return " ".join(words[i:])
 
 
 def _clean_title(raw: str) -> str | None:
@@ -448,12 +483,14 @@ def _clean_title(raw: str) -> str | None:
     # Drop a leading object noun + article ("event called" already removed).
     t = re.sub(r"^(?:an?\s+|the\s+)?(?:calendar\s+)?(?:event|meeting|appointment|call|reminder)\s+", "", t, flags=re.I)
     t = re.sub(r"^[\s:,;.\-\"']+", "", t)
+    # Drop leading conversational filler ("please review Q3" -> "review Q3").
+    t = strip_leading_filler(t)
     # Drop a trailing generic "event" wrapper ("gym event" -> "Gym"), but keep
     # meaningful type words ("client meeting"/"sales call" stay intact).
     trimmed = re.sub(r"\s+(?:calendar\s+)?events?$", "", t, flags=re.I)
     if trimmed and trimmed.lower() not in _OBJECT_NOUNS:
         t = trimmed
-    if not t or t.lower() in _OBJECT_NOUNS:
+    if not t or t.lower() in _OBJECT_NOUNS or is_filler(t):
         return None
     return t[0].upper() + t[1:]
 
@@ -578,6 +615,12 @@ def _derive_activity_once(message: str) -> str | None:
     cut = _ACTIVITY_CUT.search(stripped)
     if cut:
         stripped = stripped[: cut.start()]
+    # Never bake a raw email address into a title ("meeting with alice@x.com").
+    # Drop any addresses, then a now-dangling trailing preposition, so the phrase
+    # collapses to the activity ("meeting" -> None -> attendee-based inference
+    # produces "Meeting with Alice" instead).
+    stripped = _EMAIL_RE.sub(" ", stripped)
+    stripped = re.sub(r"\s+(?:with|for|to|and|,)\s*$", "", stripped.strip(), flags=re.I)
     # Drop a leading possessive ("my startup" -> "startup") and tidy punctuation.
     stripped = re.sub(r"\bmy\s+", " ", stripped, flags=re.I)
     stripped = re.sub(r"\s+", " ", stripped)

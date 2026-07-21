@@ -853,6 +853,14 @@ _ATTENDEE_HINT_TOOLS = (
     "calendar_update_event", "outlook_calendar_update_event",
 )
 
+# Create tools that carry attendees -- a blank title on these can be inferred
+# from the guest list ("Meeting with Rizwan"); an UPDATE is excluded so it keeps
+# the existing event's title.
+_CREATE_ATTENDEE_TOOLS = (
+    "calendar_create_event", "meet_create_meeting",
+    "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+)
+
 # Calendar write tools whose collected date/time must pass the past/duration
 # sanity checks before we compile a payload (create/meet/reminder share the
 # create tool; update can also move an event into the past or invert its times).
@@ -910,6 +918,38 @@ def _remember_person(calendar_context: dict, name: str | None, email: str | None
     reference ("invite him too") resolves without another contact search."""
     if email:
         calendar_context["last_person"] = {"name": name, "email": email}
+
+
+def _attendee_name_map(calendar_context: dict) -> dict:
+    """email -> display name for anyone resolved this conversation (the last
+    confirmed person), so an inferred title reads as a name, not an address."""
+    person = calendar_context.get("last_person")
+    if isinstance(person, dict) and person.get("email") and person.get("name"):
+        return {person["email"].lower(): person["name"]}
+    return {}
+
+
+def _infer_event_title(collected: dict, name_by_email: dict | None = None) -> str | None:
+    """A sensible default title for a create that has attendees but no subject
+    ("Meeting with Rizwan"), so a request that named people but no title doesn't
+    stop to ask -- and never invents a title from generic request words (#4).
+    Returns None when there are no attendees to name."""
+    emails = [e for e in (collected.get("attendees") or []) if e]
+    if not emails:
+        return None
+    names = []
+    for e in emails:
+        nm = (name_by_email or {}).get(e.lower())
+        if not nm:
+            nm = e.split("@", 1)[0].replace(".", " ").replace("_", " ").strip().title()
+        names.append(nm)
+    if len(names) == 1:
+        who = names[0]
+    elif len(names) == 2:
+        who = f"{names[0]} and {names[1]}"
+    else:
+        who = ", ".join(names[:-1]) + f", and {names[-1]}"
+    return f"Meeting with {who}"
 
 
 def _queue_attendee_names(calendar_context: dict, names) -> None:
@@ -1954,9 +1994,16 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 # rather than asking for more invitees (contact lookup is only an
                 # intermediate step; title/start/end are what a meeting needs).
                 collected["attendees_done"] = True
-                # Remember this person so a later "invite him too" resolves from
-                # memory (the hint the user typed is the best name we have).
-                _remember_person(calendar_context, pending_attendee_confirm.get("hint"), email)
+                # Remember the FINAL confirmed selection -- the candidate the user
+                # actually picked ("the second one"), by its own name/email, not
+                # the original search hint or the first candidate. So a later
+                # "invite him too" resolves to who they really chose.
+                _selected_name = next(
+                    (c.get("name") for c in (pending_attendee_confirm.get("candidates") or [])
+                     if c.get("email") == email),
+                    pending_attendee_confirm.get("hint"),
+                )
+                _remember_person(calendar_context, _selected_name, email)
                 # Hand any still-unresolved names back to the gate below so a
                 # "add Alice and Bob" that needed both confirmed resolves Bob next.
                 _queue_attendee_names(calendar_context, pending_attendee_confirm.get("remaining_names"))
@@ -2416,6 +2463,18 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "message": free_time.phrase_availability(gaps),
                 "referenced_attachment": referenced,
             }
+
+    # Infer a default title from confirmed attendees (#4) instead of asking for a
+    # subject when the user already named who -- create only (an update keeps the
+    # existing event's title), and only when no title was given.
+    if (
+        schema.tool in _CREATE_ATTENDEE_TOOLS
+        and not (collected.get("title") or "").strip()
+        and collected.get("attendees")
+    ):
+        _inferred = _infer_event_title(collected, _attendee_name_map(calendar_context))
+        if _inferred:
+            collected["title"] = _inferred
 
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
