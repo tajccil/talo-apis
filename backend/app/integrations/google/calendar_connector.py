@@ -428,6 +428,7 @@ class CalendarConnector(GoogleConnector):
           than leaving the old recurrence untouched.
         """
         adding_attendees = params.get("attendees_mode") == "add" and bool(params.get("attendees"))
+        removing_attendees = params.get("attendees_mode") == "remove" and bool(params.get("attendees"))
         event_id = params.get("event_id")
         if not event_id:
             return params
@@ -435,12 +436,12 @@ class CalendarConnector(GoogleConnector):
         try:
             event = self._service().events().get(calendarId=cal_id, eventId=event_id).execute()
         except Exception:  # noqa: BLE001 - best-effort; never block the update
-            # A failed read must NEVER let an attendee "add" fall through to a
-            # PATCH that ships only the new addresses — Google would REPLACE the
-            # whole guest list and silently drop everyone already invited. Strip
-            # the attendee change instead; the rest of the edit still applies.
+            # A failed read must NEVER let an attendee change fall through to a
+            # PATCH that ships only the delta — Google would REPLACE the whole
+            # guest list and silently drop everyone. Strip the attendee change
+            # instead; the rest of the edit still applies.
             return {k: v for k, v in params.items() if k not in ("attendees", "attendees_mode")} \
-                if adding_attendees else params
+                if (adding_attendees or removing_attendees) else params
 
         master = event
         if event.get("recurringEventId"):
@@ -473,6 +474,15 @@ class CalendarConnector(GoogleConnector):
                     merged.append({"email": e})
                     seen.add(e.lower())
             params = {**params, "_attendees_objs": merged}
+
+        # Attendee REMOVE: drop the named addresses from the CURRENT guest list
+        # and PATCH the remainder (never the delta alone). Every other guest's
+        # responseStatus/organizer flags are preserved by keeping their objects.
+        if removing_attendees:
+            drop = {(e or "").strip().lower() for e in params.get("attendees") or []}
+            kept = [a for a in (master.get("attendees") or [])
+                    if (a.get("email") or "").lower() not in drop]
+            params = {**params, "_attendees_objs": kept}
 
         rec = params.get("recurrence")
         if isinstance(rec, dict) and not rec.get("freq"):

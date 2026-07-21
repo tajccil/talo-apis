@@ -235,6 +235,46 @@ def _post_json(config, system: str, prompt: str) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def summarize(config, system: str, prompt: str, *, temperature: float = 0.2) -> str | None:
+    """Shared Gemini PROSE call for result-summarisation / reasoning.
+
+    The plain-text sibling of ``_post_json``: reuses the same fast model, circuit
+    breaker, and timeout, but asks for prose (no JSON mode). Returns the generated
+    text, or ``None`` on any failure (disabled, no key, transport/HTTP error, empty
+    output) so every caller keeps a deterministic fallback. This is the SINGLE
+    Gemini prose entry point the query pipeline reasons through, so a test can
+    make model output deterministic by monkeypatching exactly this function.
+    """
+    if not is_enabled(config) or not (prompt or "").strip():
+        return None
+    api_key = config.get("GEMINI_API_KEY")
+    model = _fast_model(config)
+    timeout = config.get("LLM_TIMEOUT_SECONDS") or 20
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature},
+    }
+    try:
+        resp = _gemini_breaker.call(
+            requests.post, _ENDPOINT.format(model=model), params={"key": api_key}, json=body, timeout=timeout
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Gemini summarize request failed: %s", exc)
+        return None
+    if resp.status_code != 200:
+        log.warning("Gemini summarize HTTP %s: %s", resp.status_code, resp.text[:400])
+        return None
+    try:
+        data = resp.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Gemini summarize returned unparseable output: %s", exc)
+        return None
+    text = (text or "").strip()
+    return text or None
+
+
 def extract_fields(config, intent: str, fields: list[dict], collected: dict,
                    asked: list[str], message: str, history: str | None = None,
                    now: datetime | None = None) -> dict | None:

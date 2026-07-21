@@ -880,16 +880,32 @@ POST /api/automation/collect  { message, state: null }
     │           ▼
     │   POST /api/automation/collect  { message: "1 hour", state: <prev state> }
     │
-    └── complete: true  →  Show preview panel
-            payload: { title, start, end, timezone }
-            mode: "write"  →  Show "Approve and Run" button
-                │
-                ▼
-        POST /api/automation/approve  { tool, params: payload }
-                │
-                ▼
-            result: { status: "created", event_id: "...", html_link: "..." }
+    └── complete: true
+            │
+            ├── WRITE + service connected  →  executed inline THIS turn
+            │       executed: true, reply: "executed"
+            │       summary: "Updated successfully. Changes made: …"  (render this)
+            │       success: { title, date, start, end, guests, meet_link }
+            │
+            └── otherwise (not connected / provider ambiguous)  →  preview panel
+                    payload: { title, start, end, timezone }
+                    mode: "write"  →  Show "Approve and Run" button
+                        │
+                        ▼
+                POST /api/automation/approve  { tool, params: payload }
+                        │
+                        ▼
+                    result: { status: "created", event_id: "...", html_link: "..." }
 ```
+
+> **Inline execution:** when the required service is already connected, a
+> fully-collected write is executed inside `/collect` and returned as
+> `executed: true` with a `summary` — the client renders the summary rather than
+> holding a separate approve step. The `/approve` + preview path below still
+> exists for the not-connected / provider-ambiguous cases. See
+> [Reply kinds & conversational behaviours](#reply-kinds--conversational-calendarcontact-behaviours)
+> for the follow-up-update, change-summary, read-only, and contact-resolution
+> rules added to this flow.
 
 ---
 
@@ -1017,7 +1033,8 @@ interface Question {
 
 interface CollectResponse {
   matched: boolean;
-  message?: string;       // shown to user when matched: false
+  reply?: string;         // reply KIND for a prose (matched:false) turn — see "Reply kinds" below
+  message?: string;       // user-facing text (matched:false replies, and executed action summaries)
   intent?: string;        // e.g. "create_calendar_event"
   action?: string;        // same as intent
   tool?: string;          // e.g. "calendar_create_event"
@@ -1026,12 +1043,93 @@ interface CollectResponse {
   collected?: Record<string, unknown>;  // fields collected so far
   connected?: boolean;    // is the required Google service connected?
   complete?: boolean;     // true = ready to approve/execute
+  executed?: boolean;     // true when a connected WRITE ran inline this turn (no /approve needed)
+  summary?: string;       // natural-language "what I did"; updates/deletes carry a full change summary
+  success?: Record<string, unknown>; // structured success card (title/date/start/end/guests/meet_link/…)
+  result?: Record<string, unknown>;   // raw connector result, or a read result ({events|messages|contacts})
   missing_fields?: string[];
   questions?: Question[];
   payload?: Record<string, unknown>;   // final params to pass to approve/execute
-  state?: unknown;        // opaque — pass back unchanged on next turn
+  suggestions?: string[];              // follow-up chips (present when conversation_id is passed)
+  referenced_attachment?: unknown;     // attachment resolved from a phrase like "the PDF I uploaded", else null
+  state?: unknown;        // opaque — pass back unchanged on next turn (carries calendar_context event memory)
 }
 ```
+
+### Reply kinds & conversational calendar/contact behaviours
+
+For a **prose** turn (`matched: false`) the `reply` field names the kind so the
+client can render it (all carry a ready-to-show `message`; unknown kinds should
+fall back to printing `message`). A **write executed inline** returns
+`matched: true, executed: true` with a `summary` (and a `success` card) instead.
+
+| `reply` | When | Extra fields |
+|---|---|---|
+| `executed` | a connected write ran this turn (create/update/delete) | `executed:true`, `summary`, `success`, `result`, `state` |
+| `attendee_confirm` | a name resolved to candidate(s) needing confirmation/pick | `message` (numbered list), `state` |
+| `attendee_email` | a name matched no contact — asks for the address | `message`, `state` |
+| `attendee_not_on_event` | "remove X" where X isn't on the event | `message` |
+| `event_changes` | "what did you change / what are the updated timings?" | `message` (the before→after diff) |
+| `event_details` | "show me the event details / see the timings" | `message` (Title/Date/Start/End/Guests/Location/Meet) |
+| `calendar_read` | "who am I meeting today? / do I have meetings today?" | `message` (the day's events + who + when) |
+| `contacts_list` | "show/list my contacts" | `message`, `result.contacts`, `result.display:"contact_list"` |
+| `email_result` | a vague mail query ("anything new?") | `message`, `result.messages`, `result.display:"mail_list"` |
+| `clarify_provider` | both Google + Microsoft connected, a write needs one chosen | `message`, `state` |
+
+**Executed write — inline (calendar create/update/delete).** When the target
+service is connected, a fully-collected write runs inside `/collect` (no separate
+`/approve` round-trip) and returns:
+
+```json
+{
+  "matched": true,
+  "executed": true,
+  "reply": "executed",
+  "tool": "calendar_update_event",
+  "summary": "Updated successfully.\n\nChanges made:\n• Time: 6:45 PM–7:00 PM → 8:00 PM–9:00 PM\n• Added attendee: Rizwan <rizwan@example.com>\n\nCurrent event:\nTitle: Project Sync\nDate: 23 July\nStart: 8:00 PM\nEnd: 9:00 PM\nGuests:\n• Rizwan <rizwan@example.com>",
+  "success": { "kind": "calendar_event_updated", "title": "Project Sync", "date": "23 July", "start": "8:00 PM", "end": "9:00 PM", "guests": ["rizwan@example.com"], "meet_link": null },
+  "result": { "status": "updated", "event_id": "abc123", "attendees": ["rizwan@example.com"] },
+  "state": { "calendar_context": { "last_updated_event": {}, "last_change": {} } }
+}
+```
+
+- **Update replies now carry a before→after change summary** (only fields that
+  actually changed) plus the current event, sourced from the connector result and
+  formatted from the event's real timezone-aware datetime (so 6:45 PM never shows
+  as 6:45 AM). A **delete** returns `"Event deleted successfully."` + the deleted
+  event's details. Render `summary` as the assistant's message.
+
+**Follow-up modifications keep the same event (never a new create).** After an
+event is created/updated, its context is remembered in `state.calendar_context`
+(and persisted server-side per `conversation_id`, so it survives even if the
+client drops `state`). Bare follow-ups then resolve to an **update** of that
+event, not a new one:
+
+- `"add Jagan"` / `"invite Shruthi"` / `"add rizwan in that"` → adds an attendee
+  (only the extracted **name** is searched — filler like "in that", "to the
+  meeting" is stripped).
+- `"remove Nidhi"` / `"remove nidhi from the meeting"` → removes that attendee.
+- `"move it to 5pm"` / `"change it to tomorrow"` → reschedules it.
+- `"cancel the meeting"` → cancels it.
+
+Send these as ordinary `/collect` messages (with `conversation_id`); no special
+flags. A genuinely new request ("schedule **a** meeting …") still creates.
+
+**Read-only event questions never modify.** `"what did you change?"`,
+`"what are the updated timings?"`, `"show me the event details"`, `"can you show
+me what you updated"` are answered from the remembered event / change snapshot
+(`event_changes` / `event_details`) and **never** invoke `calendar_update_event`.
+
+**Attendee/contact resolution.** A name is resolved across sources in confidence
+order — Google Contacts (exact before partial) → Microsoft Contacts → synced
+directory (saved contacts, then previous calendar attendees, then email
+correspondents) — with automated/no-reply/mailer-daemon/notification addresses
+filtered out and spelling variants matched fuzzily (Shruthi/Sruthi/Shruti). A
+single exact match on a follow-up is added automatically; several matches return
+`attendee_confirm`; none returns `attendee_email`. **No email is ever fabricated**
+— if nothing verified is found, the assistant asks for the address. `"show my
+contacts"` (`contacts_list`) returns a merged, de-duplicated list across all those
+sources, not Google alone.
 
 **Complete React component example:**
 

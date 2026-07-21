@@ -721,14 +721,15 @@ class _UpdateEventSchema(IntentSchema):
         reminder = _compile_reminder(collected)
         if reminder is not None:
             payload["reminder_minutes"] = reminder
-        # Attendees on an update are ADDED to the event's existing guest list
-        # (never replace it): the connector merges these onto what's already
-        # there. ``attendees_mode="add"`` signals that merge (a plain edit that
-        # carries no attendees leaves the guest list untouched).
+        # Attendees on an update are MERGED onto the event's existing guest list
+        # (never replace it): the connector adds or removes these against what's
+        # already there. ``attendees_mode`` ("add" default, or "remove") signals
+        # which merge; a plain edit that carries no attendees leaves the guest
+        # list untouched.
         attendees = collected.get("attendees")
         if not _is_blank(attendees):
             payload["attendees"] = list(attendees) if isinstance(attendees, list) else [attendees]
-            payload["attendees_mode"] = "add"
+            payload["attendees_mode"] = "remove" if collected.get("attendees_mode") == "remove" else "add"
         return payload
 
 
@@ -1020,6 +1021,12 @@ _SCHEMAS: list[IntentSchema] = [
         fields=[Field("query", "Whose contact should I look up?", "text", "Alex")],
         requirements=[Requirement("query", ("query",), "Whose contact should I look up?", "text", "Alex")],
     ),
+    IntentSchema(
+        # "list/show my contacts", "get me the contact list" -> the whole address
+        # book, not a name search. No required fields, so it executes immediately.
+        intent="list_contacts", tool="contacts_list_contacts", mode="read",
+        fields=[], requirements=[],
+    ),
     # --- Microsoft-only services (no Google twin; route directly when connected) ---
     IntentSchema(
         intent="create_note", tool="onenote_create_page", mode="write",
@@ -1168,6 +1175,7 @@ _MS_TWINS = {
     # Contacts: Google Contacts -> Outlook Contacts.
     "contacts_create_contact": ("create_contact_outlook", "outlook_contacts_create_contact"),
     "contacts_search_contacts": ("search_contacts_outlook", "outlook_contacts_search_contacts"),
+    "contacts_list_contacts": ("list_contacts_outlook", "outlook_contacts_list_contacts"),
 }
 
 for _s in list(_SCHEMAS):

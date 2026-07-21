@@ -407,11 +407,12 @@ class OutlookCalendarConnector(MicrosoftConnector):
         }
 
     def _merge_added_attendees(self, params: dict) -> dict:
-        """Attendee ADD on an update: union the new addresses onto the event's
+        """Attendee ADD/REMOVE on an update: merge the delta onto the event's
         CURRENT Graph attendee collection (a PATCH otherwise REPLACES it, dropping
         everyone already invited). A failed read drops the attendee change rather
         than risk wiping the roster — never replace on failure."""
-        if params.get("attendees_mode") != "add" or not params.get("attendees"):
+        mode = params.get("attendees_mode")
+        if mode not in ("add", "remove") or not params.get("attendees"):
             return params
         _require_email_attendees(params["attendees"])  # backstop; resolved upstream
         try:
@@ -421,6 +422,11 @@ class OutlookCalendarConnector(MicrosoftConnector):
             existing = current.get("attendees") or []
         except Exception:  # noqa: BLE001 - best-effort; never block or roster-wipe
             return {k: v for k, v in params.items() if k not in ("attendees", "attendees_mode")}
+        if mode == "remove":
+            drop = {(e or "").strip().lower() for e in params.get("attendees") or []}
+            kept = [a for a in existing
+                    if ((a.get("emailAddress") or {}).get("address") or "").lower() not in drop]
+            return {**params, "_attendees_objs": kept}
         seen = {((a.get("emailAddress") or {}).get("address") or "").lower() for a in existing}
         merged = list(existing)
         for e in params.get("attendees") or []:

@@ -56,6 +56,37 @@ def is_reminder_request(message: str) -> bool:
     return bool(_REMINDER.search(message or ""))
 
 
+# A calendar entry noun, used by the read-query detector below.
+_MEETING_NOUN = r"(?:meeting|meetings|event|events|appointment|appointments|call|calls)"
+# Interrogative questions ABOUT existing calendar entries ("who am I meeting
+# today?", "with whom do I have a meeting?", "do I have meetings today?", "any
+# meetings today?"). These are calendar READS -- they must list events, never be
+# hijacked into the meet/create/availability flow by a bare "meeting"/"meet"
+# substring. Kept question-shaped and calendar-noun specific so a genuine create
+# ("schedule a meeting", "book a call at 3pm") never matches; creates are also
+# gated out explicitly by the create/cancel/update-verb guard in the caller.
+_CALENDAR_READ_PATTERNS = (
+    re.compile(r"\bwho(?:m)?\s+(?:am|do|are|is|'?s|will|have)\b.*\bmeet", re.I),
+    re.compile(r"\bwith\s+whom\b", re.I),
+    re.compile(r"\bam\s+i\s+meeting\b", re.I),
+    re.compile(r"\bdo\s+(?:i|we)\s+have\b.*\b" + _MEETING_NOUN + r"\b", re.I),
+    re.compile(r"\bany\s+" + _MEETING_NOUN + r"\b", re.I),
+    re.compile(r"\bhow\s+many\s+" + _MEETING_NOUN + r"\b", re.I),
+)
+
+
+def is_calendar_read_query(message: str) -> bool:
+    """True for a question asking to READ existing calendar entries ("who am I
+    meeting today?", "do I have meetings today?"). Excludes any create/cancel/
+    update verb so a real write ("schedule a meeting", "cancel my meeting") is
+    never read as a listing."""
+    low = (message or "").lower()
+    if (any(w in low for w in CREATE_WORDS) or any(w in low for w in CANCEL_WORDS)
+            or any(w in low for w in UPDATE_WORDS)):
+        return False
+    return any(p.search(low) for p in _CALENDAR_READ_PATTERNS)
+
+
 # A concrete clock time / time-of-day is itself strong evidence of scheduling, so
 # a create verb + a time ("add ... from 12 pm") is a create even with no noun.
 _TIME_OF_DAY = re.compile(
@@ -211,6 +242,13 @@ def classify_calendar_intent(message: str) -> str | None:
 
     if "which calendars" in low or "list calendars" in low or "my calendars" in low:
         return "calendar_list_calendars"
+
+    # A question about EXISTING meetings/events ("who am I meeting today?", "with
+    # whom do I have a meeting?", "do I have meetings today?") is a READ -> list
+    # events. Checked before is_meet_request/create so a bare "meeting"/"meet"
+    # substring can't hijack it into the create/availability flow.
+    if is_calendar_read_query(message):
+        return "calendar_list_events"
 
     if is_meet_request(low) and not email_context:
         return "meet_create_meeting"
@@ -577,6 +615,7 @@ def _event_from_execute_result(params: dict, result: dict, tool: str = "") -> di
     ``provider`` is derived from the tool name so a later status check
     ("did you invite Jagan?") knows which connector's get_event to call.
     """
+    provider = "microsoft" if (tool or "").startswith("outlook_") else "google"
     return {
         "id": result.get("event_id") or params.get("event_id"),
         "summary": result.get("title") or params.get("title"),
@@ -585,7 +624,11 @@ def _event_from_execute_result(params: dict, result: dict, tool: str = "") -> di
         "location": params.get("location"),
         "hangout_link": result.get("hangout_link") or result.get("html_link"),
         "calendar_id": params.get("calendar_id") or "primary",
-        "provider": "microsoft" if (tool or "").startswith("outlook_") else "google",
+        "provider": provider,
+        # The connector + tool that produced this event, so a follow-up update
+        # ("add Jagan") routes back to the SAME provider without re-detecting it.
+        "connector": "outlook_calendar" if provider == "microsoft" else "calendar",
+        "tool": tool or None,
         # The post-write roster, so a follow-up ("remove Rizwan", "who's invited?")
         # resolves against the actual guest list rather than re-fetching.
         "attendees": result.get("attendees") or params.get("attendees"),

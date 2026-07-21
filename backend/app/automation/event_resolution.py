@@ -110,6 +110,10 @@ def _slim_event(event: dict | None) -> dict | None:
         "hangout_link": event.get("hangout_link") or event.get("html_link"),
         "calendar_id": event.get("calendar_id") or "primary",
         "provider": event.get("provider"),
+        # The connector + tool that produced it, so a follow-up update routes
+        # back to the same provider. Omitted when absent to stay compact.
+        **({"connector": event["connector"]} if event.get("connector") else {}),
+        **({"tool": event["tool"]} if event.get("tool") else {}),
         # The guest list, when known, so a follow-up ("remove Rizwan", "who's
         # on it?") resolves against the remembered roster. Omitted when absent
         # so a read/list memory that never carried attendees stays compact.

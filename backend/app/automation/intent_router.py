@@ -50,7 +50,8 @@ _RULES = [
     # "what do I have today" lists the calendar, but must NOT steal a message
     # that names another domain ("what tasks do I have", "any new email").
     (("what", "have"), "calendar_list_events",
-     ("task", "tasks", "email", "mail", "weather", "forecast", "temperature", "note", "notes")),
+     ("task", "tasks", "email", "mail", "weather", "forecast", "temperature", "note", "notes",
+      "contact", "contacts")),
     (("list", "event"), "calendar_list_events"),
     (("show", "event"), "calendar_list_events"),
     (("on", "my", "calendar"), "calendar_list_events"),
@@ -180,6 +181,23 @@ _RULES = [
     (("shipping",), "gmail_search_messages"),
     (("job", "application"), "gmail_search_messages"),
     (("create", "contact"), "contacts_create_contact"),
+    # "the contact list", "list/show/all my contacts" -> LIST the whole address
+    # book, not a name search. Kept above the bare ("contact",) search rule so a
+    # request for the whole list isn't misread as a search needing a name.
+    # Explicit search verbs are excluded so "search/find my contacts for X" still
+    # routes to the search tool.
+    (("contact", "list"), "contacts_list_contacts", ("search", "find", "lookup", "look up")),
+    (("contacts", "list"), "contacts_list_contacts", ("search", "find", "lookup", "look up")),
+    (("list", "contacts"), "contacts_list_contacts"),
+    (("show", "contacts"), "contacts_list_contacts", ("search", "find")),
+    (("all", "contacts"), "contacts_list_contacts"),
+    (("my", "contacts"), "contacts_list_contacts", ("search", "find", "lookup", "look up")),
+    # "what/which contacts do I have", "who are my contacts", "how many contacts"
+    # are LIST requests, not a name search — keep them above the bare search rule.
+    (("what", "contacts"), "contacts_list_contacts", ("search", "find", "lookup", "look up")),
+    (("which", "contacts"), "contacts_list_contacts", ("search", "find", "lookup", "look up")),
+    (("who", "contacts"), "contacts_list_contacts"),
+    (("how many", "contacts"), "contacts_list_contacts"),
     (("contact",), "contacts_search_contacts"),
     (("free", "slot"), "calendar_find_free_time"),
     (("free", "time"), "calendar_find_free_time"),

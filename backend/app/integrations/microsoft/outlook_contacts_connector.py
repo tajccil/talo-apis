@@ -11,7 +11,20 @@ from app.integrations.core.permission_policy import IntegrationError
 from app.integrations.microsoft.graph_client import clamp_top
 from app.integrations.microsoft.outlook_calendar_connector import MicrosoftConnector
 
-_SELECT = "id,displayName,givenName,surname,emailAddresses,mobilePhone,companyName"
+_SELECT = ("id,displayName,givenName,surname,nickName,emailAddresses,"
+           "mobilePhone,businessPhones,homePhones,companyName")
+
+
+def _pick_phone(contact: dict) -> str | None:
+    """Primary phone, most-preferred first: mobile, then work, then home."""
+    mobile = (contact.get("mobilePhone") or "").strip()
+    if mobile:
+        return mobile
+    for key in ("businessPhones", "homePhones"):
+        for v in contact.get(key) or []:
+            if (v or "").strip():
+                return v.strip()
+    return None
 
 
 def _normalize(contact: dict) -> dict:
@@ -21,8 +34,10 @@ def _normalize(contact: dict) -> dict:
         "name": contact.get("displayName"),
         "given_name": contact.get("givenName"),
         "surname": contact.get("surname"),
+        "nickname": contact.get("nickName"),
         "emails": emails,
         "mobile_phone": contact.get("mobilePhone"),
+        "phone": _pick_phone(contact),
         "company": contact.get("companyName"),
         "provider": "microsoft",
     }

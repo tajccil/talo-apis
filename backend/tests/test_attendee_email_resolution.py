@@ -441,3 +441,49 @@ def test_create_meet_invitee_no_match_asks_email_then_resumes(app, make_user, co
     collected = r.get("collected") or (r.get("state") or {}).get("collected") or {}
     assert collected.get("attendees") == ["harish@example.com"]
     assert r.get("reply") != "attendee_email"  # no longer stuck asking
+
+
+# ======================================================================
+# Correction DURING the confirm turn: candidates are shown, then the user
+# names a DIFFERENT person ("I said Jagan"). The reasoning layer extracts the
+# entity and a FRESH search runs for it -- the confirm prompt must never be
+# re-asked about the first candidate, and the corrected name (not the framing)
+# is what gets searched.
+# ======================================================================
+
+def test_confirm_turn_correction_searches_corrected_name(app, make_user, connect_account, monkeypatch):
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("calendar"))
+    monkeypatch.setattr(srs.pp, "has_service", lambda u, svc: svc in ("calendar", "meet"))
+
+    searched: list = []
+
+    def fake_resolve(user, hint):
+        searched.append(hint)
+        if hint.strip().lower() == "jagan":
+            return {"status": ar.NEEDS_CONFIRM,
+                    "candidates": [{"name": "Jagan Rao", "email": "jagan.rao@x.com"}]}
+        return {"status": ar.NEEDS_CONFIRM,
+                "candidates": [{"name": "Taj Shaik", "email": "taj.shaik@x.com"}]}
+
+    monkeypatch.setattr(ar, "resolve_hint", fake_resolve)
+
+    state = {}
+    for msg in ["i need to book a meet", "project sync", "tomorrow at 4 pm", "5 pm"]:
+        r = collect_service.collect(user, app.config, msg, state=state, now=NOW)
+        state = r["state"]
+
+    # "who should I invite?" -> "Taj" -> confirm prompt about Taj.
+    r = collect_service.collect(user, app.config, "Taj", state=state, now=NOW)
+    assert r["reply"] == "attendee_confirm", r
+    assert "Taj Shaik" in r["message"]
+
+    # Correction: "I said Jagan" -> a FRESH search for "Jagan" (the entity, not
+    # the whole sentence), and a confirm about Jagan -- never Taj again.
+    r = collect_service.collect(user, app.config, "I said Jagan", state=r["state"], now=NOW)
+    assert r["reply"] == "attendee_confirm", r
+    assert "Jagan Rao" in r["message"]
+    assert "Taj" not in r["message"]
+    # The corrected NAME was searched, not the framing "I said Jagan".
+    assert "Jagan" in searched
+    assert "I said Jagan" not in searched
