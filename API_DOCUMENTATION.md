@@ -2776,167 +2776,7 @@ no connected calendars → `{"events":[],"count":0}`.
 > same branch matches **Epic E0** (`1-epic-e0-chat-assistant-core`) — see §7 for
 > domain routing, task reminders, contacts, and pending-intent behaviour.
 
-### Daily Brief (US-E3-API-1/-2/-3)
 
-| Method | Path | Auth | Query |
-|--------|------|------|-------|
-| GET | `/api/brief/daily` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
-
-The home-screen feed. Returns the target day's events plus, **for today**, a
-personalised `greeting`, a `weather` snapshot, a `travel` (leave-by) plan for the
-next located event, and derived `suggestions`.
-
-Events are read through the same aggregator as `GET /api/calendar/events` and use
-the identical shape (`{"id","title","start_time","end_time","location","provider"}`),
-filtered to the target day and sorted by `start_time`. No connected calendar →
-`events: []` with `200` (never an error). An external provider outage degrades
-gracefully (that provider is skipped), so the brief never returns 5xx because a
-third party is down.
-
-**Enrichment fields (today only; `null` for past/future dates):**
-- `greeting` (US-E3-API-3): time-of-day + the user's name + today's real event
-  count, e.g. `"Good morning, Alex! You have 3 events today."` No name on the
-  account → a name-less greeting (never `"Hi null"`); zero events → a "free day"
-  phrasing.
-- `weather` (US-E3-API-2): current conditions for the user's location. **`null`**
-  when no location is known, `GOOGLE_MAPS_API_KEY` is unset, or the upstream call
-  fails/times out — a `200` is always returned, never a `500`.
-- `travel` (US-E3-API-2): a leave-by plan for the **next upcoming event that has a
-  `location`**. `null` when there is no such event or the route call fails. No
-  travel duration is ever fabricated.
-- Weather and travel are **cached per user/day** (`BRIEF_CACHE_TTL_SECONDS`,
-  default 900s) so a second brief load in the window is served from cache and
-  hits the `<800ms` P95 target.
-
-**Request**
-
-```bash
-curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief/daily
-# optional explicit day:
-curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?date=2026-07-11"
-```
-
-**Response** `200` (today, enriched)
-
-```json
-{
-  "date": "2026-07-11",
-  "events": [
-    {
-      "id": "abc123",
-      "title": "Board meeting",
-      "start_time": "2026-07-11T14:00:00Z",
-      "end_time": "2026-07-11T15:00:00Z",
-      "location": "HQ Tower",
-      "provider": "google"
-    }
-  ],
-  "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
-  "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
-  "greeting": "Good afternoon, Alex! You have 1 event today.",
-  "suggestions": ["Leave by 1:20 PM to arrive comfortably."],
-  "termReminders": [
-    { "family_member_id": "665b…", "child_name": "Jamie", "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "days_until": 12 }
-  ]
-}
-```
-
-`weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
-client can null-check to show or hide each card.
-
-`termReminders` (Epic E8) lists each child's school term dates whose start or end
-falls within the next 14 days — one entry per upcoming term, sorted soonest-first
-by `days_until` (the day-count to the nearer in-window date). It is a
-checked-but-empty list `[]` (never `null`) when no child has an upcoming term.
-
-**Errors**
-
-| Situation | HTTP | Body |
-|-----------|------|------|
-| No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
-| Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
-
-### Full Daily Brief (Epic E3)
-
-| Method | Path | Auth | Query |
-|--------|------|------|-------|
-| GET | `/api/brief` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
-
-The complete, intelligent home-screen overview. It combines **calendar, tasks,
-reminders, read-only email, weather, travel, a personalised greeting, a natural-
-language summary, and data-driven suggestions** into one response. It supersedes
-`/api/brief/daily` (which remains for backward compatibility with the events-only
-MVP); new clients should use `/api/brief`.
-
-**Design guarantees**
-
-- **Always valid JSON, always 200 on success.** Every section is best-effort: a
-  missing provider, missing location, or an upstream error/timeout degrades *that
-  section* to an empty list / `null` — the endpoint never returns a partial body
-  or a 5xx because a third party is slow or down. Only auth (401) and a malformed
-  `date` (400) are non-200.
-- **Concurrent.** Independent sections (calendar, weather, tasks, email,
-  reminders) are fetched in parallel on a thread pool; travel runs once the
-  calendar result is in. A per-section wall-clock budget
-  (`BRIEF_SECTION_TIMEOUT_SECONDS`, default 6s) drops any section slower than the
-  budget rather than letting it block the whole brief.
-- **Cache discipline.** `weather` and `travel` reuse the per-user/day cache
-  (`BRIEF_CACHE_TTL_SECONDS`, default 900s). `calendar`, `tasks`, and unread
-  `importantEmails` are **never cached** — always fetched fresh.
-- **Read-only email.** The email section never sends, drafts, labels, or modifies
-  mail. It only summarises mail already synced into the knowledge base.
-- **Never hallucinates.** The greeting, summary, and suggestions are composed
-  deterministically from the data actually present — no LLM, no invented counts,
-  meetings, or travel times.
-
-**Response envelope** (keys always present, in this order):
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `date` | string | Target day, `YYYY-MM-DD`. |
-| `greeting` | string | Time-of-day + name + a data-driven context line (busy day / next meeting in N min / free afternoon). |
-| `weather` | object \| null | Current conditions (today only). |
-| `travel` | object \| null | Leave-by plan for the next located event (today only). |
-| `calendar` | array | Today's events, enriched + chronologically sorted (see below). |
-| `tasks` | array | To-do items across Google Tasks + Microsoft To Do, **overdue-first**. |
-| `reminders` | array | Time-bound commitments (missed / today / upcoming). |
-| `importantEmails` | array | Read-only digest of important recent mail, grouped. |
-| `summary` | string | One–two plain-English sentences describing the day. |
-| `suggestions` | array of string | Actionable, each backed by real data. |
-| `topSuggestion` | object \| null | The single AI-ranked suggestion from the Generic Suggestion Engine (Epic E4, §25) — additive; `null` when no rule fires. Distinct from `suggestions` above (E3's own deterministic one-liners). |
-
-**Calendar item fields:** `id`, `title`, `start_time`, `end_time`, `all_day`
-(bool), `duration_minutes` (int \| null; null for all-day), `location`,
-`meeting_link` (first video link present, else null), `attendees` (array; empty
-when the provider didn't supply them — never fabricated), `priority`, `status`,
-`cancelled` (bool — cancelled events are flagged, not dropped), `recurring`
-(bool), `provider`.
-
-**Task item fields:** `id`, `title`, `due`, `status`, `completed` (bool),
-`overdue` (bool), `bucket` (`overdue`\|`today`\|`upcoming`\|`pending`\|`completed`),
-`provider`. Completed tasks are capped so the brief stays a brief.
-
-**Reminder item fields:** `label`, `due` (`YYYY-MM-DD`), `bucket`
-(`missed`\|`today`\|`upcoming`), `source`, `recurring` (bool),
-`knowledge_item_id`. Derived from extracted deadlines / action-item due dates
-(this product has no standalone reminder store — a "remind me" request is a short
-calendar event; see *Known limitations*).
-
-**Weather fields:** `location`, `temperature_c`, `feels_like_c`,
-`humidity_percent`, `condition`, `wind_kph`, `wind_direction`,
-`precipitation_chance_percent`, `uv_index`, `summary`. Fields the provider omits
-are `null`.
-
-**Travel fields:** `origin`, `destination`, `distance_km`, `duration_text`,
-`duration_seconds`, `traffic_aware`, `heavy_traffic`, `arrive_by`, `leave_by`,
-`buffer_minutes`, `weather`, `summary`, `suggestions`.
-
-**`importantEmails` grouping:** an array of
-`{group, label, count, emails[]}` for each non-empty group, in priority order:
-`meeting_invitations`, `approvals`, `invoices`, `high_priority`,
-`action_required`, `other_unread`. Only recent (7-day lookback), important mail
-appears — the whole inbox is never dumped — and each group is capped at 5. Each
-email: `{title, from, received_at, priority, unread, reason, knowledge_item_id}`.
 
 **Request**
 
@@ -2985,10 +2825,14 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief?date=202
 
 **Known limitations**
 
-- **Reminders** are derived from extracted deadlines and action-item due dates on
+- **`termReminders` does not replace `tasks` / `reminders`.**  
+  - `GET /api/brief/daily` → events-focused envelope + additive `termReminders` (school terms, Epic E8).  
+  - `GET /api/brief` → full envelope with separate `tasks` (Google Tasks / To Do) and `reminders` (deadlines/action items from synced knowledge).  
+  Clients must not treat `termReminders` as a substitute for `tasks` or `reminders`.
+- **Reminders** (on `/api/brief`) are derived from extracted deadlines and action-item due dates on
   synced knowledge (mail/notes/tasks); there is no standalone reminder entity in
-  the product. A user-created "remind me" is stored as a short calendar event and
-  therefore appears under `calendar`, not `reminders`.
+  the product. A user-created "remind me to …" with a new subject is stored as a short calendar event and
+  therefore appears under `calendar`, not `reminders`. A bare "set reminder for 5pm" after creating a **task** updates that task's due via chat (`task_reminder` in §7), not the brief envelope.
 - **Email** (`importantEmails`) reflects mail already synced into the knowledge
   base; it does not perform a live inbox fetch, so very-recently-arrived mail
   appears once the background sync has ingested it.
