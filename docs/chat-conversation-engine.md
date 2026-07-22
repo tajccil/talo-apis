@@ -24,13 +24,16 @@ message ─▶ recover pending confirm / calendar memory
 
 `_detect_tool()` is the router. Order (first match wins):
 
-1. `knowledge_query` (recall, feature-gated)
+1. Intent plan / clarify domain
 2. `status_check` ("did you send it?")
-3. `daily_overview` ("what do I have today")
-4. `connection_status` ("is my Outlook connected?")
-5. **`domain_router.classify()` — the domain-priority layer (see §2)**
-6. calendar classifier (`calendar_flow.classify_calendar_intent`)
-7. keyword router (`intent_router.route`) + LLM assist
+3. `connection_status` ("is my Outlook connected?")
+4. **`domain_router.classify()` — Tasks / Contacts / Email (see §2)**
+5. `knowledge_query` (recall, feature-gated)
+6. `daily_overview` ("what do I have today")
+7. Reminder vs task/event binding
+8. **Destination-aware travel** (`destination_travel.extract_destination_phrase` → `travel_plan_trip`) — beats casual calendar "I'm going to …"
+9. calendar classifier (`calendar_flow.classify_calendar_intent`)
+10. keyword router (`intent_router.route`) + LLM assist
 
 Conversation memory is threaded through the client `state.calendar_context`
 **and** persisted server-side on the `Conversation` document, so follow-ups
@@ -185,6 +188,8 @@ message for Gmail — it is **not** a missing implementation.
   updates, confident auto-add, remove-attendee.
 - `tests/test_calendar_change_summary.py` — offset-aware AM/PM, before/after diff,
   update/delete replies, read-only routing.
+- `tests/test_destination_travel.py` — going-to routing, place confirm/selection,
+  calendar location attach, travel_plan suggestions, decline-attach path.
 - `tests/test_read_query_routing.py`, `tests/test_attendee_email_resolution.py`,
   `tests/test_attendee_resolution.py`, `tests/test_reasoning.py`.
 
@@ -204,3 +209,41 @@ message for Gmail — it is **not** a missing implementation.
 - Outlook contact writes are unit-tested for capability; the Google path has full
   end-to-end coverage.
 - Contact-field parsing covers email/phone/name (not company/address).
+
+---
+
+## 11. Destination-aware travel  (`destination_travel.py`)
+
+**Problem.** "I'm going to Kempegowda" / "take me to X" either skipped Places
+disambiguation or never wrote a location onto a calendar event, so Daily Brief
+`travel` stayed `null` even when the user clearly named a destination.
+
+**Fix.** Chat owns collecting and confirming the destination; E3 brief only
+reads the saved event location.
+
+```
+"I'm going to X"
+  → Places search (locationBias when live coords exist)
+  → place_confirm (1 high-confidence) | place_selection (ambiguous; never guess)
+  → optional event_location_confirm / event_selection (upcoming events w/o location)
+  → calendar_update_event (confirmed=true) when user attaches
+  → travel_planner.plan_travel → reply travel_plan + suggestions
+```
+
+| Reply | Meaning |
+|---|---|
+| `place_confirm` | "Did you mean …?" |
+| `place_selection` | Numbered Places candidates |
+| `event_location_confirm` | Attach place to one location-less upcoming event? |
+| `travel_plan` | Full trip card (distance, duration, traffic, leave_by, weather, suggestions) |
+| `place_not_found` | No Places hits — ask to rephrase |
+
+State key: `calendar_context.pending_destination`. Frontend renders place
+rows as tappable in `AutomationChat.tsx` and carries `state` on confirm.
+
+**Brief:** after the location is on the event, `GET /api/brief` fills `travel`
+and merges travel tips into `suggestions` (plus weather). No destination
+inference inside the brief.
+
+**Tests:** `tests/test_destination_travel.py`, `tests/test_travel_planner.py`.
+**API docs:** `API_DOCUMENTATION.md` §7 *Destination-aware travel*.

@@ -25,6 +25,7 @@ from app.automation import (
     conflict_check,
     conversation_context,
     daily_overview,
+    destination_travel,
     domain_router,
     email_flow,
     event_resolution,
@@ -330,6 +331,7 @@ def _clear_pending_action(conversation_id, only_intent: str | None = None) -> No
 _CONFIRM_REPLIES = frozenset({
     "attendee_confirm", "schedule_conflict", "delete_scope", "clarify_provider",
     "event_selection", "contact_selection",
+    "place_confirm", "place_selection", "event_location_confirm",
 })
 
 
@@ -436,6 +438,7 @@ def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced
 
     for key in ("pending_conflict", "pending_attendee_confirm", "pending_attendee_email",
                 "pending_delete_scope", "pending_provider", "pending_contact_write",
+                "pending_destination",
                 "_pending_attendee_hint", "_attendee_name_queue"):
         calendar_context.pop(key, None)
     _clear_pending_action(conversation_id)
@@ -447,6 +450,146 @@ def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced
         "message": message,
         "referenced_attachment": referenced,
     }
+
+
+def _destination_travel_reply(
+    calendar_context: dict, payload: dict, referenced, *, clear_pending: bool = False,
+) -> dict:
+    """Turn a destination_travel payload into a collect() prose reply with state."""
+    pending = payload.get("pending")
+    if clear_pending or pending is None:
+        calendar_context.pop(destination_travel.PENDING_KEY, None)
+    if pending:
+        calendar_context[destination_travel.PENDING_KEY] = pending
+    out = {
+        "matched": False,
+        "reply": payload.get("reply") or "travel_plan",
+        "message": payload.get("message"),
+        "ask": payload.get("ask") or payload.get("message"),
+        "suggestions": payload.get("suggestions"),
+        "referenced_attachment": referenced,
+        "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+    }
+    if payload.get("places") is not None:
+        out["places"] = payload["places"]
+        out["result"] = {"places": payload["places"], "display": "place_list"}
+    if payload.get("event_selection") is not None:
+        out["event_selection"] = payload["event_selection"]
+    if payload.get("result") is not None:
+        out["result"] = payload["result"]
+    return out
+
+
+def _resume_destination_travel(
+    user, message: str, calendar_context: dict, referenced, now: datetime, tzinfo,
+    carried_collected: dict | None = None,
+) -> dict | None:
+    """Continue a pending destination-aware travel flow. Returns a collect reply
+    or ``None`` when the message is not an answer to the pending prompt."""
+    pending = calendar_context.get(destination_travel.PENDING_KEY)
+    if not isinstance(pending, dict):
+        return None
+    stage = pending.get("stage")
+    carried_collected = carried_collected or {}
+
+    def _finish(place: dict, event: dict | None) -> dict:
+        calendar_context.pop(destination_travel.PENDING_KEY, None)
+        return _destination_travel_reply(
+            calendar_context,
+            destination_travel.finalize_travel(
+                user, place, event, now=now, tzinfo=tzinfo,
+            ),
+            referenced,
+            clear_pending=True,
+        )
+
+    def _after_place(place: dict) -> dict:
+        nxt = destination_travel.after_place_chosen(
+            user, place, now=now, tzinfo=tzinfo,
+        )
+        if nxt.get("proceed_travel"):
+            return _finish(place, None)
+        return _destination_travel_reply(calendar_context, nxt, referenced)
+
+    if stage in (
+        destination_travel.STAGE_PLACE_CONFIRM,
+        destination_travel.STAGE_PLACE_SELECTION,
+    ):
+        # "No" / "show other places" on a single confirm → re-search as a list.
+        if stage == destination_travel.STAGE_PLACE_CONFIRM and (
+            destination_travel.is_decline_attach(message)
+            or re.search(r"show\s+other|other\s+places", message or "", re.I)
+        ):
+            query = pending.get("query") or ""
+            places = destination_travel.search_places(user, query)
+            if len(places) <= 1:
+                # Nothing else to offer — keep confirming the one match.
+                place = (places[0] if places else None) or (pending.get("candidates") or [None])[0]
+                if not place:
+                    calendar_context.pop(destination_travel.PENDING_KEY, None)
+                    return _destination_travel_reply(
+                        calendar_context,
+                        destination_travel.build_no_places(query),
+                        referenced,
+                        clear_pending=True,
+                    )
+                return _destination_travel_reply(
+                    calendar_context,
+                    destination_travel.build_place_confirm(place, query),
+                    referenced,
+                )
+            return _destination_travel_reply(
+                calendar_context,
+                destination_travel.build_place_selection(places, query),
+                referenced,
+            )
+
+        place = destination_travel.pick_place_from_reply(message, pending)
+        if place is None:
+            # Not an answer to the place prompt — leave pending; caller may
+            # treat this as a fresh message. Return None so normal routing runs,
+            # but keep pending so a later "1" still works if routing bails.
+            return None
+        return _after_place(place)
+
+    if stage == destination_travel.STAGE_EVENT_CONFIRM:
+        place = pending.get("chosen_place") or (pending.get("candidates") or [None])[0]
+        if not place:
+            calendar_context.pop(destination_travel.PENDING_KEY, None)
+            return None
+        if destination_travel.is_decline_attach(message):
+            return _finish(place, None)
+        event = destination_travel.pick_event_from_reply(message, pending)
+        if event is None and not slot_filler.is_affirmation(message):
+            return None
+        if event is None and slot_filler.is_affirmation(message):
+            event = (pending.get("candidate_events") or [None])[0]
+        return _finish(place, event)
+
+    if stage == destination_travel.STAGE_EVENT_SELECTION:
+        place = pending.get("chosen_place") or (pending.get("candidates") or [None])[0]
+        if not place:
+            calendar_context.pop(destination_travel.PENDING_KEY, None)
+            return None
+        if destination_travel.is_decline_attach(message):
+            return _finish(place, None)
+        event_id = carried_collected.get("event_id")
+        event = destination_travel.pick_event_from_reply(
+            message, pending, event_id=event_id,
+        )
+        if event is None:
+            return None
+        return _finish(place, event)
+
+    return None
+
+
+def _start_destination_travel(
+    user, destination: str, calendar_context: dict, referenced, *, now, tzinfo,
+) -> dict:
+    """Places search + confirm/disambiguate for a named travel destination."""
+    payload = destination_travel.begin_resolution(user, destination)
+    return _destination_travel_reply(calendar_context, payload, referenced)
 
 
 def _different_domain(tool_a: str | None, tool_b: str | None) -> bool:
@@ -840,6 +983,16 @@ def _detect_tool(config, message: str, history: str | None = None,
     rem = reminder_resolution.resolve(message, calendar_context)
     if rem:
         return rem
+
+    # Destination-aware travel ("I'm going to Kempegowda Airport", "headed to
+    # Infosys") must beat casual calendar scheduling that also matches
+    # "I'm going to … <activity>".
+    if destination_travel.extract_destination_phrase(message):
+        for s in (intent_router.route(message, limit=5).get("suggestions") or []):
+            if s.get("tool") == "travel_plan_trip":
+                log.info("detect_tool: destination_travel tool=travel_plan_trip text=%r",
+                         (message or "")[:160])
+                return "travel_plan_trip"
 
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
@@ -3147,6 +3300,9 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         carried_schema and pending_delete_scope
         and carried_schema.intent == pending_delete_scope.get("intent")
     )
+    # Destination-aware travel: place confirm / selection / event attach.
+    pending_destination = calendar_context.get(destination_travel.PENDING_KEY)
+    resuming_destination = bool(pending_destination)
     mid_collection = bool(
         carried_schema
         and (not carried_complete or resuming_resolution or resuming_conflict
@@ -3162,8 +3318,45 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # reminders, meetings, provider prompts). A plain decline ("no", "that's all")
     # is deliberately NOT a cancellation, so an "anyone else? -> no" still books
     # the meeting (see confirmation.is_cancellation).
-    if (mid_collection or resuming_provider or resuming_contact_write) and confirmation.is_cancellation(message):
+    if (mid_collection or resuming_provider or resuming_contact_write
+            or resuming_destination) and confirmation.is_cancellation(message):
         return _cancel_pending_workflow(conversation_id, calendar_context, referenced)
+
+    # Resume destination-aware travel before any other routing so "yes" / "2"
+    # answer the place/event prompt instead of starting a new tool.
+    if resuming_destination:
+        dest_resume = _resume_destination_travel(
+            user, message, calendar_context, referenced, now, now.tzinfo,
+            carried_collected=carried_collected,
+        )
+        if dest_resume is not None:
+            return dest_resume
+        # Affirmation / short reply that didn't match — re-prompt rather than
+        # dropping the pending destination flow.
+        if _looks_like_confirm_answer(message) or destination_travel.is_decline_attach(message):
+            stage = (pending_destination or {}).get("stage")
+            cands = (pending_destination or {}).get("candidates") or []
+            if stage == destination_travel.STAGE_PLACE_CONFIRM and cands:
+                return _destination_travel_reply(
+                    calendar_context,
+                    destination_travel.build_place_confirm(cands[0], pending_destination.get("query") or ""),
+                    referenced,
+                )
+            if stage == destination_travel.STAGE_PLACE_SELECTION and cands:
+                return _destination_travel_reply(
+                    calendar_context,
+                    destination_travel.build_place_selection(cands, pending_destination.get("query") or ""),
+                    referenced,
+                )
+            if stage == destination_travel.STAGE_EVENT_CONFIRM:
+                evs = (pending_destination or {}).get("candidate_events") or []
+                place = (pending_destination or {}).get("chosen_place") or (cands[0] if cands else None)
+                if evs and place:
+                    return _destination_travel_reply(
+                        calendar_context,
+                        destination_travel.build_event_location_confirm(evs[0], place, tzinfo=now.tzinfo),
+                        referenced,
+                    )
 
     # READ-ONLY event questions must NEVER invoke an update. "What did you
     # change?"/"what are the updated timings?"/"show me the event details" are
@@ -3860,6 +4053,19 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # sentence is used as a literal full-text query and matches nothing.
     if schema.tool == "gmail_search_messages":
         collected["query"] = gmail_query.build_gmail_query(message, now, user=user)
+
+    # Destination-aware travel: when the user named a place, confirm/disambiguate
+    # via Places before asking for GPS (origin is only needed when we plan).
+    # A fresh destination phrase replaces any unfinished place/event prompt.
+    if (
+        schema.tool == "travel_plan_trip"
+        and (collected.get("destination") or "").strip()
+    ):
+        calendar_context.pop(destination_travel.PENDING_KEY, None)
+        return _start_destination_travel(
+            user, collected["destination"].strip(), calendar_context, referenced,
+            now=now, tzinfo=now.tzinfo,
+        )
 
     if _resolve_here(schema, collected, message, user_location,
                      config=config, client_ip=client_ip) == "needs_location":

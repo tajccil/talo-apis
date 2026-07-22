@@ -94,10 +94,12 @@ flowchart TD
 
 | Stage | File | Change here when… |
 |-------|------|-------------------|
-| Turn orchestration | `automation/collect_service.py` (2,560 lines — the hub) | Changing overall conversation behavior, memory wiring, follow-ups |
+| Turn orchestration | `automation/collect_service.py` (the hub) | Changing overall conversation behavior, memory wiring, follow-ups |
 | Intent routing (rules) | `automation/intent_router.py` | Adding/adjusting keyword → tool mappings (works with no LLM) |
 | Intent routing (AI) | `automation/llm_extractor.py` | Changing how Gemini picks tools / fills params |
 | Slot filling / questions | `automation/slot_filler.py`, `clarifier.py` | Changing what the assistant asks for missing info |
+| Destination travel | `automation/destination_travel.py` | "I'm going to X" Places confirm, calendar location attach, travel reply |
+| Travel planner (E3) | `travel/travel_planner.py` | Leave-by / traffic / weather composition reused by chat + brief |
 | Read/write gate | `automation/execution_policy.py` | The **single** place enforcing "writes need approval" |
 | Tool catalog | `automation/tool_registry.py` | Built automatically from connector `CAPABILITIES` — usually you edit the connector, not this |
 

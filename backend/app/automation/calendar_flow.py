@@ -133,7 +133,9 @@ _INTENT_LEAD = re.compile(
 )
 _OTHER_DOMAIN = re.compile(
     r"\b(?:weather|forecast|temperature|e-?mails?|mails?|inbox|messages?|tasks?|to-?dos?|"
-    r"notes?|notebook|onenote|directions?|navigate|route|distance|how\s+far|contacts?)\b",
+    r"notes?|notebook|onenote|directions?|navigate|route|distance|how\s+far|contacts?|"
+    r"headed\s+to|heading\s+to|travell?ing\s+to|on\s+my\s+way\s+to|"
+    r"take\s+me\s+to|leave\s+for)\b",
     re.I,
 )
 _RECURRENCE_CUE = re.compile(

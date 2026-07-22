@@ -249,6 +249,15 @@ _RULES = [
     # directions/place-search rules below: "take me to the office" is a plan,
     # not a bare A→B distance lookup. Kept to specific trip phrasings so it
     # doesn't steal "directions from A to B" or "how far is X".
+    # "I'm going to X" / "headed to X" must beat calendar activity-title create.
+    (("i'm", "going", "to"), "travel_plan_trip"),
+    (("i", "am", "going", "to"), "travel_plan_trip"),
+    (("im", "going", "to"), "travel_plan_trip"),
+    (("headed", "to"), "travel_plan_trip"),
+    (("heading", "to"), "travel_plan_trip"),
+    (("travelling", "to"), "travel_plan_trip"),
+    (("traveling", "to"), "travel_plan_trip"),
+    (("on", "my", "way", "to"), "travel_plan_trip"),
     (("take", "me", "to"), "travel_plan_trip"),
     (("navigate",), "travel_plan_trip"),
     (("commute",), "travel_plan_trip"),
@@ -343,18 +352,13 @@ def _extract_params(tool: str, text: str) -> dict:
             params["origin"] = m.group(1).strip()
             params["destination"] = m.group(2).strip()
     elif tool == "travel_plan_trip":
-        # Pull the destination out of "take me to X" / "navigate to X" /
+        # Pull the destination out of "take me to X" / "I'm going to X" /
         # "leave for X" / "how long to X". Origin defaults to the user's live
         # location downstream, so we only extract the destination here.
-        m = re.search(
-            r"(?:take me to|navigate to|navigate|go to|drive to|get to|"
-            r"leave for|directions to|how long to|way to)\s+(.+)",
-            text, re.I,
-        )
-        if m:
-            dest = _clean_location(m.group(1))
-            if dest:
-                params["destination"] = dest
+        from app.automation import destination_travel
+        dest = destination_travel.extract_destination_phrase(text)
+        if dest:
+            params["destination"] = dest
     elif tool in ("weather_current", "weather_forecast"):
         m = re.search(r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)", text, re.I)
         if m:

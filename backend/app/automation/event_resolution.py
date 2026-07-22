@@ -85,6 +85,7 @@ _ACTION_VERB = {
     "add_attendees": "update",
     "remove_attendees": "update",
     "duplicate": "duplicate",
+    "set_location": "set the location on",
 }
 
 
