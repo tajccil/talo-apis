@@ -202,12 +202,31 @@ def follow_up_suggestions(config, schema, history_text, message):
     """Up to 4 short follow-up suggestions from conversation context.
 
     Uses the Gemini assist when configured; otherwise a deterministic per-tool
-    map. Never raises — returns ``[]`` when it has nothing useful.
+    map. Never raises — returns ``[]`` when it has nothing useful. Suggestions
+    that the backend cannot execute for this schema are dropped.
     """
+    raw: list[str] = []
     if llm_extractor.is_enabled(config):
         suggestions = llm_extractor.suggest(config, history_text, message)
         if suggestions:
-            return suggestions[:4]
-    if schema is not None:
-        return list(_TOOL_SUGGESTIONS.get(schema.tool, []))[:4]
-    return []
+            raw = list(suggestions[:4])
+    if not raw and schema is not None:
+        raw = list(_TOOL_SUGGESTIONS.get(schema.tool, []))[:4]
+    return _executable_suggestions(schema, raw)
+
+
+def _executable_suggestions(schema, suggestions: list[str]) -> list[str]:
+    """Drop suggestion chips that the current schema cannot actually honour."""
+    if not suggestions:
+        return []
+    tool = getattr(schema, "tool", None) if schema is not None else None
+    out = []
+    for s in suggestions:
+        low = (s or "").lower()
+        # Contact create no longer requires email — "add without email" is fine.
+        # But never suggest an email-required path we can't skip when phone-only
+        # create is already supported (legacy LLM wording).
+        if tool == "contacts_create_contact" and "must" in low and "email" in low:
+            continue
+        out.append(s)
+    return out[:4]

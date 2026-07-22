@@ -26,9 +26,13 @@ _OVERVIEW_CUES = (
     "what's on today", "whats on today",
 )
 # A message naming ONE domain explicitly keeps going to that narrower,
-# existing intent (calendar-only or tasks-only), not the merged answer.
+# existing intent (calendar-only, tasks-only, contacts, or mail), not the
+# merged day overview.
 _CALENDAR_SCOPE = ("calendar", "schedule", "agenda", "meetings", "events")
 _TASK_SCOPE = ("task", "tasks", "to-do", "to do", "todo")
+_CONTACTS_SCOPE = ("contact", "contacts", "address book", "phone", "mobile", "cell")
+_MAIL_SCOPE = ("email", "emails", "e-mail", "e-mails", "mail", "mails", "inbox",
+               "gmail", "unread", "draft", "drafts")
 
 
 def is_overview_request(message: str) -> bool:
@@ -36,12 +40,13 @@ def is_overview_request(message: str) -> bool:
     "what do I have on the 25th", "what's happening next Friday") -- narrower
     than calendar_flow.classify_calendar_intent's own bare match on the same
     phrase, which still wins whenever the message names ONE domain explicitly
-    ("what's on my calendar today", "what tasks do I have"). Any date the
-    message names is resolved by :func:`resolve_overview_date`."""
+    ("what's on my calendar today", "what tasks do I have", "what contacts do
+    I have"). Any date the message names is resolved by :func:`resolve_overview_date`."""
     low = (message or "").lower()
     if not any(c in low for c in _OVERVIEW_CUES):
         return False
-    if any(w in low for w in _CALENDAR_SCOPE) or any(w in low for w in _TASK_SCOPE):
+    if (any(w in low for w in _CALENDAR_SCOPE) or any(w in low for w in _TASK_SCOPE)
+            or any(w in low for w in _CONTACTS_SCOPE) or any(w in low for w in _MAIL_SCOPE)):
         return False
     return True
 

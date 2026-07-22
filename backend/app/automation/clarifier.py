@@ -72,7 +72,8 @@ QUESTIONS: dict[str, list[dict]] = {
     ],
     "contacts_create_contact": [
         _q("given_name", "What's their first name?", "text", "Alex"),
-        _q("email", "And what email shall I save for them?", "text", "alex@example.com"),
+        _q("phone", "What phone number should I save? (optional)", "text", "98765 43210"),
+        _q("email", "What email should I save? (optional)", "text", "alex@example.com"),
     ],
     "maps_search_places": [
         _q("query", "What would you like me to look for?", "text", "cafes near Connaught Place"),

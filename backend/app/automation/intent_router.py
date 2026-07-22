@@ -204,9 +204,11 @@ _RULES = [
     (("availability",), "calendar_find_free_time"),
     (("calendar",), "calendar_list_events"),
     (("create", "task"), "tasks_create_task"),
-    # "add a task ..." / "new task ..." are creates, not the generic list below.
+    # "add a task ..." / "new task ..." / "make a task" are creates, not list.
     (("add", "task"), "tasks_create_task"),
     (("new", "task"), "tasks_create_task"),
+    (("make", "task"), "tasks_create_task"),
+    (("start", "task"), "tasks_create_task"),
     # Task writes must beat the generic ("task",) list rule below.
     (("complete", "task"), "tasks_complete_task"),
     (("mark", "task"), "tasks_complete_task"),

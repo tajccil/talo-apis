@@ -85,6 +85,8 @@ _FILLER = {
     # would ("is:unread" / "in:inbox"), never leak "how many"/"count"/"total"
     # in as literal full-text search terms.
     "count", "counting", "how", "many", "there", "total", "number",
+    # Unread / recency leftovers after synonym normalisation.
+    "seen", "unseen", "yet", "still", "haven", "havent", "before", "day", "not",
 }
 
 _DOW = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
@@ -92,7 +94,8 @@ _DOW = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 # Relative-time phrases used to recognise a bare refinement ("yesterday") that
 # should continue an active email search rather than be treated as off-topic.
 _TIME_CUE_RE = re.compile(
-    r"\b(today|tonight|yesterday|this\s+week|last\s+week|past\s+week|"
+    r"\b(today|tonight|yesterday|day\s+before\s+yesterday|"
+    r"this\s+week|last\s+week|past\s+week|"
     r"this\s+month|last\s+month|past\s+month|"
     r"(?:last|past|previous)\s+\d+\s+days?)\b",
     re.I,
@@ -355,7 +358,13 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
         consumed = re.sub(pattern, " ", consumed, flags=re.I)
 
     # --- date range ---
-    if re.search(r"\b(today|tonight)\b", low) or re.search(r"\bthis\s+(morning|afternoon|evening|night)\b", low):
+    # "day before yesterday" must win before bare "yesterday" (which is a
+    # substring of that phrase).
+    if re.search(r"\bday\s+before\s+yesterday\b", low):
+        start = today - timedelta(days=2)
+        parts.append(f"after:{_gdate(start)} before:{_gdate(today - timedelta(days=1))}")
+        take(r"\bday\s+before\s+yesterday\b")
+    elif re.search(r"\b(today|tonight)\b", low) or re.search(r"\bthis\s+(morning|afternoon|evening|night)\b", low):
         parts.append(f"after:{_gdate(today)} before:{_gdate(today + timedelta(days=1))}")
         take(r"\b(today|tonight)\b")
         take(r"\bthis\s+(morning|afternoon|evening|night)\b")
@@ -384,9 +393,27 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
             take(re.escape(matched))
 
     # --- flags ---
-    if re.search(r"\bunread\b", low):
+    # Unread synonyms → Gmail's is:unread. Never leave "not"/"seen" as leftover
+    # full-text terms (Gmail does not understand "not seen"). Bare "pending" is
+    # only unread when a mail noun is present — "approvals are pending" stays an
+    # approval search, not is:unread.
+    _UNREAD_RE = (
+        r"\b(?:unread|unseen|"
+        r"not\s+(?:yet\s+)?(?:read|seen)|"
+        r"haven'?t\s+(?:yet\s+)?read|"
+        r"have\s+not\s+(?:yet\s+)?read|"
+        r"still\s+(?:not\s+)?(?:read|seen))\b"
+    )
+    if re.search(_UNREAD_RE, low, re.I):
         parts.append("is:unread")
-        take(r"\bunread\b")
+        take(_UNREAD_RE)
+    elif (
+        re.search(r"\bpending\b", low)
+        and re.search(r"\b(?:e-?)?mails?|messages?|inbox\b", low)
+        and not re.search(r"\bapprovals?\b|\bpending\s+approval\b", low)
+    ):
+        parts.append("is:unread")
+        take(r"\bpending\b")
     if re.search(r"\b(with\s+)?(attachment|attachments|attached)\b", low):
         parts.append("has:attachment")
         take(r"\b(with\s+)?(attachment|attachments|attached)\b")
@@ -474,7 +501,7 @@ def is_search_refinement(text: str) -> bool:
         return False
     if _TIME_CUE_RE.search(low):
         return True
-    if re.search(r"\bunread\b", low):
+    if re.search(r"\bunread\b|\bnot\s+(?:yet\s+)?(?:read|seen)\b|\bunseen\b|\bpending(?!\s+approval)\b", low):
         return True
     if re.match(r"^from\s+\S+", low):
         return True

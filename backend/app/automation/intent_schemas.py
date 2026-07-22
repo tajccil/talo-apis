@@ -707,10 +707,29 @@ class _UpdateEventSchema(IntentSchema):
             if minutes:
                 start_dt = datetime.fromisoformat(payload["start"])
                 payload["end"] = (start_dt + timedelta(minutes=int(minutes))).isoformat()
+
+        # Time-only / duration-only follow-ups ("update it for 2–3 PM", "make it
+        # 1 hour") often have no startDate in the message. Pass the partial clock
+        # fields through so the calendar connector can merge them onto the LIVE
+        # event's date — otherwise the PATCH body has no start/end and Google
+        # silently no-ops while we still report success.
+        if not payload.get("start") and not _is_blank(start_hm):
+            payload["start_time"] = start_hm
+        if not payload.get("end") and not _is_blank(collected.get("endTime")):
+            payload["end_time"] = collected["endTime"]
+        if not payload.get("end") and not _is_blank(collected.get("duration")):
+            minutes = collected["duration"]
+            if isinstance(minutes, str):
+                minutes = slot_filler.parse_duration(minutes)
+            if minutes:
+                payload["duration_minutes"] = int(minutes)
+
         if not _is_blank(collected.get("location")):
             payload["location"] = collected["location"]
         event_tz = collected.get("timezone") or timezone
-        if event_tz and (payload.get("start") or payload.get("end")):
+        if event_tz and (payload.get("start") or payload.get("end")
+                         or payload.get("start_time") or payload.get("end_time")
+                         or payload.get("duration_minutes")):
             payload["timezone"] = event_tz
         # An update carries only the recurrence fields that CHANGED (frequency
         # may be absent, e.g. "make it Tuesday"); the connector merges this onto
@@ -955,12 +974,16 @@ _SCHEMAS: list[IntentSchema] = [
         intent="create_contact", tool="contacts_create_contact", mode="write",
         fields=[
             Field("given_name", "What is the contact's first name?", "text", "Alex"),
-            Field("email", "What email should I save for this contact?", "email", "alex@example.com"),
+            Field("family_name", "What is their last name? (optional)", "text", "Smith"),
+            Field("phone", "What phone number should I save? (optional)", "text", "98765 43210"),
+            Field("email", "What email should I save? (optional)", "email", "alex@example.com"),
         ],
+        # Google Contacts accepts name-only and phone-only contacts — email is
+        # optional. Name is the only hard requirement.
         requirements=[
             Requirement("given_name", ("given_name",), "What is the contact's first name?", "text", "Alex"),
-            Requirement("email", ("email",), "What email should I save for this contact?", "email", "alex@example.com"),
         ],
+        extractor="contact",
     ),
     IntentSchema(
         intent="search_emails", tool="gmail_search_messages", mode="read",
@@ -1003,11 +1026,12 @@ _SCHEMAS: list[IntentSchema] = [
             Field("title", "Which task should I update?", "text", "Buy milk"),
             Field("newTitle", "What should the new title be?", "text", "Buy oat milk"),
             Field("notes", "What notes should I set?", "textarea", "Get the barista blend"),
+            Field("due", "When is it due?", "text", "tomorrow at 5pm"),
         ],
         requirements=[
             Requirement("title", ("title", "task_id"), "Which task should I update?", "text", "Buy milk"),
-            Requirement("change", ("newTitle", "notes"),
-                        "What should I change — a new title or new notes?", "text", "Buy oat milk"),
+            Requirement("change", ("newTitle", "notes", "due"),
+                        "What should I change — a new title, notes, or due time?", "text", "Buy oat milk"),
         ],
     ),
     IntentSchema(

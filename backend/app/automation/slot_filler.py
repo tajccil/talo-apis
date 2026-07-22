@@ -106,10 +106,22 @@ def resolve_date(text, now: datetime | None = None) -> str | None:
                     return cand.isoformat()
 
     # Numeric d/m or d/m/y (assume day-first; fall back to month-first if invalid).
-    m = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", s)
+    # Never treat a clock range as a date: "3-4" / "from 3-4" is 15:00–16:00, and
+    # the "15-7" inside "7:15-7:45" must not become 15 July.
+    m = re.search(r"(?<![:\d])\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b(?![:\d])", s)
     if m:
         a, b = int(m.group(1)), int(m.group(2))
-        year = _norm_year(m.group(3), today)
+        year_raw = m.group(3)
+        # A dash (not slash) with no year and both parts in 1–12 is almost always
+        # a bare clock window when hour_range/between_window also claims it.
+        if (
+            year_raw is None
+            and "-" in m.group(0)
+            and 1 <= a <= 12 and 1 <= b <= 12
+            and (hour_range(s) or between_window(s))
+        ):
+            return None
+        year = _norm_year(year_raw, today)
         for day_, mon_ in ((a, b), (b, a)):
             try:
                 return date(year, mon_, day_).isoformat()
@@ -154,7 +166,9 @@ def _parse_explicit_date(s: str, today: date) -> str | None:
 
 _TIME_RE = re.compile(
     r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)"  # 4pm, 4:30 pm
-    r"|(?<![\d:/])([01]?\d|2[0-3]):([0-5]\d)(?![\d/])",        # 16:00 (24h)
+    # Unambiguous 24h only: zero-padded 00–09, or 13–23. Bare "7:15" / "11:30"
+    # without am/pm is NOT morning — see apply_context_meridiem / hour_range.
+    r"|(?<![\d:/])(0\d|1[3-9]|2[0-3]):([0-5]\d)(?![\d/])",
     re.I,
 )
 
@@ -179,6 +193,29 @@ def _period_for(text: str, at: int) -> str | None:
     if any(w in pre for w in ("evening", "afternoon", "night", "tonight")):
         return "pm"
     return None
+
+
+def apply_context_meridiem(times: list[str], ref_hour: int | None) -> list[str]:
+    """Bias ambiguous morning HH:MM toward the remembered event's half-day.
+
+    When the user says "7:15-7:45" against a 6 PM event and never wrote am/pm,
+    inherit PM so times become 19:15–19:45. No-op when ``ref_hour`` is None or
+    morning (< 12), or when a time is already in the afternoon/evening.
+    """
+    if not times or ref_hour is None or ref_hour < 12:
+        return times
+    out: list[str] = []
+    for t in times:
+        try:
+            h, m = t.split(":")
+            hour, minute = int(h), int(m)
+        except (TypeError, ValueError):
+            out.append(t)
+            continue
+        if 1 <= hour < 12:
+            hour += 12
+        out.append(f"{hour:02d}:{minute:02d}")
+    return out
 
 
 def find_times(text: str) -> list[str]:
@@ -292,13 +329,17 @@ _NON_NAME_WORDS = frozenset({
     "remove", "drop", "add", "create", "invite", "include", "send", "who", "whose",
     "what", "whats", "which", "there", "any", "with", "for", "of", "to", "in",
     "into", "on", "at", "my", "your", "his", "her", "their", "me", "him", "them",
-    "contact", "contacts", "email", "emails", "e-mail", "mail", "number",
+    "contact", "contacts", "email", "emails", "e-mail", "mail", "mails", "number",
     "numbers", "phone", "mobile", "cell", "details", "detail", "address",
     "google", "microsoft", "outlook", "gmail", "up", "and", "or", "that", "this",
     "it", "hey", "hi", "hello", "ok", "okay", "yes", "no",
     "list", "lists", "lookup", "looking", "details", "detail", "have", "has",
     "had", "got", "want", "wants", "need", "needs", "new", "save", "know", "see",
     "view", "whom", "about", "all", "some", "many", "how", "here", "want",
+    # Field / quantity modifiers — never contact names ("both mobile… of pooja").
+    "both", "each", "along", "including", "also", "plus", "id", "unread", "read",
+    "yesterday", "today", "tonight", "pending", "draft", "drafts", "starred",
+    "important", "inbox", "day", "before", "not", "seen", "unseen",
 })
 _PHONE_RE = re.compile(r"\+?\d[\d\s\-().]{5,}\d")
 _PROPER_NOUN_RE = re.compile(r"\b[A-Z][A-Za-z'’.\-]+(?:\s+[A-Z][A-Za-z'’.\-]+){0,2}\b")
@@ -308,23 +349,35 @@ def _strip_possessive(text: str) -> str:
     return re.sub(r"[’']s$", "", (text or "").strip()).strip()
 
 
-def extract_person_query(message: str) -> str:
+def extract_person_query(message: str, *, prefer_name: bool = False) -> str:
     """The entity to search a person by, extracted from a full sentence — an
     email, a phone number, or a proper-noun NAME — with conversational filler
     ignored. "is there any contact with the Rizwan" -> "Rizwan", "find John's
     contact" -> "John", "look up 98765 43210" -> "98765 43210". Never returns the
     whole sentence; empty when no plausible entity is present. Shared by contact
     search and (as a fallback) attendee resolution so entity extraction lives in
-    one place."""
+    one place.
+
+    ``prefer_name=True`` skips email/phone-first matching so a write like
+    "add a mobile number to Rizwan 8885851826" resolves the *contact* (Rizwan),
+    not the new phone value.
+    """
     text = (message or "").strip()
     if not text:
         return ""
-    emails = find_emails(text)
-    if emails:
-        return emails[0]
-    pm = _PHONE_RE.search(text)
-    if pm and sum(ch.isdigit() for ch in pm.group()) >= 6:
-        return pm.group().strip(" ,.!?")
+    if prefer_name:
+        # Strip emails/phones so residual name tokens win for update targets.
+        text = _PHONE_RE.sub(" ", text)
+        for em in find_emails(text):
+            text = text.replace(em, " ")
+        text = re.sub(r"\s+", " ", text).strip()
+    else:
+        emails = find_emails(text)
+        if emails:
+            return emails[0]
+        pm = _PHONE_RE.search(text)
+        if pm and sum(ch.isdigit() for ch in pm.group()) >= 6:
+            return pm.group().strip(" ,.!?")
     # A capitalised proper-noun run (minus common non-name words) is the name.
     for m in _PROPER_NOUN_RE.finditer(text):
         words = [w for w in m.group().split()
@@ -335,7 +388,8 @@ def extract_person_query(message: str) -> str:
     kept = [_strip_possessive(t.strip(".,!?"))
             for t in re.split(r"\s+", text)
             if _strip_possessive(t.strip(".,!?")).lower() not in _NON_NAME_WORDS
-            and t.strip(".,!?")]
+            and t.strip(".,!?")
+            and not t.strip(".,!?").isdigit()]
     return " ".join(w for w in kept if w).strip(" ,.!?")
 
 
@@ -392,7 +446,7 @@ _AFFIRM_STRONG = frozenset({
 })
 # Multi-word cues (checked as substrings) that also count as a strong yes.
 _AFFIRM_PHRASE_CUES = (
-    "go ahead", "go for it", "do it", "sounds good", "please do", "that works",
+    "go ahead", "go for it", "do it", "add it", "sounds good", "please do", "that works",
     "works for me", "carry on", "go on", "of course", "looks good", "that is correct",
     "thats correct", "make it so",
 )
@@ -404,7 +458,7 @@ _AFFIRM_NEG = frozenset({
 # Filler words allowed to sit alongside the cues without disqualifying the reply.
 _AFFIRM_FILLER = frozenset({
     "is", "that", "thats", "it", "this", "one", "the", "please", "go", "ahead",
-    "for", "do", "on", "carry", "continue", "sounds", "good", "looks", "works",
+    "for", "do", "add", "on", "carry", "continue", "sounds", "good", "looks", "works",
     "of", "course", "great", "cool", "fine", "a", "an", "i", "am", "and", "to",
     "with", "him", "her", "them", "so", "you", "can", "will", "lets", "let",
     "us", "me", "just", "totally", "all", "set", "yes", "correct",
@@ -616,16 +670,24 @@ def _normalise_intent_contractions(message: str) -> str:
     m = re.sub(r"^(\s*)i'?d\b", r"\1I would", m, count=1, flags=re.I)
     return m
 
-# Where an activity title ends: a recurrence or date/time clause. Unlike
-# ``_CLAUSE_START`` this does NOT cut on bare prepositions ("on"/"for"/"with"),
-# because those are part of activities like "work on my startup".
+# Where an activity title ends: a recurrence or date/time clause. Time cuts are
+# OUTSIDE the trailing ``\b`` group so glued am/pm ("at 3pm") still matches.
+# Bare ``\bat\b`` cuts dangling "Appointment for Me at" before noon/tomorrow.
 _ACTIVITY_CUT = re.compile(
     r"\b(?:every|each|daily|weekly|monthly|fortnightly|fortnight|annually|once\s+a|"
     r"tomorrow|today|tonight|yesterday|next|this\s+(?:week|month|morning|afternoon|evening)|coming|"
     r"on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
     r"mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|"
-    r"at\s+\d|from\s+\d|by\s+\d|in\s+\d|"
-    r"morning|afternoon|evening|night|noon|midnight)\b",
+    r"morning|afternoon|evening|night|noon|midnight)\b"
+    r"|\bat\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?"
+    r"|\bfrom\s+\d{1,2}"
+    r"|\bby\s+\d{1,2}"
+    r"|\bin\s+\d{1,2}"
+    r"|\bat\b",
+    re.I,
+)
+_BENEFICIARY_RE = re.compile(
+    r"\bfor\s+(?:me|us|myself|yourself|himself|herself)\b",
     re.I,
 )
 
@@ -676,7 +738,8 @@ def _derive_activity_once(message: str) -> str | None:
     # collapses to the activity ("meeting" -> None -> attendee-based inference
     # produces "Meeting with Alice" instead).
     stripped = _EMAIL_RE.sub(" ", stripped)
-    stripped = re.sub(r"\s+(?:with|for|to|and|,)\s*$", "", stripped.strip(), flags=re.I)
+    stripped = _BENEFICIARY_RE.sub(" ", stripped)
+    stripped = re.sub(r"\s+(?:with|for|to|and|at|,)\s*$", "", stripped.strip(), flags=re.I)
     # Drop a leading possessive ("my startup" -> "startup") and tidy punctuation.
     stripped = re.sub(r"\bmy\s+", " ", stripped, flags=re.I)
     stripped = re.sub(r"\s+", " ", stripped)
@@ -687,6 +750,10 @@ def _derive_activity_once(message: str) -> str | None:
         stripped = trimmed
     low = stripped.lower()
     if not stripped or low in _OBJECT_NOUNS:
+        # The user named a generic occasion on purpose ("schedule an appointment
+        # for me at noon") — keep it as the title instead of asking again.
+        if low in {"appointment", "reminder", "birthday", "anniversary"}:
+            return _title_case(stripped)
         return None
     # A bare verb / filler / meeting-synonym boilerplate is not an activity.
     if low in {"go", "do", "have", "some", "something", "it",
@@ -1072,8 +1139,15 @@ _RENAME_TO = re.compile(r"\b(?:rename|call it|title)\s+(?:to\s+)?(.+?)(?:\?|$)",
 _MOVE_TO = re.compile(r"\b(?:to|at)\s+(.+)$", re.I)
 
 
-def extract_update_event(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
-    """Pull event title and changed fields from an update/reschedule request."""
+def extract_update_event(message: str, collected: dict, asked: list[str],
+                         now: datetime | None,
+                         context_hour: int | None = None) -> dict:
+    """Pull event title and changed fields from an update/reschedule request.
+
+    ``context_hour`` is the remembered/live event's start hour (0–23). When the
+    user omits am/pm ("7:15-7:45" against a 6 PM lunch), times inherit that
+    meridiem instead of collapsing to morning.
+    """
     collected = collected or {}
     out: dict = {}
 
@@ -1117,6 +1191,15 @@ def extract_update_event(message: str, collected: dict, asked: list[str], now: d
             out["attendees"] = emails
 
     cal = extract_calendar(message, collected, asked, now)
+    # Inherit meridiem from the live/remembered event when the message has no
+    # explicit am/pm (architectural: context resolution, not phrase patches).
+    # Glued forms ("7:15am") have no word boundary before am — match without \b.
+    if context_hour is not None and not re.search(r"a\.?m\.?|p\.?m\.?", message or "", re.I):
+        for key in ("startTime", "endTime"):
+            if cal.get(key):
+                biased = apply_context_meridiem([cal[key]], context_hour)
+                if biased:
+                    cal[key] = biased[0]
     copy_keys = [
         "startTime", "endTime", "duration", "location",
         "recurrenceFreq", "recurrenceInterval", "recurrenceDaysOfWeek", "recurrenceSetpos",
@@ -1164,9 +1247,9 @@ def between_window(message: str) -> tuple[str, str] | None:
     if sh > 23 or eh > 23 or sm > 59 or em > 59:
         return None
     start_h, end_h = _daytime_hour(sh), _daytime_hour(eh)
-    if end_h <= start_h:  # e.g. "2 and 10" -> 2pm..10pm
+    if end_h * 60 + em <= start_h * 60 + sm:  # e.g. "2 and 10" -> 2pm..10pm
         alt = eh + 12 if eh <= 11 else eh
-        if alt <= start_h:
+        if alt * 60 + em <= start_h * 60 + sm:
             return None
         end_h = alt
     if end_h > 23:
@@ -1209,9 +1292,11 @@ def hour_range(message: str) -> tuple[str, str] | None:
     if _RANGE_COUNT_STOP.match(message[m.end():].lstrip()):
         return None
     start_h, end_h = _daytime_hour(sh), _daytime_hour(eh)
-    if end_h <= start_h:  # e.g. "6 to 7" -> 18:00 then 7 -> 19:00
+    # Compare full minutes so "7:15-7:45" stays the same half-day (hour-only
+    # compare used to force the end into the opposite half).
+    if end_h * 60 + em <= start_h * 60 + sm:
         alt = eh + 12 if eh <= 11 else eh
-        if alt <= start_h:
+        if alt * 60 + em <= start_h * 60 + sm:
             return None
         end_h = alt
     if end_h > 23:
@@ -1263,6 +1348,50 @@ def extract_event_query(message: str, collected: dict, now: datetime | None) -> 
 
 
 # --- generic (non-calendar) extractor -------------------------------------
+
+def extract_contact_create(message: str, collected: dict, asked: list[str]) -> dict:
+    """Name + phone + email from a contact-create utterance.
+
+    "add a contact with jagan 6655443322" → given_name=jagan, phone=6655443322.
+    Never treats the phone digits as the contact name.
+    """
+    out: dict = {}
+    collected = collected or {}
+    text = message or ""
+
+    emails = find_emails(text)
+    if emails and not collected.get("email"):
+        out["email"] = emails[0]
+
+    pm = _PHONE_RE.search(text)
+    if pm and sum(ch.isdigit() for ch in pm.group()) >= 6 and not collected.get("phone"):
+        out["phone"] = pm.group().strip(" ,.!?")
+
+    if not collected.get("given_name"):
+        name = extract_person_query(text, prefer_name=True)
+        # Drop residual create-command filler that prefer_name may leave.
+        if name:
+            name = re.sub(
+                r"^(?:contact|with|named|called)\s+", "", name, flags=re.I,
+            ).strip()
+        if name and not name.isdigit():
+            parts = name.split()
+            out["given_name"] = parts[0]
+            if len(parts) > 1 and not collected.get("family_name"):
+                out["family_name"] = " ".join(parts[1:])
+
+    # Single-field answers while slot-filling.
+    asked = [a for a in (asked or []) if a in ("given_name", "family_name", "phone", "email")]
+    if len(asked) == 1 and asked[0] not in out and asked[0] not in collected:
+        field = asked[0]
+        if field == "email" and emails:
+            out["email"] = emails[0]
+        elif field == "phone" and pm:
+            out["phone"] = pm.group().strip(" ,.!?")
+        elif field in ("given_name", "family_name") and text.strip():
+            out[field] = text.strip()
+    return out
+
 
 def extract_generic(message: str, fields: list[dict], collected: dict, asked: list[str]) -> dict:
     """Fill simple text/query/email fields.

@@ -35,7 +35,8 @@ def test_domain_priority_classifier():
     assert domain_router.classify("schedule a meeting tomorrow at 4pm") is None
     assert domain_router.classify("remind me to call mom") is None
     assert domain_router.classify("what do I have today") is None
-    assert domain_router.classify("add a task buy milk") is None
+    # Tasks are an explicit domain now ("add a task" must never be Contacts).
+    assert domain_router.classify("add a task buy milk") == "tasks"
 
 
 # ---------------- entity extraction (#3/#9) ----------------
@@ -51,6 +52,31 @@ def test_entity_extraction_pulls_the_name_only():
     # search in the first place (the domain router gates it), so a garbage
     # extraction can't be sent as a query.
     assert domain_router.classify("hey i told you to add not to") is None
+
+
+def test_list_contacts_phrasing_beats_residual_tokens(app):
+    """List asks must route to list_contacts even when a leftover token would
+    otherwise look like a person name (e.g. a mangled "have" → "ahve")."""
+    with app.app_context():
+        cfg = app.config
+        for msg in (
+            "what contacts do I have",
+            "What contacts do I have?",
+            "show my contacts",
+            "list all contacts",
+            "what contacts do i ahve",  # residual/typo must NOT become a search
+        ):
+            assert cs._detect_tool(cfg, msg) == "contacts_list_contacts", msg
+
+
+def test_email_address_in_pick_is_not_gmail_domain():
+    """Selecting ``Name (user@gmail.com)`` must NOT classify as Email — the
+    historical bug was ``\\bgmail\\b`` matching inside the address domain."""
+    assert domain_router.classify("Rizwan (rizwanashu625@gmail.com)") is None
+    assert domain_router.classify("Delete Rizwan (rizwanashu625@gmail.com)") is None
+    # A real mailbox ask still classifies as Email.
+    assert domain_router.classify("show my gmail") == "email"
+    assert domain_router.classify("any unread emails") == "email"
 
 
 # ---------------- _detect_tool routing (#2/#5/#10) ----------------
@@ -77,6 +103,13 @@ _GOOGLE_CONTACTS = [
      "email": "rizwan@old.com", "emails": ["rizwan@old.com"], "phone": "+91 111"},
     {"resource_name": "people/c2", "display_name": "Nidhi", "given_name": "Nidhi",
      "email": "nidhi@x.com", "emails": ["nidhi@x.com"], "phone": None},
+]
+
+_AMBIGUOUS_RIZWANS = [
+    {"resource_name": "people/c1", "display_name": "Rizwan", "given_name": "Rizwan",
+     "email": "rizwanashu625@gmail.com", "emails": ["rizwanashu625@gmail.com"], "phone": None},
+    {"resource_name": "people/c2", "display_name": "Rizwan", "given_name": "Rizwan",
+     "email": "rizwan@other.com", "emails": ["rizwan@other.com"], "phone": "+91 111"},
 ]
 
 
@@ -146,6 +179,45 @@ def test_contact_update_unknown_name(app, make_user, monkeypatch):
         r = cs.collect(user, app.config, "update Zephyr's email to z@x.com", state={}, now=NOW)
         assert r["reply"] == "contacts_write" and "couldn't find" in r["message"].lower()
         assert calls == []  # nothing written for an unknown contact
+
+
+def test_contact_update_multi_match_then_select(app, make_user, monkeypatch):
+    """Ambiguous update → pick by email must resume Contacts write, not Gmail."""
+    with app.app_context():
+        user = make_user()
+        _google_contacts(user)
+        monkeypatch.setattr(ContactsConnector, "execute_read_action",
+                            lambda s, a, p=None: {"contacts": _AMBIGUOUS_RIZWANS})
+        calls = _capture_writes(monkeypatch)
+        r1 = cs.collect(user, app.config, "add the rizwan mobile number to 8885851826",
+                        state={}, now=NOW)
+        assert r1["reply"] == "contact_selection", r1
+        assert "pending_contact_write" in (r1.get("state") or {}).get("calendar_context", {})
+        assert calls == []
+        r2 = cs.collect(user, app.config, "Rizwan (rizwanashu625@gmail.com)",
+                        state=r1.get("state") or {}, now=NOW)
+        assert r2["reply"] == "contacts_write", r2
+        assert "gmail" not in (r2.get("tool") or "")
+        assert "updated rizwan" in r2["message"].lower()
+        assert calls == [("contacts_update_contact",
+                          {"resource_name": "people/c1", "mobile_phone": "8885851826"})]
+
+
+def test_contact_delete_ask_then_select(app, make_user, monkeypatch):
+    """'delete the contact' → pick must delete, never route to Gmail search."""
+    with app.app_context():
+        user = make_user()
+        _google_contacts(user)
+        monkeypatch.setattr(ContactsConnector, "execute_read_action",
+                            lambda s, a, p=None: {"contacts": _AMBIGUOUS_RIZWANS})
+        calls = _capture_writes(monkeypatch)
+        r1 = cs.collect(user, app.config, "delete the contact", state={}, now=NOW)
+        assert r1["reply"] == "contact_selection", r1
+        r2 = cs.collect(user, app.config, "Delete Rizwan (rizwanashu625@gmail.com)",
+                        state=r1.get("state") or {}, now=NOW)
+        assert r2["reply"] == "contacts_write", r2
+        assert "deleted rizwan" in r2["message"].lower()
+        assert calls == [("contacts_delete_contact", {"resource_name": "people/c1"})]
 
 
 def test_outlook_contact_write_capabilities_exist():

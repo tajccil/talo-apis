@@ -24,6 +24,54 @@ from app.integrations.microsoft.graph_client import GraphClient
 MICROSOFT = "microsoft"
 
 
+def _parse_outlook_dt(value) -> datetime | None:
+    raw = value
+    if isinstance(value, dict):
+        raw = value.get("dateTime") or value.get("date")
+    if not raw:
+        return None
+    try:
+        # Graph may return "2026-07-22T14:00:00.0000000" — trim to fromisoformat.
+        text = str(raw).replace("Z", "+00:00")
+        if "." in text:
+            text = text.split(".", 1)[0]
+        return datetime.fromisoformat(text).replace(tzinfo=None)
+    except (ValueError, TypeError):
+        return None
+
+
+def _apply_partial_times_outlook(params: dict, event: dict) -> dict:
+    """Merge clock-only / duration-only update fields onto the live event's date."""
+    out = dict(params or {})
+    base = _parse_outlook_dt(event.get("start"))
+    if base is None:
+        return out
+    if out.get("start_time") and not out.get("start"):
+        try:
+            h, m = (int(x) for x in str(out["start_time"]).split(":")[:2])
+            out["start"] = datetime(base.year, base.month, base.day, h, m).isoformat()
+        except (ValueError, TypeError):
+            pass
+    if out.get("end_time") and not out.get("end"):
+        try:
+            h, m = (int(x) for x in str(out["end_time"]).split(":")[:2])
+            end_dt = datetime(base.year, base.month, base.day, h, m)
+            start_dt = _parse_outlook_dt({"dateTime": out["start"]}) if out.get("start") else base
+            if start_dt and end_dt <= start_dt:
+                end_dt = end_dt + timedelta(days=1)
+            out["end"] = end_dt.isoformat()
+        except (ValueError, TypeError):
+            pass
+    if out.get("duration_minutes") and not out.get("end"):
+        start_dt = _parse_outlook_dt({"dateTime": out["start"]}) if out.get("start") else base
+        if start_dt:
+            out["start"] = out.get("start") or start_dt.isoformat()
+            out["end"] = (start_dt + timedelta(minutes=int(out["duration_minutes"]))).isoformat()
+    for k in ("start_time", "end_time", "duration_minutes"):
+        out.pop(k, None)
+    return out
+
+
 class MicrosoftConnector(BaseConnector):
     """Provider base: Graph speaks plain `requests`, so the generic error
     translation in BaseConnector already covers it."""
@@ -385,18 +433,40 @@ class OutlookCalendarConnector(MicrosoftConnector):
     def execute_update_event(self, params: dict) -> dict:
         if not params.get("event_id"):
             raise IntegrationError("'event_id' is required.")
+        raw = dict(params)
+        time_requested = any(
+            raw.get(k) not in (None, "", [], {})
+            for k in ("start", "end", "start_time", "end_time", "duration_minutes")
+        )
+        # Merge clock-only / duration-only fields onto the live event's date
+        # (same fix as Google — otherwise a time follow-up PATCHes nothing).
+        if any(raw.get(k) for k in ("start_time", "end_time", "duration_minutes")):
+            try:
+                live = self._graph().get(
+                    f"/me/events/{params['event_id']}",
+                    params={"$select": "start,end"},
+                )
+                params = _apply_partial_times_outlook(params, live)
+            except Exception:  # noqa: BLE001 — fall through; guard below catches it
+                pass
         params = self._merge_added_attendees(params)
         body = _build_event_body(params)
         if not body:
             raise IntegrationError("Nothing to update.")
+        if time_requested and not (body.get("start") or body.get("end")):
+            raise IntegrationError(
+                "Couldn't apply the requested time change to this calendar event."
+            )
         event = self._graph().patch(f"/me/events/{params['event_id']}", json=body)
+        start = (event.get("start") or {}).get("dateTime") or params.get("start")
+        end = (event.get("end") or {}).get("dateTime") or params.get("end")
         return {
             "status": "updated",
             "event_id": event.get("id") or params["event_id"],
             "title": event.get("subject") or params.get("title"),
             "html_link": event.get("webLink"),
-            "start": params.get("start"),
-            "end": params.get("end"),
+            "start": start,
+            "end": end,
             "recurrence": params.get("recurrence"),
             "attendees": [
                 (a.get("emailAddress") or {}).get("address")

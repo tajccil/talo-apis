@@ -191,6 +191,8 @@ class MicrosoftTodoConnector(MicrosoftConnector):
         notes = params.get("notes") if params.get("notes") is not None else params.get("body")
         if notes is not None:
             body["body"] = {"content": notes, "contentType": "text"}
+        if params.get("due") is not None:
+            body["dueDateTime"] = {"dateTime": params["due"], "timeZone": "UTC"}
         if not body:
             raise IntegrationError("Nothing to update.")
         list_id = self._resolve_list_id(params.get("list_id"))

@@ -31,7 +31,7 @@ _THAT_ONE = re.compile(
     r"\b(that one|that meeting|that event|the one|this one|it)\b", re.I
 )
 
-_REMINDER = re.compile(r"\b(remind me|reminder|reminders)\b", re.I)
+_REMINDER = re.compile(r"\b(remind me|reminders?|remainders?)\b", re.I)
 
 
 def is_meet_request(message: str) -> bool:

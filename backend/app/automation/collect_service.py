@@ -31,13 +31,16 @@ from app.automation import (
     execution_policy,
     free_time,
     gmail_query,
+    intent_plan,
     intent_router,
     intent_schemas,
     knowledge_reply,
     llm_extractor,
     location as location_mod,
+    pipeline_trace,
     read_response,
     reasoning,
+    reminder_resolution,
     slot_filler,
     smalltalk,
     status_verification,
@@ -211,6 +214,8 @@ _CALENDAR_MEMORY_KEYS = (
     # The before/after snapshot of the most recent update/delete, so "what did
     # you change?" answers from it (see action_summary.change_answer).
     "last_change",
+    # Most recently created/selected task — "set reminder for 5pm" binds here.
+    "last_created_task", "last_selected_task",
 )
 
 
@@ -324,7 +329,7 @@ def _clear_pending_action(conversation_id, only_intent: str | None = None) -> No
 # back (only clarify_provider is round-tripped by the current frontend).
 _CONFIRM_REPLIES = frozenset({
     "attendee_confirm", "schedule_conflict", "delete_scope", "clarify_provider",
-    "event_selection",
+    "event_selection", "contact_selection",
 })
 
 
@@ -430,8 +435,8 @@ def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced
         reply_name, message = _CANCEL_REPLY_GENERIC
 
     for key in ("pending_conflict", "pending_attendee_confirm", "pending_attendee_email",
-                "pending_delete_scope", "pending_provider", "_pending_attendee_hint",
-                "_attendee_name_queue"):
+                "pending_delete_scope", "pending_provider", "pending_contact_write",
+                "_pending_attendee_hint", "_attendee_name_queue"):
         calendar_context.pop(key, None)
     _clear_pending_action(conversation_id)
     _clear_pending_confirm(conversation_id)
@@ -676,6 +681,44 @@ _CONTACT_DELETE_RE = re.compile(r"\b(delete|remove|drop|erase|forget)\b", re.I)
 _CONTACT_UPDATE_RE = re.compile(r"\b(update|change|edit|modify|correct|fix|set|rename)\b", re.I)
 _CONTACT_CREATE_RE = re.compile(r"\b(create|save|new)\b", re.I)
 _CONTACT_FIELD_RE = re.compile(r"\b(number|phone|mobile|cell|e-?mail|address)\b", re.I)
+# Explicit search cues — these beat a list-phrasing read of the same sentence.
+_CONTACT_SEARCH_CUE_RE = re.compile(r"\b(search|find|lookup|look\s*up)\b", re.I)
+# List-the-book phrasing ("what contacts do I have", "show my contacts"). Checked
+# BEFORE residual person-token extraction so a leftover filler/typo ("ahve" from
+# a mangled "have") cannot flip a list ask into a named search.
+_CONTACT_LIST_CUE_RE = re.compile(
+    r"\b(list|show|display|all|my|what|which|who|how\s+many)\b",
+    re.I,
+)
+
+
+def _is_contacts_list_request(message: str) -> bool:
+    """True for a whole-address-book list ask (not a named search)."""
+    low = message or ""
+    if not domain_router._CONTACT_NOUN_RE.search(low):
+        return False
+    if _CONTACT_SEARCH_CUE_RE.search(low):
+        return False
+    return bool(_CONTACT_LIST_CUE_RE.search(low))
+
+
+def _route_task_tool(message: str) -> str:
+    """Exact Tasks tool for a message the domain router flagged as Tasks."""
+    routed = intent_router.route(message, limit=5)
+    for s in routed.get("suggestions", []):
+        tool = s.get("tool")
+        if tool and (tool.startswith("tasks_") or tool.startswith("microsoft_todo_")):
+            return tool
+    low = message or ""
+    if re.search(r"\b(complete|finish|done|tick|mark)\b", low, re.I):
+        return "tasks_complete_task"
+    if re.search(r"\b(delete|remove)\b", low, re.I):
+        return "tasks_delete_task"
+    if re.search(r"\b(update|edit|rename|change)\b", low, re.I):
+        return "tasks_update_task"
+    if re.search(r"\b(add|create|new|make|start)\b", low, re.I):
+        return "tasks_create_task"
+    return "tasks_list_tasks"
 
 
 def _route_contact_tool(message: str) -> str:
@@ -691,6 +734,10 @@ def _route_contact_tool(message: str) -> str:
         re.search(r"\badd\b", low) and domain_router._CONTACT_NOUN_RE.search(low)
     ):
         return "contacts_create_contact"
+    # List phrasing wins over residual token extraction (Bug: "what contacts do
+    # I have" misread as a named search for leftover filler).
+    if _is_contacts_list_request(message):
+        return "contacts_list_contacts"
     # A named target -> search that person; otherwise list the whole book.
     return "contacts_search_contacts" if slot_filler.extract_person_query(message) else "contacts_list_contacts"
 
@@ -715,41 +762,33 @@ def _route_email_tool(message: str) -> str:
 
 
 def _detect_tool(config, message: str, history: str | None = None,
-                  now: datetime | None = None, skip_knowledge: bool = False) -> str | None:
+                  now: datetime | None = None, skip_knowledge: bool = False,
+                  trace: pipeline_trace.PipelineTrace | None = None,
+                  calendar_context: dict | None = None) -> str | None:
     """Pick the tool (or intent) for a brand-new request.
 
-    Calendar rules run first, then the keyword router, then the LLM. May return
-    an intent name where intents share a tool — see ``intent_schemas.resolve``.
+    Ranked intent planning runs first (ambiguous bare inventory asks clarify
+    instead of apologising). Domain-priority Contacts/Email then beat knowledge
+    and overview. Calendar rules, the keyword router, then the LLM follow.
 
     ``skip_knowledge`` bypasses the knowledge-base sentinel so a recall query that
     the knowledge base couldn't answer can be re-detected against live connectors
     (e.g. "emails from Taj" falls back to a live Gmail search) instead of dead-
     ending on an empty knowledge answer.
     """
-    # Recall/aggregate questions ("what did Sarah ask me yesterday?", "everything
-    # about John", "what emails do I have from Microsoft") are answered from the
-    # knowledge base, not a live connector. Checked FIRST so the calendar
-    # classifier's broad "what do I have …" rule can't hijack a mail/recall query
-    # into an empty-calendar answer. The patterns are recall-anchored (never match
-    # an action like "send an email"), and the whole path is gated on
-    # KNOWLEDGE_SYNC_ENABLED so it's inert until the feature is on.
-    knowledge_enabled = bool(config.get("KNOWLEDGE_SYNC_ENABLED"))
-    if knowledge_enabled and not skip_knowledge and intent_router.knowledge_query_match(message):
-        return "knowledge_query"
+    plan = intent_plan.rank(message)
+    if trace is not None:
+        trace.set(intent_candidates=intent_plan.as_debug(plan),
+                  selected_intent=(plan.selected.name if plan.selected else None))
+    if plan.clarify:
+        log.info("detect_tool: clarify_domain text=%r", (message or "")[:160])
+        return intent_plan.CLARIFY_DOMAIN
 
     # "did you send it?" / "did you invite Jagan?" / "is it done?" re-checks the
     # LIVE calendar for the last event we touched — checked BEFORE the calendar
     # classifier so "did you create the meeting" isn't mis-routed to a NEW create.
     if status_verification.is_status_check(message):
         return "status_check"
-
-    # A broad daily-overview question ("what do I have today") merges calendar
-    # events AND tasks (see daily_overview.py) -- checked BEFORE the calendar
-    # classifier below, whose own bare "what do i have"/"what do we have"
-    # phrase match would otherwise win first and mis-route straight to a
-    # calendar-only answer.
-    if daily_overview.is_overview_request(message):
-        return "daily_overview"
 
     # A question about whether an account/integration is CONNECTED ("Do I have
     # Teams calendar?", "is my Outlook connected?") is not a request for calendar
@@ -762,16 +801,45 @@ def _detect_tool(config, message: str, history: str | None = None,
     if reasoning.classify_inquiry(config, message, history=history) == "connection":
         return "connection_status"
 
-    # Domain priority: a message that clearly belongs to Contacts or Email is
-    # routed within that domain BEFORE the calendar classifier gets a chance —
-    # so "delete the Rizwan contact" is a contacts delete (not a calendar
-    # cancel) and "email Bob …" is mail (not a reminder). Everything else
-    # (calendar/tasks/other) falls through to the existing pipeline unchanged.
+    # Domain priority: Tasks beat Contacts (so "add a new task" never becomes a
+    # people lookup). Contacts / Email beat knowledge + daily-overview.
     domain = domain_router.classify(message)
+    if domain == domain_router.TASKS:
+        tool = _route_task_tool(message)
+        log.info("detect_tool: domain=tasks tool=%s text=%r", tool, (message or "")[:160])
+        return tool
     if domain == domain_router.CONTACTS:
-        return _route_contact_tool(message)
+        tool = _route_contact_tool(message)
+        log.info(
+            "detect_tool: domain=contacts tool=%s text=%r",
+            tool, (message or "")[:160],
+        )
+        return tool
     if domain == domain_router.EMAIL:
-        return _route_email_tool(message)
+        tool = _route_email_tool(message)
+        log.info(
+            "detect_tool: domain=email tool=%s text=%r",
+            tool, (message or "")[:160],
+        )
+        return tool
+
+    # Recall/aggregate questions ("what did Sarah ask me yesterday?", "everything
+    # about John") are answered from the knowledge base when no Contacts/Email
+    # domain claimed the message. Gated on KNOWLEDGE_SYNC_ENABLED.
+    knowledge_enabled = bool(config.get("KNOWLEDGE_SYNC_ENABLED"))
+    if knowledge_enabled and not skip_knowledge and intent_router.knowledge_query_match(message):
+        return "knowledge_query"
+
+    # A broad daily-overview question ("what do I have today") merges calendar
+    # events AND tasks — only when Contacts/Email did not already claim it.
+    if daily_overview.is_overview_request(message):
+        return "daily_overview"
+
+    # Reminder vs active object (task/event) — before calendar classify defaults
+    # every "set reminder" / "remainder" to a brand-new calendar event.
+    rem = reminder_resolution.resolve(message, calendar_context)
+    if rem:
+        return rem
 
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
@@ -885,7 +953,29 @@ def _coerce(schema: intent_schemas.IntentSchema, name: str, value, now) -> objec
     return value
 
 
-def _extract(config, schema, collected, asked, message, now, history: str | None = None) -> dict:
+def _context_start_hour(calendar_context: dict | None) -> int | None:
+    """Start hour (0–23) of the conversation's active event, if known."""
+    ev = event_resolution.single_referenced_event(calendar_context or {})
+    if not isinstance(ev, dict):
+        return None
+    start = ev.get("start") or {}
+    raw = start.get("dateTime") if isinstance(start, dict) else None
+    raw = raw or ev.get("start_time") or ev.get("startTime")
+    if not raw:
+        return None
+    try:
+        # "2026-07-22T18:00:00+05:30" or "18:00"
+        if "T" in str(raw):
+            return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).hour
+        if re.match(r"^\d{1,2}:\d{2}", str(raw)):
+            return int(str(raw).split(":")[0])
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _extract(config, schema, collected, asked, message, now, history: str | None = None,
+             calendar_context: dict | None = None) -> dict:
     if schema.extractor == "calendar":
         updates = dict(slot_filler.extract_calendar(message, collected, asked, now))
     elif schema.extractor == "reminder":
@@ -897,7 +987,12 @@ def _extract(config, schema, collected, asked, message, now, history: str | None
     elif schema.extractor == "cancel_event":
         updates = dict(slot_filler.extract_cancel_event(message, collected, asked, now))
     elif schema.extractor == "update_event":
-        updates = dict(slot_filler.extract_update_event(message, collected, asked, now))
+        updates = dict(slot_filler.extract_update_event(
+            message, collected, asked, now,
+            context_hour=_context_start_hour(calendar_context),
+        ))
+    elif schema.extractor == "contact":
+        updates = dict(slot_filler.extract_contact_create(message, collected, asked))
     elif schema.extractor == "none":
         updates = {}
     else:
@@ -1726,15 +1821,61 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     wrapper fills the gap for free-form prose replies (vision/attachment answers,
     memory-informed answers, smalltalk) so the chat always offers next steps.
     """
+    trace = pipeline_trace.PipelineTrace(message)
     result = _collect_impl(
         user, config, message, state, now=now, conversation_id=conversation_id,
         user_location=user_location, attachment_ids=attachment_ids, timezone=timezone,
-        client_ip=client_ip, on_chunk=on_chunk,
+        client_ip=client_ip, on_chunk=on_chunk, trace=trace,
     )
+    result = _ensure_nonempty_reply(result, message)
+    trace.set(
+        selected_tool=result.get("tool") or result.get("reply"),
+        reply_kind=result.get("reply"),
+        final_response=(result.get("message") or result.get("ask") or "")[:500],
+        entities=result.get("collected"),
+        tool_args=result.get("payload"),
+    )
+    debug = trace.emit()
+    if isinstance(result, dict):
+        result.setdefault("pipeline_debug", debug)
     _attach_followups(user, config, message, conversation_id, result)
     _sync_pending_confirm(conversation_id, result)
     _sync_calendar_context(conversation_id, result)
     return result
+
+
+_EMPTY_REPLY_FALLBACK = (
+    "I couldn't produce a clear answer for that just now. "
+    "Try rephrasing — for example check your inbox, contacts, or calendar — "
+    "or tell me which of those you meant."
+)
+
+
+def _ensure_nonempty_reply(result: dict | None, user_message: str = "") -> dict:
+    """Every turn must surface a non-empty assistant message or ask when it is
+    a free-form reply. Matched/complete tool payloads without prose are left
+    alone (the client still runs /execute). Never invents success."""
+    if not isinstance(result, dict):
+        return {"matched": False, "reply": "empty_guard", "message": _EMPTY_REPLY_FALLBACK}
+    if result.get("matched") and result.get("complete") and not (
+        result.get("message") or result.get("ask")
+    ):
+        return result
+    text = (result.get("message") or result.get("ask") or "").strip()
+    if text:
+        return result
+    # Slot-filling still in progress with questions is fine.
+    if result.get("matched") and (result.get("questions") or result.get("ask")):
+        return result
+    log.warning(
+        "collect: empty assistant reply for %r (reply=%r tool=%r) — applying fallback",
+        (user_message or "")[:120], result.get("reply"), result.get("tool"),
+    )
+    out = dict(result)
+    out["matched"] = False
+    out["reply"] = out.get("reply") or "empty_guard"
+    out["message"] = _EMPTY_REPLY_FALLBACK
+    return out
 
 
 def _sync_calendar_context(conversation_id, result: dict) -> None:
@@ -1801,12 +1942,37 @@ _EMAIL_QUERY_RE = re.compile(
     re.I,
 )
 
+# Phrasings that should be answered inline in chat (email_result) instead of
+# returning a matched search payload for a separate /execute call. Keep this
+# narrow — dated/sender searches ("emails yesterday", "from Taj") still use
+# the schema + /execute path.
+_INLINE_MAIL_READ_RE = re.compile(
+    r"\b(?:do i have\b.{0,40}\b(?:(?:e-?)?mails?|emails?|inbox)\b|"
+    r"any (?:new )?mail\b|anything new\b|what'?s new\b|"
+    r"what (?:(?:e-?)?mails?|emails?) do i have\b|"
+    r"show(?:\s+me)?\s+my\s+(?:(?:e-?)?mails?|emails?|inbox)\b|"
+    r"list(?:\s+my)?\s+(?:(?:e-?)?mails?|emails?)\b|"
+    r"check(?:\s+my)?\s+(?:(?:e-?)?mails?|emails?|inbox)\b)\b",
+    re.I,
+)
+
+
+def _is_inline_mail_read(message: str) -> bool:
+    text = domain_router._without_email_addresses(message or "")
+    if gmail_query.has_filters_beyond_unread(text):
+        return False
+    return bool(_INLINE_MAIL_READ_RE.search(text) or gmail_query.is_broad_mail_listing(text))
+
 
 def _looks_like_email_query(message: str) -> bool:
     """Broad recall check: is this message a data-seeking MAIL request? Used only
     as a fallback when no tool matched, so it errs toward routing to a search
-    rather than letting a mail phrasing fall through to an off-topic reply."""
-    return bool(_EMAIL_QUERY_RE.search(message or ""))
+    rather than letting a mail phrasing fall through to an off-topic reply.
+
+    Address literals are stripped first so a contact pick like
+    ``Rizwan (user@gmail.com)`` is never treated as a Gmail mailbox ask.
+    """
+    return bool(_EMAIL_QUERY_RE.search(domain_router._without_email_addresses(message or "")))
 
 
 def _email_read_answer(user, config, message, now, conversation_id, referenced, on_chunk):
@@ -2191,19 +2357,219 @@ def _execute_contact_write(user, contact: dict, action: str, changes: dict) -> d
     return execution_policy.run(user, tool, payload, confirmed=True)
 
 
-def _contact_write_answer(user, message: str, tool: str, referenced, on_chunk):
+def _contact_write_done_message(contact: dict, is_delete: bool, changes: dict) -> str:
+    if is_delete:
+        return f"Done — I've deleted {contact['name']} ({contact['email']}) from your contacts."
+    parts = []
+    if changes.get("email"):
+        parts.append(f"email to {changes['email']}")
+    if changes.get("mobile_phone"):
+        parts.append(f"mobile to {changes['mobile_phone']}")
+    if changes.get("given_name"):
+        parts.append("name to " + " ".join(
+            x for x in (changes.get("given_name"), changes.get("surname")) if x))
+    what = ", ".join(parts) if parts else "details"
+    return f"Done — I've updated {contact['name']}'s {what}."
+
+
+def _finish_contact_write(user, contact: dict, tool: str, changes: dict, referenced, on_chunk):
+    """Execute a resolved contact update/delete and return the terminal envelope."""
+    is_delete = tool.endswith("delete_contact")
+
+    def _reply(msg):
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "contacts_write", "message": msg,
+                "referenced_attachment": referenced}
+
+    if is_delete:
+        try:
+            _execute_contact_write(user, contact, "delete", {})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("collect: contact delete failed: %s", exc)
+            return _reply(f"I couldn't delete {contact['name']} just now — please try again.")
+        return _reply(_contact_write_done_message(contact, True, {}))
+    if not changes:
+        return _reply(f"What should I change for {contact['name']} — their email or phone number, and to what?")
+    try:
+        _execute_contact_write(user, contact, "update", changes)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("collect: contact update failed: %s", exc)
+        return _reply(f"I couldn't update {contact['name']} just now — please try again.")
+    return _reply(_contact_write_done_message(contact, False, changes))
+
+
+def _contact_selection_ask(user, message: str, tool: str, changes: dict, target: str | None,
+                           rows: list[dict], matches: list[dict] | None,
+                           calendar_context: dict, referenced, on_chunk):
+    """Ask which contact to act on and stash ``pending_contact_write`` so the
+    next turn's selection resumes the same update/delete (never re-routes to
+    Gmail just because the pick contains ``@gmail.com``)."""
+    is_delete = tool.endswith("delete_contact")
+    if matches is None:
+        msg = ("Which contact should I " + ("delete" if is_delete else "update")
+               + "? Tell me their name or email.")
+    elif not matches:
+        msg = f'I couldn\'t find a contact named "{target}".'
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "contacts_write", "message": msg,
+                "referenced_attachment": referenced}
+    else:
+        listed = "\n".join(_contact_block(c) for c in matches)
+        msg = (f'I found a few contacts matching "{target}":\n\n{listed}\n\n'
+               "Which one? Tell me their full name or email.")
+    calendar_context["pending_contact_write"] = {
+        "tool": tool,
+        "changes": dict(changes or {}),
+        "target_hint": target or "",
+        "candidate_emails": [c.get("email") for c in (matches or []) if c.get("email")],
+    }
+    _stream_words(msg, on_chunk)
+    return {
+        "matched": False,
+        "reply": "contact_selection",
+        "message": msg,
+        "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+        "referenced_attachment": referenced,
+    }
+
+
+def _resolve_pending_contact_pick(message: str, pending: dict, rows: list[dict]) -> list[dict]:
+    """Contacts matching a disambiguation reply against the pending write."""
+    emails = slot_filler.find_emails(message)
+    if emails:
+        wanted = {e.lower() for e in emails}
+        picked = [c for c in rows if (c.get("email") or "").lower() in wanted
+                  or any(e in wanted for e in (c.get("emails") or []))]
+        if picked:
+            return picked
+    # Prefer resolving within the candidates we just offered when present.
+    candidate_emails = {e.lower() for e in (pending.get("candidate_emails") or []) if e}
+    pool = [c for c in rows if (c.get("email") or "").lower() in candidate_emails] if candidate_emails else rows
+    target = slot_filler.extract_person_query(message)
+    if not target and pending.get("target_hint"):
+        # A bare affirmation after a single-target ask shouldn't invent a name;
+        # require an explicit pick.
+        return []
+    if not target:
+        return []
+    return _resolve_contacts(pool or rows, target)
+
+
+def _resume_contact_write(user, message: str, pending: dict, calendar_context: dict,
+                          referenced, on_chunk):
+    """Continue a paused contact update/delete after the user picks which contact."""
+    rows = _gather_contacts(user)
+    if rows is None:
+        calendar_context.pop("pending_contact_write", None)
+        return None
+    tool = pending.get("tool") or "contacts_update_contact"
+    changes = dict(pending.get("changes") or {})
+    matches = _resolve_pending_contact_pick(message, pending, rows)
+    if not matches:
+        # Not a recognisable pick — drop the pause and let normal routing treat
+        # this as a fresh message (mirrors pending_provider).
+        calendar_context.pop("pending_contact_write", None)
+        return None
+    if len(matches) > 1:
+        return _contact_selection_ask(
+            user, message, tool, changes, slot_filler.extract_person_query(message) or pending.get("target_hint"),
+            rows, matches, calendar_context, referenced, on_chunk,
+        )
+    calendar_context.pop("pending_contact_write", None)
+    return _finish_contact_write(user, matches[0], tool, changes, referenced, on_chunk)
+
+
+def _contact_write_target(message: str, changes: dict) -> str:
+    """The contact NAME to update/delete — never the new phone/email value.
+
+    "add a mobile number to Rizwan 8885851826" → Rizwan
+    "update Rizwan's mobile to 98765" → Rizwan
+    """
+    text = message or ""
+    # Strip values we're writing so they can't be mistaken for the target.
+    for val in (changes.get("mobile_phone"), changes.get("email")):
+        if val:
+            text = text.replace(str(val), " ")
+    text = slot_filler._PHONE_RE.sub(" ", text)
+    for em in slot_filler.find_emails(text):
+        text = text.replace(em, " ")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # "add … to|for NAME" — the person follows the preposition.
+    m = re.search(
+        r"\b(?:to|for)\s+([A-Za-z][A-Za-z'’.\-]*(?:\s+[A-Za-z][A-Za-z'’.\-]*){0,2})\b",
+        text, re.I,
+    )
+    if m:
+        cand = slot_filler._strip_possessive(m.group(1))
+        if cand.lower() not in slot_filler._NON_NAME_WORDS:
+            return cand
+
+    # "update NAME's mobile to …" — drop the trailing value clause.
+    stripped = re.sub(r"\bto\s+.+$", "", text, flags=re.I)
+    return (slot_filler.extract_person_query(stripped, prefer_name=True)
+            or slot_filler.extract_person_query(text, prefer_name=True))
+
+
+def _task_reminder_answer(user, message: str, now: datetime, calendar_context: dict,
+                          referenced, on_chunk):
+    """Bind a bare 'set reminder for 5pm' to the conversation's active task."""
+    task = reminder_resolution.active_task(calendar_context)
+    if not task:
+        return None
+
+    def _reply(msg, **extra):
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "task_reminder", "message": msg,
+                "referenced_attachment": referenced, **extra}
+
+    due = reminder_resolution.due_iso_from_message(message, now)
+    if not due:
+        return _reply(
+            f"What time should I set the reminder on \"{task.get('title') or 'that task'}\"?"
+        )
+    tool = ("microsoft_todo_update_task" if task.get("service") == "microsoft_todo"
+            else "tasks_update_task")
+    if not pp.has_service(user, "microsoft_todo" if "todo" in tool else "tasks"):
+        return None
+    payload = {
+        "task_id": task["id"],
+        "task_list_id": task.get("task_list_id") or "@default",
+        "due": due,
+    }
+    try:
+        execution_policy.run(user, tool, payload, confirmed=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("collect: task reminder failed: %s", exc)
+        return _reply("I couldn't set that task reminder just now — please try again.")
+    title = task.get("title") or "your task"
+    when = due.replace("T", " at ").split("+")[0].split("Z")[0]
+    calendar_context["last_selected_task"] = dict(task)
+    return _reply(
+        f'Done — I\'ve set a reminder on "{title}" for {when}.',
+        state=calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+    )
+
+
+def _contact_write_answer(user, message: str, tool: str, referenced, on_chunk,
+                          calendar_context: dict | None = None):
     """Resolve the target contact by name and update/delete it. Reuses the same
     real-contacts source as the list/search flows, so email senders/attendees are
-    never touched. Returns ``None`` when no contacts service is connected."""
+    never touched. Returns ``None`` when no contacts service is connected.
+
+    Multi-match / missing-name asks stash ``pending_contact_write`` on
+    ``calendar_context`` so the next turn's selection resumes this write instead
+    of being reclassified as a new (often Gmail) request.
+    """
     rows = _gather_contacts(user)
     if rows is None:
         return None
+    calendar_context = calendar_context if isinstance(calendar_context, dict) else {}
     is_delete = tool.endswith("delete_contact")
     changes = {} if is_delete else _parse_contact_update(message)
-    # The target contact is named in the message MINUS the new value ("... to X"):
-    # so "update Rizwan's mobile to 98765" resolves "Rizwan", not the number.
-    target_text = re.sub(r"\bto\s+.+$", "", message, flags=re.I) if not is_delete else message
-    target = slot_filler.extract_person_query(target_text) or slot_filler.extract_person_query(message)
+    target = (_contact_write_target(message, changes) if not is_delete
+              else slot_filler.extract_person_query(message, prefer_name=True)
+              or slot_filler.extract_person_query(message))
 
     def _reply(msg):
         _stream_words(msg, on_chunk)
@@ -2211,41 +2577,15 @@ def _contact_write_answer(user, message: str, tool: str, referenced, on_chunk):
                 "referenced_attachment": referenced}
 
     if not target:
-        # Phase 1: the contact must be named in the message (remembered-contact
-        # follow-up — "update the email" after selecting a contact — is Phase 2).
-        return _reply("Which contact should I " + ("delete" if is_delete else "update")
-                      + "? Tell me their name.")
+        return _contact_selection_ask(
+            user, message, tool, changes, None, rows, None, calendar_context, referenced, on_chunk,
+        )
     matches = _resolve_contacts(rows, target)
-    if not matches:
-        return _reply(f'I couldn\'t find a contact named "{target}".')
-    if len(matches) > 1:
-        listed = "\n".join(_contact_block(c) for c in matches)
-        return _reply(f'I found a few contacts matching "{target}":\n\n{listed}\n\n'
-                      "Which one? Tell me their full name or email.")
-    c = matches[0]
-    if is_delete:
-        try:
-            _execute_contact_write(user, c, "delete", {})
-        except Exception as exc:  # noqa: BLE001
-            log.warning("collect: contact delete failed: %s", exc)
-            return _reply(f"I couldn't delete {c['name']} just now — please try again.")
-        return _reply(f"Done — I've deleted {c['name']} ({c['email']}) from your contacts.")
-    if not changes:
-        return _reply(f"What should I change for {c['name']} — their email or phone number, and to what?")
-    try:
-        _execute_contact_write(user, c, "update", changes)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("collect: contact update failed: %s", exc)
-        return _reply(f"I couldn't update {c['name']} just now — please try again.")
-    parts = []
-    if changes.get("email"):
-        parts.append(f"email to {changes['email']}")
-    if changes.get("mobile_phone"):
-        parts.append(f"mobile to {changes['mobile_phone']}")
-    if changes.get("given_name"):
-        parts.append("name to " + " ".join(x for x in (changes.get("given_name"), changes.get("surname")) if x))
-    what = ", ".join(parts) if parts else "details"
-    return _reply(f"Done — I've updated {c['name']}'s {what}.")
+    if len(matches) != 1:
+        return _contact_selection_ask(
+            user, message, tool, changes, target, rows, matches, calendar_context, referenced, on_chunk,
+        )
+    return _finish_contact_write(user, matches[0], tool, changes, referenced, on_chunk)
 
 
 def _route_detected_tool(user, config, message: str, tool: str | None, conversation_id,
@@ -2287,6 +2627,22 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         answer = daily_overview.build_answer(user, now, daily_overview.resolve_overview_date(message, now))
         return {"matched": False, "reply": "daily_overview", "message": answer,
                 "referenced_attachment": referenced}
+    if tool == intent_plan.CLARIFY_DOMAIN:
+        msg = intent_plan.CLARIFY_DOMAIN_MESSAGE
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "clarify_domain", "message": msg,
+                "referenced_attachment": referenced}
+    if tool == reminder_resolution.CLARIFY_REMINDER:
+        msg = reminder_resolution.CLARIFY_REMINDER_MESSAGE
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "clarify_reminder_target", "message": msg,
+                "referenced_attachment": referenced,
+                "state": calendar_flow.state_with_calendar_context(
+                    None, {}, [], calendar_context)}
+    if tool == reminder_resolution.TASK_REMINDER:
+        env = _task_reminder_answer(user, message, now, calendar_context, referenced, on_chunk)
+        if env is not None:
+            return env
     # A meeting-READ question ("who am I meeting today?", "do I have meetings
     # today?") lists the day's events inline (who + when) with a friendly
     # empty-state, instead of the client-rendered card list. Gated on the exact
@@ -2316,7 +2672,8 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     # book, then update the field / delete it (both providers). Falls back to the
     # connect prompt when no contacts service is connected.
     if tool in ("contacts_update_contact", "contacts_delete_contact"):
-        env = _contact_write_answer(user, message, tool, referenced, on_chunk)
+        env = _contact_write_answer(user, message, tool, referenced, on_chunk,
+                                    calendar_context=calendar_context)
         if env is not None:
             return env
     if tool == "status_check":
@@ -2329,6 +2686,18 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         answer = reasoning.answer_connection_inquiry(user, config, message)
         return {"matched": False, "reply": "connection_status", "message": answer,
                 "referenced_attachment": referenced}
+    # Chat-inline Gmail/Outlook mailbox reads ("what mails do I have", "do I have
+    # any mail?", "show my inbox") — answer now with email_result rather than
+    # handing a bare search payload to /execute (which left empty bubbles when
+    # the client never ran execute). Narrower "read the top emails" / deep-read
+    # phrasings still use the schema+/execute path below.
+    if tool in (
+        "gmail_search_messages", "outlook_mail_search_messages",
+        "gmail_list_unread", "outlook_mail_list_unread",
+    ) and _is_inline_mail_read(message):
+        env = _email_read_answer(user, config, message, now, conversation_id, referenced, on_chunk)
+        if env is not None:
+            return env
     tool = _fallback_tool_for_unconnected_tasks(user, tool, message)
     tool, ask_provider, provider = _route_by_connection(
         user, tool, message, preferred=_recall_provider(conversation_id))
@@ -2531,7 +2900,18 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
     chat_state = calendar_flow.enrich_execute_response(
         schema.tool, payload, result, {"calendar_context": calendar_context},
     )
-    ctx = (chat_state or {}).get("calendar_context") or calendar_context
+    ctx = (chat_state or {}).get("calendar_context") or dict(calendar_context or {})
+
+    # Remember the most recently created task so a follow-up "set reminder for
+    # 5pm" binds to the task instead of spawning a calendar event.
+    if schema.tool in ("tasks_create_task", "microsoft_todo_create_task") and result:
+        ctx["last_created_task"] = {
+            "id": result.get("task_id") or result.get("id"),
+            "title": result.get("title") or payload.get("title"),
+            "task_list_id": result.get("task_list_id") or payload.get("task_list_id") or "@default",
+            "service": "microsoft_todo" if "todo" in schema.tool else "tasks",
+        }
+        chat_state = {"calendar_context": ctx}
 
     # For an update/cancel, replace the terse summary with a full change summary
     # (what changed + current/deleted event details), and remember the before/
@@ -2568,7 +2948,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                   conversation_id: str | None = None, user_location: dict | None = None,
                   attachment_ids: list | None = None, timezone: str | None = None,
                   client_ip: str | None = None,
-                  on_chunk: Callable[[str], None] | None = None) -> dict:
+                  on_chunk: Callable[[str], None] | None = None,
+                  trace: pipeline_trace.PipelineTrace | None = None) -> dict:
     message = (message or "").strip()
     now = now or _now(config, timezone)
     state = state or {}
@@ -2684,11 +3065,13 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # Resume the paused write when the user explicitly asks ("continue the
     # dinner") OR — automatically — when this turn carries NO new command, i.e.
     # it's a bare answer ("2 hours", "tomorrow") that continues the paused
-    # action after an interrupting read. A message that IS a fresh command
-    # (detects a tool) starts fresh and leaves the stash for a later "continue".
+    # action after an interrupting read. Confirm-shaped replies ("yes", "add it",
+    # "do it", "okay") always resolve against the pending action — never
+    # reclassify. A message that IS a fresh command (detects a tool) starts
+    # fresh and leaves the stash for a later "continue".
     _auto_resume = False
     if _resumable_pending:
-        if _RESUME_RE.search(message):
+        if _RESUME_RE.search(message) or _looks_like_confirm_answer(message):
             _auto_resume = True
         elif not confirmation.is_cancellation(message) and _detect_tool(
                 config, message, history=history_text, now=now) is None:
@@ -2732,6 +3115,12 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # (stashed on `calendar_context`) is its own minimal state instead.
     pending_provider = calendar_context.get("pending_provider")
     resuming_provider = bool(pending_provider and not carried_schema)
+    # A contact update/delete that paused on "which Rizwan?" (see
+    # `_contact_write_answer`) likewise has no schema — resume the write when the
+    # user picks a candidate instead of re-detecting the tool (which used to
+    # flip a ``user@gmail.com`` pick into a Gmail search).
+    pending_contact_write = calendar_context.get("pending_contact_write")
+    resuming_contact_write = bool(pending_contact_write and not carried_schema)
     # An "is this who you meant?" / numbered-candidate prompt for a meeting
     # invite (see attendee_resolution.py) is schema-complete already -- that's
     # *why* it paused, same reasoning as pending_conflict above -- so it needs
@@ -2773,7 +3162,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # reminders, meetings, provider prompts). A plain decline ("no", "that's all")
     # is deliberately NOT a cancellation, so an "anyone else? -> no" still books
     # the meeting (see confirmation.is_cancellation).
-    if (mid_collection or resuming_provider) and confirmation.is_cancellation(message):
+    if (mid_collection or resuming_provider or resuming_contact_write) and confirmation.is_cancellation(message):
         return _cancel_pending_workflow(conversation_id, calendar_context, referenced)
 
     # READ-ONLY event questions must NEVER invoke an update. "What did you
@@ -2805,7 +3194,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # read it with Gemini and answer — instead of falling through to intent
     # routing, which would misfire (a content question isn't a Gmail search).
     # Skipped while mid-way through collecting details for another action.
-    if not mid_collection and not resuming_provider:
+    if not mid_collection and not resuming_provider and not resuming_contact_write:
         target = conversation_context.attachment_query_target(message, user, conversation_id)
         if target is not None:
             reply = attachment_qa.answer(config, target, message, history=history_text)
@@ -2815,6 +3204,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 "message": reply or attachment_qa.unavailable_message(target),
                 "referenced_attachment": target.to_public_dict(),
             }
+
+    if resuming_contact_write:
+        resumed = _resume_contact_write(
+            user, message, pending_contact_write, calendar_context, referenced, on_chunk,
+        )
+        if resumed is not None:
+            return resumed
+        # Not a pick — fall through as a fresh turn (pending already cleared).
+        resuming_contact_write = False
 
     if resuming_provider:
         cue = _provider_cue(message)
@@ -3186,7 +3584,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             # "extraction found nothing" would silently treat it as answering
             # the pending question instead of recognizing the topic switch --
             # exactly the reported bug.
-            switch_tool = _demote_meet(calendar_flow.classify_calendar_intent(message), message)
+            #
+            # Generic confirm/continue replies ("yes", "okay", "add it", "do it")
+            # MUST stay on the pending action — never reclassify / switch domains.
+            switch_tool = None
+            if not _looks_like_confirm_answer(message):
+                switch_tool = _demote_meet(
+                    calendar_flow.classify_calendar_intent(message), message,
+                )
             # A clearly different-DOMAIN request asked mid-collection (e.g. a
             # Gmail question while filling in a dinner event) is a real topic
             # switch. Stash the unfinished action first so "continue the dinner"
@@ -3195,8 +3600,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             # for a Gmail question, so the email ask was silently dropped and the
             # pending question re-asked). Uses the full detector, but gated on a
             # different connector so a genuine field answer ("client meeting",
-            # "7pm") never trips it.
-            if not switch_tool:
+            # "7pm") never trips it. Confirm-shaped replies are excluded above.
+            if not switch_tool and not _looks_like_confirm_answer(message):
                 detected = _detect_tool(config, message, history=history_text, now=now)
                 if detected and _different_domain(detected, schema.tool):
                     _remember_pending_action(conversation_id, schema.intent, collected, asked)
@@ -3258,7 +3663,12 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         # ("add Jagan", "invite Shruthi", "remove Nidhi") is an UPDATE of that
         # event, never a new create — the stateless classifier can't see the
         # remembered event, so decide it here where calendar_context is known.
-        follow_up = _follow_up_calendar_intent(message, calendar_context)
+        # Confirm/continue replies ("add it", "yes", "do it") are never attendee
+        # adds — they belong to whatever pending confirm/action is in flight.
+        follow_up = (
+            None if _looks_like_confirm_answer(message)
+            else _follow_up_calendar_intent(message, calendar_context)
+        )
         if follow_up is not None:
             schema = intent_schemas.for_tool(follow_up["tool"])
             ref = event_resolution.single_referenced_event(calendar_context) or {}
@@ -3296,7 +3706,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 collected["attendees_mode"] = "remove"
                 collected["attendees_done"] = True
         else:
-            tool = _detect_tool(config, message, history=history_text, now=now)
+            tool = _detect_tool(config, message, history=history_text, now=now, trace=trace,
+                                calendar_context=calendar_context)
             result = _route_detected_tool(
                 user, config, message, tool, conversation_id, calendar_context,
                 carried_schema, carried_collected, list(state.get("asked") or []),
@@ -3341,7 +3752,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         if _verdict.get("kind") == reasoning.CORRECTION and _verdict.get("value"):
             reply_for_extract = _verdict["value"]
     if not _skip_reply_extract:
-        updates = _extract(config, schema, collected, asked, reply_for_extract, now, history=history_text)
+        updates = _extract(config, schema, collected, asked, reply_for_extract, now,
+                           history=history_text, calendar_context=calendar_context)
         collected = _merge(collected, updates)
 
     # A bare attendee NAME ("invite Taj", "book a meeting with Taj") needs

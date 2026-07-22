@@ -31,8 +31,12 @@ def _seed_event(attendees=("jagan@x.com",)):
         "id": "evt123", "summary": "Sprint Planning", "start": "2026-07-20T20:00:00",
         "end": "2026-07-20T21:00:00", "calendar_id": "primary", "provider": "google",
     })
-    store = {"evt123": {"id": "evt123", "summary": "Sprint Planning",
-                        "attendees": [{"email": e, "responseStatus": "accepted"} for e in attendees]}}
+    store = {"evt123": {
+        "id": "evt123", "summary": "Sprint Planning",
+        "start": {"dateTime": "2026-07-20T20:00:00"},
+        "end": {"dateTime": "2026-07-20T21:00:00"},
+        "attendees": [{"email": e, "responseStatus": "accepted"} for e in attendees],
+    }}
     return ctx, store
 
 

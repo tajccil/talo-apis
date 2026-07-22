@@ -37,6 +37,8 @@ def _seed_event(attendees=("jagan.pon@cortexcraft.ai",)):
     # The event as Google currently holds it (its guest list lives here).
     store = {"evt123": {
         "id": "evt123", "summary": "Meeting",
+        "start": {"dateTime": "2026-07-20T20:00:00"},
+        "end": {"dateTime": "2026-07-20T21:00:00"},
         "attendees": [{"email": e, "responseStatus": "accepted"} for e in attendees],
     }}
     return ctx, store
