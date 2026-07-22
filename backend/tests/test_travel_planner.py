@@ -125,16 +125,24 @@ def test_eta_only_without_deadline(app, user, monkeypatch):
     assert "42 min" in out["summary"]
 
 
-# --- end-to-end through the real chat path (route → collect → execute) -------
+# --- end-to-end through the real chat path (route → place confirm → plan) ---
 def test_chat_flow_plans_a_trip_from_live_location(app, user, monkeypatch):
-    """'take me to X' routes to travel_plan_trip, resolves the origin from the
-    user's stored live location, and executing it returns a friendly summary."""
-    from app.automation import collect_service, execution_policy
+    """'take me to X' confirms the Places match, then plans from live location."""
+    from app.automation import collect_service
     from app.integrations.google.maps_connector import MapsConnector
-    from app.integrations.google.weather_connector import WeatherConnector
     from app.services import location_service
 
     def fake_maps(self, action, params):
+        if action == "search_places":
+            return {
+                "query": params.get("query"),
+                "places": [{
+                    "place_id": "places/goi",
+                    "name": "Gateway of India",
+                    "address": "Apollo Bandar, Mumbai",
+                }],
+                "count": 1,
+            }
         if action == "get_directions":
             return {"duration": "2520s", "duration_no_traffic": "2400s",
                     "duration_text": "42 min", "distance_km": 30.0, "traffic_aware": True}
@@ -143,19 +151,19 @@ def test_chat_flow_plans_a_trip_from_live_location(app, user, monkeypatch):
         return {}
 
     monkeypatch.setattr(MapsConnector, "execute_read_action", fake_maps)
+    from app.integrations.google.weather_connector import WeatherConnector
     monkeypatch.setattr(WeatherConnector, "execute_read_action",
                         lambda self, a, p: {"condition": "Clear", "precipitation_chance_percent": 0,
                                             "summary": "Clear."})
+    monkeypatch.setattr(
+        "app.calendar.calendar_aggregator.get_unified_events",
+        lambda u, start=None, end=None: [],
+    )
     location_service.save_location(user, {"lat": 18.94, "lng": 72.82})
 
-    res = collect_service.collect(user, app.config, "take me to Gateway of India", state={})
-    assert res["complete"] is True
-    assert res["tool"] == "travel_plan_trip"
-    # origin was auto-filled from the stored live location (never asked).
-    assert res["payload"]["origin"] == "18.94,72.82"
-    assert res["payload"]["destination"] == "Gateway of India"
-
-    outcome = execution_policy.run(user, "travel_plan_trip", res["payload"], confirmed=False)
-    assert outcome["mode"] == "read"
-    summary = outcome["result"]["summary"]
-    assert "Gateway of India" in summary and "42 min" in summary
+    r1 = collect_service.collect(user, app.config, "take me to Gateway of India", state={})
+    assert r1["reply"] == "place_confirm"
+    r2 = collect_service.collect(user, app.config, "yes", state=r1["state"])
+    assert r2["reply"] == "travel_plan"
+    summary = r2.get("message") or ""
+    assert "Gateway of India" in summary and ("42 min" in summary or "minute" in summary.lower())

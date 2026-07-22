@@ -248,7 +248,21 @@ Supporting pieces: [intent_schemas.py](backend/app/automation/intent_schemas.py)
 [clarifier.py](backend/app/automation/clarifier.py) (human description of what a
 suggestion will do / still needs).
 
-### 7.4 Workflows
+### 7.4 Destination-aware travel
+[destination_travel.py](backend/app/automation/destination_travel.py) handles
+"I'm going to X" / "take me to X": Places search → confirm or numbered
+disambiguation → optional attach to a location-less upcoming calendar event →
+[`travel_planner.plan_travel`](backend/app/travel/travel_planner.py) (Epic E3).
+
+- Reply kinds: `place_confirm`, `place_selection`, `event_location_confirm`,
+  `travel_plan`, `place_not_found`.
+- State: `calendar_context.pending_destination` (round-trip with `state`).
+- Daily Brief does **not** infer destinations; it only reads event `location`
+  and then fills `travel` + travel lines in `suggestions`.
+- Details and manual test steps: [API_DOCUMENTATION.md](API_DOCUMENTATION.md) §7
+  *Destination-aware travel*; tests in `tests/test_destination_travel.py`.
+
+### 7.5 Workflows
 [workflow_service.py](backend/app/automation/workflow_service.py) is CRUD for
 saved workflows plus run tracking. `POST /workflows/<id>/run` executes the stored
 action through the same `execution_policy.run()`; a write without

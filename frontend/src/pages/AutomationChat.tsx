@@ -102,6 +102,8 @@ interface CollectResponse {
   // Present when a cancel/update matched several events: the tappable cards the
   // user chooses from (rendered by CollectingCard, resolved via pickEvent).
   event_selection?: EventSelection;
+  // Destination-aware travel: Places candidates to confirm / pick.
+  places?: MapPlace[];
   // Set when the message referred to a file the user uploaded in this conversation.
   referenced_attachment?: { attachment_id: string; filename?: string; content_type?: string } | null;
   // Set on a memory/retrieval-informed reply (reply: "context_reply") — which
@@ -1038,17 +1040,35 @@ export default function AutomationChat() {
     const hasBubble = !!opts.hasBubble;
     const persisted = !!opts.persisted;
 
-    if (!data.matched && data.reply === "clarify_provider") {
-      // A pending "Google or Microsoft?" question — carries its own `state`
-      // (see collect_service._route_by_connection) that must round-trip on
-      // the next turn instead of being dropped, or "both"/"google"/etc. just
-      // re-asks the same question forever. Rendered and persisted exactly
-      // like the `!data.complete` "collecting" case below so it also survives
-      // a refresh or switching conversations and back (see fromStored/loadConversation).
+    if (!data.matched && (
+      data.reply === "clarify_provider"
+      || data.reply === "place_confirm"
+      || data.reply === "place_selection"
+      || data.reply === "event_location_confirm"
+      || (data.reply === "event_selection" && !!data.state)
+    )) {
+      // A pending confirm/disambiguation question — carries its own `state`
+      // that must round-trip on the next turn. Rendered like collecting.
       setFlow(data);
       push({ role: "assistant", kind: "collecting", flow: data });
       if (cid && !persisted) {
         persistMessage(cid, "assistant", { kind: "collecting", text: data.message, result: data });
+      }
+      return;
+    }
+
+    if (!data.matched && data.reply === "travel_plan") {
+      setFlow(data.state ? data : null);
+      activeResultRef.current = null;
+      const travelText = data.message || "Here's your trip.";
+      push({
+        role: "assistant", kind: "result", text: travelText, result: data.result,
+        suggestions: data.suggestions?.length ? data.suggestions : undefined,
+      });
+      if (cid && !persisted) {
+        persistMessage(cid, "assistant", {
+          kind: "result", text: travelText, result: data.result,
+        });
       }
       return;
     }
@@ -1232,7 +1252,9 @@ export default function AutomationChat() {
   async function pickEvent(option: EventCard) {
     if (busy) return;
     const prevFlow = flow;
-    const carryState = (prevFlow && prevFlow.matched ? prevFlow.state : null) as
+    // Carry state whenever present — destination-aware travel uses
+    // matched:false event_selection with pending_destination in state.
+    const carryState = (prevFlow?.state || null) as
       | { collected?: Record<string, unknown> }
       | null;
     const nextState = {
@@ -1710,17 +1732,18 @@ function CollectingCard({
   onPick: (text: string) => void;
   onPickEvent: (option: EventCard) => void;
 }) {
-  const chips = flow.questions?.[0]?.suggestions ?? [];
+  const chips = flow.questions?.[0]?.suggestions ?? flow.suggestions ?? [];
   const events = flow.event_selection?.events ?? [];
-  // Prefer Gemini's natural phrasing; fall back to the disambiguation message,
-  // then the deterministic questions.
+  const places = flow.places ?? placesFrom(flow.result) ?? [];
   const ask = flow.ask || flow.message || (flow.questions || []).map((q) => q.question).join(" ");
+  const showPlacePicker =
+    active && places.length > 0
+    && (flow.reply === "place_selection" || flow.reply === "place_confirm");
   return (
     <div className="turn">
-      <p className="ask">{ask}</p>
+      <p className="ask" style={{ whiteSpace: "pre-wrap" }}>{ask}</p>
 
       {active && events.length > 0 ? (
-        // Real matching events: tap one to apply the cancel/update to it directly.
         <div className="event-picker">
           {events.map((e) => (
             <button
@@ -1743,16 +1766,43 @@ function CollectingCard({
             </button>
           ))}
         </div>
-      ) : (
-        active && chips.length > 0 && (
-          <div className="chip-row">
-            {chips.map((c) => (
-              <button key={c} type="button" className="chip" onClick={() => onPick(c)}>
-                {c}
+      ) : null}
+
+      {showPlacePicker ? (
+        <ul className="place-list place-picker">
+          {places.map((p, i) => (
+            <li key={p.place_id || i}>
+              <button
+                type="button"
+                className="place-row place-pick"
+                onClick={() => onPick(p.name || String(i + 1))}
+              >
+                <span className="place-name">{i + 1}. {p.name || "Unnamed place"}</span>
+                {p.address && <span className="place-address">{p.address}</span>}
               </button>
-            ))}
-          </div>
-        )
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
+      {active && events.length === 0 && !showPlacePicker && chips.length > 0 && (
+        <div className="chip-row">
+          {chips.map((c) => (
+            <button key={c} type="button" className="chip" onClick={() => onPick(c)}>
+              {c}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {active && showPlacePicker && (flow.suggestions?.length ?? 0) > 0 && (
+        <div className="chip-row" style={{ marginTop: 8 }}>
+          {(flow.suggestions || []).map((c) => (
+            <button key={c} type="button" className="chip" onClick={() => onPick(c)}>
+              {c}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

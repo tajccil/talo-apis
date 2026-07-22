@@ -1080,6 +1080,11 @@ fall back to printing `message`). A **write executed inline** returns
 | `contacts_search` | "what's Rizwan's number / email?" (people lookup) | `message`, `result.contacts` (when present) |
 | `contacts_write` | contact create/update/delete prose outcome | `message`, `state` |
 | `contact_selection` | "which Rizwan?" — pick among contact candidates | `message` (numbered list), `state` |
+| `place_confirm` | destination-aware travel found one high-confidence Places match | `message` ("Did you mean …?"), `places`, `suggestions`, `state` (`pending_destination`) |
+| `place_selection` | destination was ambiguous — never auto-picked | `message` (numbered list), `places`, `suggestions`, `state` |
+| `event_location_confirm` | ask to save the confirmed place onto an upcoming location-less event | `message`, `suggestions`, `state` |
+| `travel_plan` | destination confirmed; trip planned via Epic E3 `plan_travel` | `message`, `result` (destination/distance/duration/traffic/leave_by/arrive_by/weather/summary/suggestions), `suggestions` |
+| `place_not_found` | Places returned no matches for the destination phrase | `message` |
 | `task_reminder` | bare "set reminder for 5pm" bound to the recent **task** | `message`, `executed`/`summary` when the due update ran |
 | `clarify_reminder_target` | reminder ask while both a recent task **and** event are active | `message` (asks task vs calendar) |
 | `clarify_domain` | ambiguous bare inventory ("what do I have?") | `message` |
@@ -1091,6 +1096,77 @@ fall back to printing `message`). A **write executed inline** returns
 
 `/collect` classifies the message's **domain before** tool routing so domains
 do not steal each other's turns. Priority (explicit cues win):
+
+**Destination-aware travel:** phrases like "I'm going to …", "headed to …",
+"take me to …" resolve via Places search first (`place_confirm` /
+`place_selection`). After confirmation the assistant may ask to attach the
+place to an upcoming calendar event that has no location
+(`event_location_confirm` / `event_selection`), then runs Epic E3
+`plan_travel`. Daily Brief does **not** infer destinations — it only reads the
+saved event `location`.
+
+#### Destination-aware travel (chat → brief)
+
+Orchestration lives in `backend/app/automation/destination_travel.py` and is
+wired from `/api/automation/collect`. It reuses Epic E3
+`travel_planner.plan_travel` (no duplicated Maps/weather logic).
+
+**Trigger phrases** (→ tool `travel_plan_trip`):
+
+| Examples | Notes |
+|---|---|
+| `I'm going to Kempegowda Airport` | Beats casual calendar "I'm going to …" create |
+| `headed to Infosys` / `travelling to Phoenix Mall` | Fuzzy Places search |
+| `take me to Gateway of India` / `leave for the office` | Same confirm path |
+
+**Multi-turn flow**
+
+1. Extract destination → Places text search (optional `locationBias` from the user's live coords).
+2. **High confidence** (single match, or one exact name match) → `place_confirm` ("Did you mean …?"). **Never** silently picks among multiple results → `place_selection` (numbered list).
+3. User confirms / picks a place.
+4. Upcoming events in the next ~36h **without** a `location`:
+   - one → `event_location_confirm`
+   - many → `event_selection` (`action: set_location`)
+   - none, or user declines → skip calendar write
+5. On event yes: `calendar_update_event` (or Outlook twin) with `confirmed=true` (no second Approve card).
+6. Run `plan_travel` → `reply: travel_plan` with `result` + `suggestions`.
+
+**`travel_plan` `result` shape** (same fields the Daily Brief `travel` card uses):
+
+```json
+{
+  "destination": "Kempegowda International Airport Bengaluru, KIAL Rd…",
+  "origin": "your current location",
+  "distance_km": 35.0,
+  "duration_text": "55 min",
+  "duration_seconds": 3300,
+  "traffic_aware": true,
+  "heavy_traffic": true,
+  "leave_by": "2026-07-22T18:05:00+05:30",
+  "arrive_by": "2026-07-22T20:00:00+05:30",
+  "weather": { "condition": "Light rain", "summary": "…" },
+  "summary": "Here's your trip to … I'd recommend leaving by 6:05 PM…",
+  "suggestions": [
+    "Leave by 6:05 PM to arrive comfortably.",
+    "Traffic is heavier than usual on this route right now.",
+    "Rain is likely along the way — leaving a little earlier is a good idea.",
+    "It's an airport — allow extra time for check-in and security."
+  ]
+}
+```
+
+Pass `state` back on every confirm turn (`pending_destination` under
+`state.calendar_context`). Cancel phrases (`cancel`, `never mind`) clear it.
+
+**How to test (manual)**
+
+1. Sign in at the app, open **Automation** chat; connect Google Calendar; allow location.
+2. `I'm going to Kempegowda Airport.` → expect `place_confirm` → **Yes**.
+3. If an upcoming event has no location → expect attach prompt → **Yes** (writes location) or **No — just plan travel**.
+4. Expect `travel_plan` message + suggestion chips.
+5. Refresh `GET /api/brief` — `travel` should be non-null when the next upcoming event now has a location; `suggestions` includes weather + travel tips.
+
+**Automated:** `pytest tests/test_destination_travel.py tests/test_travel_planner.py`.
 
 1. **Tasks** — `"add a new task"`, `"create task"`, `"make a task"` → always
    Tasks (`tasks_create_task` / Microsoft To Do twin). Never Contacts.
@@ -1126,7 +1202,8 @@ they are **not** reclassified as a new domain:
 present (also persisted server-side per `conversation_id`):
 `last_selected_event`, `last_updated_event`, `last_created_event`,
 `last_viewed_event`, `last_search_results`, `last_person`, `last_change`,
-`last_created_task`, `last_selected_task`.
+`last_created_task`, `last_selected_task`,
+`pending_destination` (destination-aware travel confirm / place pick / event attach).
 
 **Executed write — inline (calendar create/update/delete).** When the target
 service is connected, a fully-collected write runs inside `/collect` (no separate
@@ -2838,6 +2915,15 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief?date=202
   appears once the background sync has ingested it.
 - **Calendar** enrichment surfaces `attendees` / `meeting_link` / `priority` only
   when the underlying provider feed includes them; they are never fabricated.
+- **`travel` is null until an upcoming event has a location.** The brief never
+  invents a destination. Chat destination-aware travel (`place_confirm` →
+  optional `calendar_update_event`) is how a place gets onto the event; then
+  `_next_travel` plans leave-by / traffic and merges those tips into
+  `suggestions` (alongside weather lines such as rain / umbrella). See §7
+  *Destination-aware travel*.
+- **Leave-by without a named place in chat** (`when should I leave for my next
+  meeting?`) still uses `travel_plan_trip` and anchors to the next event that
+  already has a location — same planner as the brief.
 
 ---
 

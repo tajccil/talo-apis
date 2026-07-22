@@ -347,6 +347,12 @@ pre.json { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 
    readably instead of raw JSON. */
 .place-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .place-row { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; background: #f8f9fc; border: 1px solid var(--line); border-radius: 10px; flex-wrap: wrap; }
+.place-picker .place-pick {
+  width: 100%; text-align: left; cursor: pointer; font: inherit; color: inherit;
+  display: flex; flex-direction: column; gap: 2px; padding: 10px 12px;
+  background: #f8f9fc; border: 1px solid var(--line); border-radius: 10px;
+}
+.place-picker .place-pick:hover { background: #eef1f8; border-color: var(--brand); }
 .place-name { font-weight: 700; }
 .place-address { color: var(--muted); font-size: 13px; }
 .place-rating { margin-left: auto; font-weight: 700; color: var(--warn); }

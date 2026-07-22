@@ -151,6 +151,24 @@ class MapsConnector(GoogleConnector):
         if not query:
             raise IntegrationError("'query' is required.")
         max_results = min(int(params.get("max_results", 5) or 5), 10)
+        body: dict = {"textQuery": query, "maxResultCount": max_results}
+        # Optional "lat,lng" bias so fuzzy queries (Majestic, Infosys) rank
+        # nearby matches first when we know where the user is.
+        loc = (params.get("location") or "").strip()
+        if loc:
+            parts = loc.split(",")
+            if len(parts) == 2:
+                try:
+                    lat, lng = float(parts[0]), float(parts[1])
+                    radius_m = int(params.get("radius_m") or 50000)
+                    body["locationBias"] = {
+                        "circle": {
+                            "center": {"latitude": lat, "longitude": lng},
+                            "radius": float(max(1000, min(radius_m, 50000))),
+                        }
+                    }
+                except (TypeError, ValueError):
+                    pass
         resp = requests.post(
             PLACES_SEARCH_URL,
             headers={
@@ -158,7 +176,7 @@ class MapsConnector(GoogleConnector):
                 "X-Goog-Api-Key": self._api_key(),
                 "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.location,places.rating",
             },
-            json={"textQuery": query, "maxResultCount": max_results},
+            json=body,
             timeout=15,
         )
         resp.raise_for_status()
