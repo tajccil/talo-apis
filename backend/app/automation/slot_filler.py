@@ -283,6 +283,62 @@ def find_emails(text: str) -> list[str]:
     return _EMAIL_RE.findall(text or "")
 
 
+# Words that are never a person's name, even capitalised at a sentence start or
+# as a command verb — so proper-noun extraction skips them.
+_NON_NAME_WORDS = frozenset({
+    "i", "is", "are", "am", "was", "were", "the", "a", "an", "do", "does", "did",
+    "can", "could", "would", "will", "please", "find", "search", "show", "get",
+    "give", "tell", "let", "look", "update", "change", "edit", "set", "delete",
+    "remove", "drop", "add", "create", "invite", "include", "send", "who", "whose",
+    "what", "whats", "which", "there", "any", "with", "for", "of", "to", "in",
+    "into", "on", "at", "my", "your", "his", "her", "their", "me", "him", "them",
+    "contact", "contacts", "email", "emails", "e-mail", "mail", "number",
+    "numbers", "phone", "mobile", "cell", "details", "detail", "address",
+    "google", "microsoft", "outlook", "gmail", "up", "and", "or", "that", "this",
+    "it", "hey", "hi", "hello", "ok", "okay", "yes", "no",
+    "list", "lists", "lookup", "looking", "details", "detail", "have", "has",
+    "had", "got", "want", "wants", "need", "needs", "new", "save", "know", "see",
+    "view", "whom", "about", "all", "some", "many", "how", "here", "want",
+})
+_PHONE_RE = re.compile(r"\+?\d[\d\s\-().]{5,}\d")
+_PROPER_NOUN_RE = re.compile(r"\b[A-Z][A-Za-z'’.\-]+(?:\s+[A-Z][A-Za-z'’.\-]+){0,2}\b")
+
+
+def _strip_possessive(text: str) -> str:
+    return re.sub(r"[’']s$", "", (text or "").strip()).strip()
+
+
+def extract_person_query(message: str) -> str:
+    """The entity to search a person by, extracted from a full sentence — an
+    email, a phone number, or a proper-noun NAME — with conversational filler
+    ignored. "is there any contact with the Rizwan" -> "Rizwan", "find John's
+    contact" -> "John", "look up 98765 43210" -> "98765 43210". Never returns the
+    whole sentence; empty when no plausible entity is present. Shared by contact
+    search and (as a fallback) attendee resolution so entity extraction lives in
+    one place."""
+    text = (message or "").strip()
+    if not text:
+        return ""
+    emails = find_emails(text)
+    if emails:
+        return emails[0]
+    pm = _PHONE_RE.search(text)
+    if pm and sum(ch.isdigit() for ch in pm.group()) >= 6:
+        return pm.group().strip(" ,.!?")
+    # A capitalised proper-noun run (minus common non-name words) is the name.
+    for m in _PROPER_NOUN_RE.finditer(text):
+        words = [w for w in m.group().split()
+                 if _strip_possessive(w).lower().strip(".") not in _NON_NAME_WORDS]
+        if words:
+            return _strip_possessive(" ".join(words))
+    # Fallback (all-lowercase input): drop filler, keep the residual name tokens.
+    kept = [_strip_possessive(t.strip(".,!?"))
+            for t in re.split(r"\s+", text)
+            if _strip_possessive(t.strip(".,!?")).lower() not in _NON_NAME_WORDS
+            and t.strip(".,!?")]
+    return " ".join(w for w in kept if w).strip(" ,.!?")
+
+
 # A whole-string check: is this value ITSELF a single email address? Unlike
 # ``find_emails`` (which scans for substrings), this anchors both ends so a bare
 # name like "harish" or "Taj Shaik" returns False. Used to gate attendee values

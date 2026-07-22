@@ -62,6 +62,13 @@ class OutlookContactsConnector(MicrosoftConnector):
          "description": "Create an Outlook contact. Requires explicit approval.",
          "params": {"given_name": "string", "surname": "string",
                     "email": "string", "mobile_phone": "string"}},
+        {"name": "update_contact", "mode": WRITE,
+         "description": "Update an Outlook contact's name/email/phone. Requires approval.",
+         "params": {"contact_id": "string", "given_name": "string", "surname": "string",
+                    "email": "string", "mobile_phone": "string"}},
+        {"name": "delete_contact", "mode": WRITE,
+         "description": "Delete an Outlook contact. Requires approval.",
+         "params": {"contact_id": "string"}},
     ]
 
     # Background knowledge sync. Contacts are the AUTHORITATIVE seed for the
@@ -145,3 +152,44 @@ class OutlookContactsConnector(MicrosoftConnector):
         result = _normalize(created)
         result["_audit"] = {"status": "created", "contact_id": result["id"]}
         return result
+
+    def preview_update_contact(self, params: dict) -> dict:
+        if not params.get("contact_id"):
+            raise IntegrationError("'contact_id' is required.")
+        return {"summary": "Update Outlook contact",
+                **{k: params.get(k) for k in ("contact_id", "given_name", "surname", "email", "mobile_phone")},
+                "warning": "Approving this will change a real contact in your Outlook address book."}
+
+    def execute_update_contact(self, params: dict) -> dict:
+        contact_id = params.get("contact_id")
+        if not contact_id:
+            raise IntegrationError("'contact_id' is required.")
+        body: dict = {}
+        if params.get("given_name") is not None:
+            body["givenName"] = params.get("given_name") or ""
+        if params.get("surname") is not None:
+            body["surname"] = params.get("surname") or ""
+        if params.get("email"):
+            body["emailAddresses"] = [{"address": params["email"]}]
+        if params.get("mobile_phone"):
+            body["mobilePhone"] = params["mobile_phone"]
+        if not body:
+            raise IntegrationError("Nothing to update.")
+        updated = self._graph().patch(f"/me/contacts/{contact_id}", json=body)
+        result = _normalize(updated)
+        result["_audit"] = {"status": "updated", "contact_id": contact_id}
+        return result
+
+    def preview_delete_contact(self, params: dict) -> dict:
+        if not params.get("contact_id"):
+            raise IntegrationError("'contact_id' is required.")
+        return {"summary": "Delete Outlook contact", "contact_id": params["contact_id"],
+                "warning": "Approving permanently deletes this contact."}
+
+    def execute_delete_contact(self, params: dict) -> dict:
+        contact_id = params.get("contact_id")
+        if not contact_id:
+            raise IntegrationError("'contact_id' is required.")
+        self._graph().delete(f"/me/contacts/{contact_id}")
+        return {"status": "deleted", "contact_id": contact_id,
+                "_audit": {"status": "deleted", "contact_id": contact_id}}

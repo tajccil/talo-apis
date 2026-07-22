@@ -25,6 +25,7 @@ from app.automation import (
     conflict_check,
     conversation_context,
     daily_overview,
+    domain_router,
     email_flow,
     event_resolution,
     execution_policy,
@@ -670,6 +671,49 @@ def _demote_meet(tool: str | None, message: str) -> str | None:
     return tool
 
 
+# Verbs that mark a contact WRITE within the Contacts domain.
+_CONTACT_DELETE_RE = re.compile(r"\b(delete|remove|drop|erase|forget)\b", re.I)
+_CONTACT_UPDATE_RE = re.compile(r"\b(update|change|edit|modify|correct|fix|set|rename)\b", re.I)
+_CONTACT_CREATE_RE = re.compile(r"\b(create|save|new)\b", re.I)
+_CONTACT_FIELD_RE = re.compile(r"\b(number|phone|mobile|cell|e-?mail|address)\b", re.I)
+
+
+def _route_contact_tool(message: str) -> str:
+    """The exact Contacts tool for a message the domain router flagged as
+    Contacts: delete / update / create / search / list. Never routes outside the
+    Contacts domain (the point of the domain-priority router)."""
+    low = message or ""
+    if _CONTACT_DELETE_RE.search(low):
+        return "contacts_delete_contact"
+    if _CONTACT_UPDATE_RE.search(low) or (re.search(r"\badd\b", low) and _CONTACT_FIELD_RE.search(low)):
+        return "contacts_update_contact"
+    if _CONTACT_CREATE_RE.search(low) or (
+        re.search(r"\badd\b", low) and domain_router._CONTACT_NOUN_RE.search(low)
+    ):
+        return "contacts_create_contact"
+    # A named target -> search that person; otherwise list the whole book.
+    return "contacts_search_contacts" if slot_filler.extract_person_query(message) else "contacts_list_contacts"
+
+
+def _route_email_tool(message: str) -> str:
+    """The exact Email tool for a message the domain router flagged as Email.
+    Reuses the (well-tested) keyword rules in ``intent_router`` for send vs
+    unread vs search so email tool selection is unchanged; only the DOMAIN
+    decision (email beats calendar) is new."""
+    routed = intent_router.route(message, limit=5)
+    for s in routed.get("suggestions", []):
+        tool = s.get("tool")
+        if tool and (tool.startswith("gmail_") or tool.startswith("outlook_mail_")):
+            if tool in ("gmail_list_unread", "outlook_mail_list_unread") \
+                    and gmail_query.has_filters_beyond_unread(message):
+                return "gmail_search_messages" if tool == "gmail_list_unread" else "outlook_mail_search_messages"
+            return tool
+    # Mail-as-verb ("email Bob …") with no keyword-rule hit is a send.
+    if domain_router._LEADING_MAIL_VERB_RE.match(low := (message or "")) and low:
+        return "gmail_send_message"
+    return "gmail_search_messages"
+
+
 def _detect_tool(config, message: str, history: str | None = None,
                   now: datetime | None = None, skip_knowledge: bool = False) -> str | None:
     """Pick the tool (or intent) for a brand-new request.
@@ -718,17 +762,20 @@ def _detect_tool(config, message: str, history: str | None = None,
     if reasoning.classify_inquiry(config, message, history=history) == "connection":
         return "connection_status"
 
+    # Domain priority: a message that clearly belongs to Contacts or Email is
+    # routed within that domain BEFORE the calendar classifier gets a chance —
+    # so "delete the Rizwan contact" is a contacts delete (not a calendar
+    # cancel) and "email Bob …" is mail (not a reminder). Everything else
+    # (calendar/tasks/other) falls through to the existing pipeline unchanged.
+    domain = domain_router.classify(message)
+    if domain == domain_router.CONTACTS:
+        return _route_contact_tool(message)
+    if domain == domain_router.EMAIL:
+        return _route_email_tool(message)
+
     cal_tool = calendar_flow.classify_calendar_intent(message)
     if cal_tool:
         return _demote_meet(cal_tool, message)
-
-    # A contact lookup that doesn't literally say "contact" — "what's Rizwan's
-    # number", "email of John", "look up 98765…" — still resolves against the
-    # address book. Checked after the calendar classifier so it never steals a
-    # calendar/email request. ("contact"-worded lookups are routed by the keyword
-    # router below.)
-    if _is_contact_lookup(message):
-        return "contacts_search_contacts"
 
     routed = intent_router.route(message)
     tool = routed["suggestions"][0]["tool"] if routed.get("suggestions") else None
@@ -1932,7 +1979,7 @@ def _gather_contacts(user) -> list[dict] | None:
         return None
     seen: set[str] = set()
     rows: list[dict] = []
-    for _svc, tool_name in connected:
+    for svc, tool_name in connected:
         try:
             result = tool_registry.run_read(user, tool_name, {"max_results": 50})
         except Exception:  # noqa: BLE001 -- one dead provider must not sink the answer
@@ -1953,6 +2000,11 @@ def _gather_contacts(user) -> list[dict] | None:
                 "email": primary,
                 "emails": emails,
                 "phone": c.get("phone") or c.get("mobile_phone") or None,
+                # Provenance for a follow-up WRITE (update/delete): which
+                # connector holds this contact and its id there.
+                "service": svc,
+                "resource_name": c.get("resource_name"),  # Google People id
+                "contact_id": c.get("id"),                # Outlook contact id
             })
     return rows
 
@@ -2009,34 +2061,13 @@ def _is_contact_lookup(message: str) -> bool:
     return bool(_CONTACT_LOOKUP_RE.search(message or ""))
 
 
-# Filler stripped from a contact SEARCH message to leave just the query term(s).
-_CONTACT_SEARCH_FILLER = frozenset({
-    "find", "search", "look", "up", "lookup", "get", "show", "give", "tell",
-    "me", "contact", "contacts", "for", "who", "whose", "is", "the", "a", "an",
-    "of", "details", "detail", "number", "phone", "mobile", "email", "address",
-    "do", "does", "have", "what", "whats", "s", "please",
-})
-
-
 def _contact_search_query(message: str) -> str:
-    """The term to search contacts by, from a message like "find John's contact"
-    -> "John", "look up 9876543210" -> "9876543210", "who is nidhi@x.com" ->
-    "nidhi@x.com". Empty when the message names no target (falls back to the
-    normal "whose contact?" slot-fill)."""
-    text = (message or "").strip()
-    emails = slot_filler.find_emails(text)
-    if emails:
-        return emails[0]
-    # A mostly-numeric message is a phone-number search — keep the digits.
-    if sum(ch.isdigit() for ch in text) >= 4 and not re.search(r"[A-Za-z]{3,}", text):
-        return text.strip()
-    tokens = [t.strip(".,!?") for t in re.split(r"\s+", text) if t]
-    kept = []
-    for t in tokens:
-        base = t[:-2] if t.lower().endswith("'s") else t
-        if base.lower() not in _CONTACT_SEARCH_FILLER:
-            kept.append(base)
-    return " ".join(kept).strip(" ,.!?")
+    """The entity to search contacts by (name / email / phone), extracted from a
+    full sentence via the shared :func:`slot_filler.extract_person_query` — so
+    "is there any contact with the Rizwan" searches "Rizwan", never the whole
+    sentence. Empty when the message names no target (falls back to the normal
+    "whose contact?" slot-fill)."""
+    return slot_filler.extract_person_query(message)
 
 
 def _contact_match_rank(c: dict, ql: str, qphone: str, phoneish: bool) -> int | None:
@@ -2108,6 +2139,115 @@ def _contacts_search_answer(user, query: str, referenced, on_chunk):
             "referenced_attachment": referenced}
 
 
+def _resolve_contacts(rows: list[dict], target: str) -> list[dict]:
+    """Contacts matching a target name/email (ranked, exact-first) — used to
+    resolve which contact a write acts on."""
+    tl = (target or "").strip().casefold()
+    tphone = _normalize_phone(target)
+    phoneish = len(tphone) >= 6 and not re.search(r"[A-Za-z]{3,}", target or "")
+    scored = []
+    for c in rows:
+        rank = _contact_match_rank(c, tl, tphone, phoneish)
+        if rank is not None:
+            scored.append((rank, (c["name"] or c["email"]).lower(), c))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [c for _, _, c in scored]
+
+
+def _parse_contact_update(message: str) -> dict:
+    """The field(s) to change on a contact update: {"email"|"mobile_phone"|
+    "given_name"/"surname": value}. Only what the message actually specifies."""
+    changes: dict = {}
+    emails = slot_filler.find_emails(message)
+    if emails:
+        changes["email"] = emails[0]
+    if re.search(r"\b(number|phone|mobile|cell)\b", message, re.I):
+        m = re.search(r"\bto\s+(\+?\d[\d\s\-().]{4,}\d)", message)
+        phone = (m.group(1) if m else None)
+        if not phone:
+            pm = re.search(r"\+?\d[\d\s\-().]{4,}\d", message)
+            phone = pm.group() if pm else None
+        if phone:
+            changes["mobile_phone"] = phone.strip()
+    nm = re.search(r"\b(?:name\s+to|rename\s+(?:to\s+)?)\s*([A-Za-z][\w'’.\-]*(?:\s+[A-Za-z][\w'’.\-]*){0,2})",
+                   message, re.I)
+    if nm:
+        parts = nm.group(1).split()
+        changes["given_name"] = parts[0]
+        if len(parts) > 1:
+            changes["surname"] = " ".join(parts[1:])
+    return changes
+
+
+def _execute_contact_write(user, contact: dict, action: str, changes: dict) -> dict:
+    """Run an update/delete against the connector that holds ``contact``."""
+    if contact.get("service") == "outlook_contacts":
+        tool = f"outlook_contacts_{action}_contact"
+        payload = {"contact_id": contact.get("contact_id")}
+    else:
+        tool = f"contacts_{action}_contact"
+        payload = {"resource_name": contact.get("resource_name")}
+    payload.update(changes or {})
+    return execution_policy.run(user, tool, payload, confirmed=True)
+
+
+def _contact_write_answer(user, message: str, tool: str, referenced, on_chunk):
+    """Resolve the target contact by name and update/delete it. Reuses the same
+    real-contacts source as the list/search flows, so email senders/attendees are
+    never touched. Returns ``None`` when no contacts service is connected."""
+    rows = _gather_contacts(user)
+    if rows is None:
+        return None
+    is_delete = tool.endswith("delete_contact")
+    changes = {} if is_delete else _parse_contact_update(message)
+    # The target contact is named in the message MINUS the new value ("... to X"):
+    # so "update Rizwan's mobile to 98765" resolves "Rizwan", not the number.
+    target_text = re.sub(r"\bto\s+.+$", "", message, flags=re.I) if not is_delete else message
+    target = slot_filler.extract_person_query(target_text) or slot_filler.extract_person_query(message)
+
+    def _reply(msg):
+        _stream_words(msg, on_chunk)
+        return {"matched": False, "reply": "contacts_write", "message": msg,
+                "referenced_attachment": referenced}
+
+    if not target:
+        # Phase 1: the contact must be named in the message (remembered-contact
+        # follow-up — "update the email" after selecting a contact — is Phase 2).
+        return _reply("Which contact should I " + ("delete" if is_delete else "update")
+                      + "? Tell me their name.")
+    matches = _resolve_contacts(rows, target)
+    if not matches:
+        return _reply(f'I couldn\'t find a contact named "{target}".')
+    if len(matches) > 1:
+        listed = "\n".join(_contact_block(c) for c in matches)
+        return _reply(f'I found a few contacts matching "{target}":\n\n{listed}\n\n'
+                      "Which one? Tell me their full name or email.")
+    c = matches[0]
+    if is_delete:
+        try:
+            _execute_contact_write(user, c, "delete", {})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("collect: contact delete failed: %s", exc)
+            return _reply(f"I couldn't delete {c['name']} just now — please try again.")
+        return _reply(f"Done — I've deleted {c['name']} ({c['email']}) from your contacts.")
+    if not changes:
+        return _reply(f"What should I change for {c['name']} — their email or phone number, and to what?")
+    try:
+        _execute_contact_write(user, c, "update", changes)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("collect: contact update failed: %s", exc)
+        return _reply(f"I couldn't update {c['name']} just now — please try again.")
+    parts = []
+    if changes.get("email"):
+        parts.append(f"email to {changes['email']}")
+    if changes.get("mobile_phone"):
+        parts.append(f"mobile to {changes['mobile_phone']}")
+    if changes.get("given_name"):
+        parts.append("name to " + " ".join(x for x in (changes.get("given_name"), changes.get("surname")) if x))
+    what = ", ".join(parts) if parts else "details"
+    return _reply(f"Done — I've updated {c['name']}'s {what}.")
+
+
 def _route_detected_tool(user, config, message: str, tool: str | None, conversation_id,
                           calendar_context: dict, carried_schema, carried_collected: dict,
                           carried_asked: list, history_text: str | None, now: datetime,
@@ -2172,6 +2312,13 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
             env = _contacts_search_answer(user, query, referenced, on_chunk)
             if env is not None:
                 return env
+    # Contact update/delete: resolve the named contact against the real address
+    # book, then update the field / delete it (both providers). Falls back to the
+    # connect prompt when no contacts service is connected.
+    if tool in ("contacts_update_contact", "contacts_delete_contact"):
+        env = _contact_write_answer(user, message, tool, referenced, on_chunk)
+        if env is not None:
+            return env
     if tool == "status_check":
         answer = status_verification.verify_last_event(user, calendar_context, message)
         return {"matched": False, "reply": "status_check", "message": answer,
