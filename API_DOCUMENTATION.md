@@ -3,6 +3,10 @@
 A complete reference for every REST endpoint, written for a frontend developer
 connecting a React (or any JS/TS) app to this Flask backend.
 
+> **Branch:** `4-epic-e3-daily-brief-home-and-personalization` (includes Epic E3
+> Daily Brief plus the Epic E0 chat pipeline merged as source of truth for
+> `/api/automation/collect`).
+>
 > **Testing this API by hand?** See
 > [`docs/SWAGGER_TESTING_GUIDE.md`](docs/SWAGGER_TESTING_GUIDE.md) — how to open
 > the interactive Swagger UI, get a bearer token, and exercise any endpoint
@@ -1073,8 +1077,56 @@ fall back to printing `message`). A **write executed inline** returns
 | `event_details` | "show me the event details / see the timings" | `message` (Title/Date/Start/End/Guests/Location/Meet) |
 | `calendar_read` | "who am I meeting today? / do I have meetings today?" | `message` (the day's events + who + when) |
 | `contacts_list` | "show/list my contacts" | `message`, `result.contacts`, `result.display:"contact_list"` |
+| `contacts_search` | "what's Rizwan's number / email?" (people lookup) | `message`, `result.contacts` (when present) |
+| `contacts_write` | contact create/update/delete prose outcome | `message`, `state` |
+| `contact_selection` | "which Rizwan?" — pick among contact candidates | `message` (numbered list), `state` |
+| `task_reminder` | bare "set reminder for 5pm" bound to the recent **task** | `message`, `executed`/`summary` when the due update ran |
+| `clarify_reminder_target` | reminder ask while both a recent task **and** event are active | `message` (asks task vs calendar) |
+| `clarify_domain` | ambiguous bare inventory ("what do I have?") | `message` |
 | `email_result` | a vague mail query ("anything new?") | `message`, `result.messages`, `result.display:"mail_list"` |
 | `clarify_provider` | both Google + Microsoft connected, a write needs one chosen | `message`, `state` |
+| `workflow_cancelled` / `conflict_cancelled` / `delete_scope_cancelled` | user cancelled mid-flow ("cancel", "never mind") | `message` — pending state is cleared; the reply is **not** re-routed as a delete tool |
+
+### Domain routing, tasks, contacts & pending intent (this branch)
+
+`/collect` classifies the message's **domain before** tool routing so domains
+do not steal each other's turns. Priority (explicit cues win):
+
+1. **Tasks** — `"add a new task"`, `"create task"`, `"make a task"` → always
+   Tasks (`tasks_create_task` / Microsoft To Do twin). Never Contacts.
+2. **Contacts** — contact / address-book / `"<name>'s number|email"`.
+3. **Email** — send/compose, inbox, unread, bare `"mails"`.
+4. **Calendar / other** — existing calendar, overview, knowledge, keyword, LLM paths.
+
+**Task reminders (not a new calendar event by default).** After a task is created,
+`state.calendar_context` (and server-side conversation memory when
+`conversation_id` is set) remembers `last_created_task` / `last_selected_task`.
+Bare reminder phrasing then binds to that task:
+
+| User says (after creating a task) | Behaviour |
+|---|---|
+| `"set reminder for 5pm"`, `"remind me at 5"`, `"set remainder for 5pm"` | Updates the **task due** (`task_reminder`); does **not** create a calendar event |
+| `"remind me to call mom at 5"` (new subject) | Still a calendar `create_reminder` |
+| Reminder while **both** a recent task and a referenced event are active | `clarify_reminder_target` — ask which one |
+
+**Contact create.** Name is the only hard requirement. Phone and email are
+optional (Google Contacts allows name-only / phone-only). Suggestions such as
+"Add without email" are only offered when the backend can execute them.
+
+**Pending intent / confirm replies.** While a workflow is mid-collection or a
+confirm is pending, generic affirmations resolve against that pending action —
+they are **not** reclassified as a new domain:
+
+- `"yes"`, `"okay"`, `"sure"`, `"do it"`, `"add it"`, `"continue"`, `"go ahead"`
+- A mid-flow `"cancel"` / `"never mind"` tears the pending workflow down
+  centrally (`workflow_cancelled` / related) instead of being read as
+  `"cancel <an event>"`.
+
+**`state.calendar_context` memory keys** the client should round-trip when
+present (also persisted server-side per `conversation_id`):
+`last_selected_event`, `last_updated_event`, `last_created_event`,
+`last_viewed_event`, `last_search_results`, `last_person`, `last_change`,
+`last_created_task`, `last_selected_task`.
 
 **Executed write — inline (calendar create/update/delete).** When the target
 service is connected, a fully-collected write runs inside `/collect` (no separate
@@ -2375,7 +2427,7 @@ workflows. The frontend can also discover this list dynamically via
 | `tasks_delete_task` | **write** | Delete a task |
 | `contacts_list_contacts` | read | List contacts |
 | `contacts_search_contacts` | read | Search contacts |
-| `contacts_create_contact` | **write** | Create a contact |
+| `contacts_create_contact` | **write** | Create a contact (name required; phone/email optional) |
 | `contacts_update_contact` | **write** | Update a contact |
 | `contacts_delete_contact` | **write** | Delete a contact |
 | `meet_create_meeting` | **write** | Create a Calendar event with Meet link |
@@ -2718,6 +2770,11 @@ no connected calendars → `{"events":[],"count":0}`.
 ---
 
 ## 17. Daily Brief (Epic E3)
+
+> **Branch note.** On `4-epic-e3-daily-brief-home-and-personalization` this
+> section documents the Daily Brief APIs. Chat orchestration (`/collect`) on the
+> same branch matches **Epic E0** (`1-epic-e0-chat-assistant-core`) — see §7 for
+> domain routing, task reminders, contacts, and pending-intent behaviour.
 
 ### Daily Brief (US-E3-API-1/-2/-3)
 
