@@ -3,10 +3,11 @@
 Verification is by password re-confirmation (``{"password": "..."}``), so the
 fixtures below create a user *with* a password set (the shared ``make_user``
 fixture makes OAuth-only users). Two collections named by the acceptance
-criteria — ``Suggestion`` (US-E4-API-1) and ``ActivityLog`` (US-E5-API-1) — do
-not exist yet, so their dedicated tests skip honestly via ``importorskip``;
-``test_erasure_skips_missing_models`` is the real proof that their absence never
-breaks the endpoint.
+criteria — ``Suggestion`` (US-E4-API-1) and ``ActivityLog`` (US-E5-API-1) — are
+now implemented and erased; their tests still guard the import defensively via
+``importorskip`` (a no-op now the models exist), and
+``test_erasure_skips_missing_models`` remains the proof that a *genuinely* absent
+optional collection never breaks the endpoint.
 """
 from __future__ import annotations
 
@@ -93,6 +94,57 @@ def test_erasure_rejects_non_string_password(client, user, auth_headers):
     assert Profile.objects(user_id=str(user.id)).count() == 1
 
 
+def test_erasure_oauth_only_requires_matching_email(client, make_user, auth_headers):
+    """OAuth-only account (no password): a wrong/missing confirm_email -> 403,
+    nothing deleted. Right-to-erasure must not be blocked for OAuth users, but the
+    typed-email re-confirmation still guards the irreversible delete."""
+    oauth_user = make_user(email="oauth@example.com")  # make_user sets no password
+    assert oauth_user.password_hash is None
+    headers = auth_headers(oauth_user)
+    _seed_household(client, headers)
+
+    # Missing confirmation.
+    r = client.delete("/api/profile/erasure", json={}, headers=headers)
+    assert r.status_code == 403
+    assert r.get_json() == {"error": "Email confirmation failed."}
+    # Wrong email.
+    r = client.delete(
+        "/api/profile/erasure", json={"confirm_email": "someone-else@example.com"}, headers=headers
+    )
+    assert r.status_code == 403
+    assert Profile.objects(user_id=str(oauth_user.id)).count() == 1
+    assert FamilyMember.objects(user_id=str(oauth_user.id)).count() == 2
+
+
+def test_erasure_oauth_only_succeeds_with_matching_email(client, make_user, auth_headers):
+    """OAuth-only account erases when confirm_email matches (case-insensitively)."""
+    oauth_user = make_user(email="Oauth@Example.com")
+    headers = auth_headers(oauth_user)
+    _seed_household(client, headers)
+
+    r = client.delete(
+        "/api/profile/erasure", json={"confirm_email": "oauth@example.com"}, headers=headers
+    )
+    assert r.status_code == 200
+    assert r.get_json()["success"] is True
+    assert Profile.objects(user_id=str(oauth_user.id)).count() == 0
+    assert FamilyMember.objects(user_id=str(oauth_user.id)).count() == 0
+
+
+def test_erasure_password_account_ignores_email_confirmation(client, user, auth_headers):
+    """A password account must still supply its password — a typed email is not a
+    substitute (the password branch is authoritative when password_hash is set)."""
+    headers = auth_headers(user)
+    _seed_household(client, headers)
+
+    r = client.delete(
+        "/api/profile/erasure", json={"confirm_email": "parent@example.com"}, headers=headers
+    )
+    assert r.status_code == 403
+    assert r.get_json() == {"error": "Password verification failed."}
+    assert Profile.objects(user_id=str(user.id)).count() == 1
+
+
 def test_erasure_deletes_profile(client, user, auth_headers):
     headers = auth_headers(user)
     _seed_household(client, headers)
@@ -116,9 +168,10 @@ def test_erasure_deletes_family_members(client, user, auth_headers):
 
 
 def test_erasure_deletes_suggestions(client, user, auth_headers):
-    """Suggestion (US-E4-API-1) is not implemented yet — skip until it lands.
+    """Suggestion (US-E4-API-1) is erased with the rest of the cascade.
 
-    ``test_erasure_skips_missing_models`` proves its absence is handled.
+    ``importorskip`` is a defensive no-op now the model exists;
+    ``test_erasure_skips_missing_models`` proves a genuinely absent model is handled.
     """
     Suggestion = pytest.importorskip("app.models.suggestion").Suggestion
     headers = auth_headers(user)
@@ -131,7 +184,8 @@ def test_erasure_deletes_suggestions(client, user, auth_headers):
 
 
 def test_erasure_deletes_activity_log(client, user, auth_headers):
-    """ActivityLog (US-E5-API-1) is not implemented yet — skip until it lands."""
+    """ActivityLog (US-E5-API-1) is erased with the rest of the cascade
+    (``importorskip`` is a defensive no-op now the model exists)."""
     ActivityLog = pytest.importorskip("app.models.activity_log").ActivityLog
     headers = auth_headers(user)
     _seed_household(client, headers)

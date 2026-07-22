@@ -166,7 +166,9 @@ def upload_attachment():
         status=ATTACHMENT_QUEUED,
     )
     attachment.save()
-    # TODO(US-E8-API-1): trigger term-date extraction for this attachment.
+    # Term-date extraction (US-E8-API-1) is triggered explicitly by the client via
+    # POST /api/term-dates/extract with this attachment's id — the upload handler
+    # deliberately does not auto-extract (see app/api/term_dates.py).
 
     return jsonify(attachment.to_public_dict()), 200
 

@@ -47,6 +47,15 @@ class Conversation(Document):
     # answered against this instead of dead-ending. See
     # collect_service._remember_pending_confirm / _recall_pending_confirm.
     pending_confirm = DictField()
+    # The calendar conversation memory (``last_created_event`` / ``last_updated_event``
+    # / ``last_viewed_event`` / ``last_search_results``, see event_resolution.py)
+    # so a follow-up ("add Jagan", "move it to 5pm") resolves to the event just
+    # created even after the terminal, ``matched: true`` executed-write turn — which
+    # the frontend does NOT round-trip ``state`` forward from. Stored server-side for
+    # the same reason as ``email_context``/``pending_action`` above; the client-carried
+    # ``state.calendar_context`` still takes precedence when present (it's freshest).
+    # See collect_service._recall_calendar_context / _remember_calendar_context.
+    calendar_context = DictField()
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 

@@ -36,6 +36,7 @@ connecting a React (or any JS/TS) app to this Flask backend.
 22. [Profile API](#22-profile-api)
 23. [Family Members API](#23-family-members-api)
 24. [Account Erasure API](#24-account-erasure-api)
+27. [Voice APIs (Epic E6)](#27-voice-apis-epic-e6)
 
 > **Every endpoint requires an authenticated session unless explicitly marked
 > "Auth required: No".** The only unauthenticated endpoints are the sign-in
@@ -328,7 +329,7 @@ SPA) are returned — they share the same session JWT.
 ```json
 {
   "email": "parent@example.com",
-  "password": "at-least-8-characters",
+  "password": "at-least-12-characters",
   "display_name": "Alex"
 }
 ```
@@ -879,16 +880,32 @@ POST /api/automation/collect  { message, state: null }
     │           ▼
     │   POST /api/automation/collect  { message: "1 hour", state: <prev state> }
     │
-    └── complete: true  →  Show preview panel
-            payload: { title, start, end, timezone }
-            mode: "write"  →  Show "Approve and Run" button
-                │
-                ▼
-        POST /api/automation/approve  { tool, params: payload }
-                │
-                ▼
-            result: { status: "created", event_id: "...", html_link: "..." }
+    └── complete: true
+            │
+            ├── WRITE + service connected  →  executed inline THIS turn
+            │       executed: true, reply: "executed"
+            │       summary: "Updated successfully. Changes made: …"  (render this)
+            │       success: { title, date, start, end, guests, meet_link }
+            │
+            └── otherwise (not connected / provider ambiguous)  →  preview panel
+                    payload: { title, start, end, timezone }
+                    mode: "write"  →  Show "Approve and Run" button
+                        │
+                        ▼
+                POST /api/automation/approve  { tool, params: payload }
+                        │
+                        ▼
+                    result: { status: "created", event_id: "...", html_link: "..." }
 ```
+
+> **Inline execution:** when the required service is already connected, a
+> fully-collected write is executed inside `/collect` and returned as
+> `executed: true` with a `summary` — the client renders the summary rather than
+> holding a separate approve step. The `/approve` + preview path below still
+> exists for the not-connected / provider-ambiguous cases. See
+> [Reply kinds & conversational behaviours](#reply-kinds--conversational-calendarcontact-behaviours)
+> for the follow-up-update, change-summary, read-only, and contact-resolution
+> rules added to this flow.
 
 ---
 
@@ -1016,7 +1033,8 @@ interface Question {
 
 interface CollectResponse {
   matched: boolean;
-  message?: string;       // shown to user when matched: false
+  reply?: string;         // reply KIND for a prose (matched:false) turn — see "Reply kinds" below
+  message?: string;       // user-facing text (matched:false replies, and executed action summaries)
   intent?: string;        // e.g. "create_calendar_event"
   action?: string;        // same as intent
   tool?: string;          // e.g. "calendar_create_event"
@@ -1025,12 +1043,93 @@ interface CollectResponse {
   collected?: Record<string, unknown>;  // fields collected so far
   connected?: boolean;    // is the required Google service connected?
   complete?: boolean;     // true = ready to approve/execute
+  executed?: boolean;     // true when a connected WRITE ran inline this turn (no /approve needed)
+  summary?: string;       // natural-language "what I did"; updates/deletes carry a full change summary
+  success?: Record<string, unknown>; // structured success card (title/date/start/end/guests/meet_link/…)
+  result?: Record<string, unknown>;   // raw connector result, or a read result ({events|messages|contacts})
   missing_fields?: string[];
   questions?: Question[];
   payload?: Record<string, unknown>;   // final params to pass to approve/execute
-  state?: unknown;        // opaque — pass back unchanged on next turn
+  suggestions?: string[];              // follow-up chips (present when conversation_id is passed)
+  referenced_attachment?: unknown;     // attachment resolved from a phrase like "the PDF I uploaded", else null
+  state?: unknown;        // opaque — pass back unchanged on next turn (carries calendar_context event memory)
 }
 ```
+
+### Reply kinds & conversational calendar/contact behaviours
+
+For a **prose** turn (`matched: false`) the `reply` field names the kind so the
+client can render it (all carry a ready-to-show `message`; unknown kinds should
+fall back to printing `message`). A **write executed inline** returns
+`matched: true, executed: true` with a `summary` (and a `success` card) instead.
+
+| `reply` | When | Extra fields |
+|---|---|---|
+| `executed` | a connected write ran this turn (create/update/delete) | `executed:true`, `summary`, `success`, `result`, `state` |
+| `attendee_confirm` | a name resolved to candidate(s) needing confirmation/pick | `message` (numbered list), `state` |
+| `attendee_email` | a name matched no contact — asks for the address | `message`, `state` |
+| `attendee_not_on_event` | "remove X" where X isn't on the event | `message` |
+| `event_changes` | "what did you change / what are the updated timings?" | `message` (the before→after diff) |
+| `event_details` | "show me the event details / see the timings" | `message` (Title/Date/Start/End/Guests/Location/Meet) |
+| `calendar_read` | "who am I meeting today? / do I have meetings today?" | `message` (the day's events + who + when) |
+| `contacts_list` | "show/list my contacts" | `message`, `result.contacts`, `result.display:"contact_list"` |
+| `email_result` | a vague mail query ("anything new?") | `message`, `result.messages`, `result.display:"mail_list"` |
+| `clarify_provider` | both Google + Microsoft connected, a write needs one chosen | `message`, `state` |
+
+**Executed write — inline (calendar create/update/delete).** When the target
+service is connected, a fully-collected write runs inside `/collect` (no separate
+`/approve` round-trip) and returns:
+
+```json
+{
+  "matched": true,
+  "executed": true,
+  "reply": "executed",
+  "tool": "calendar_update_event",
+  "summary": "Updated successfully.\n\nChanges made:\n• Time: 6:45 PM–7:00 PM → 8:00 PM–9:00 PM\n• Added attendee: Rizwan <rizwan@example.com>\n\nCurrent event:\nTitle: Project Sync\nDate: 23 July\nStart: 8:00 PM\nEnd: 9:00 PM\nGuests:\n• Rizwan <rizwan@example.com>",
+  "success": { "kind": "calendar_event_updated", "title": "Project Sync", "date": "23 July", "start": "8:00 PM", "end": "9:00 PM", "guests": ["rizwan@example.com"], "meet_link": null },
+  "result": { "status": "updated", "event_id": "abc123", "attendees": ["rizwan@example.com"] },
+  "state": { "calendar_context": { "last_updated_event": {}, "last_change": {} } }
+}
+```
+
+- **Update replies now carry a before→after change summary** (only fields that
+  actually changed) plus the current event, sourced from the connector result and
+  formatted from the event's real timezone-aware datetime (so 6:45 PM never shows
+  as 6:45 AM). A **delete** returns `"Event deleted successfully."` + the deleted
+  event's details. Render `summary` as the assistant's message.
+
+**Follow-up modifications keep the same event (never a new create).** After an
+event is created/updated, its context is remembered in `state.calendar_context`
+(and persisted server-side per `conversation_id`, so it survives even if the
+client drops `state`). Bare follow-ups then resolve to an **update** of that
+event, not a new one:
+
+- `"add Jagan"` / `"invite Shruthi"` / `"add rizwan in that"` → adds an attendee
+  (only the extracted **name** is searched — filler like "in that", "to the
+  meeting" is stripped).
+- `"remove Nidhi"` / `"remove nidhi from the meeting"` → removes that attendee.
+- `"move it to 5pm"` / `"change it to tomorrow"` → reschedules it.
+- `"cancel the meeting"` → cancels it.
+
+Send these as ordinary `/collect` messages (with `conversation_id`); no special
+flags. A genuinely new request ("schedule **a** meeting …") still creates.
+
+**Read-only event questions never modify.** `"what did you change?"`,
+`"what are the updated timings?"`, `"show me the event details"`, `"can you show
+me what you updated"` are answered from the remembered event / change snapshot
+(`event_changes` / `event_details`) and **never** invoke `calendar_update_event`.
+
+**Attendee/contact resolution.** A name is resolved across sources in confidence
+order — Google Contacts (exact before partial) → Microsoft Contacts → synced
+directory (saved contacts, then previous calendar attendees, then email
+correspondents) — with automated/no-reply/mailer-daemon/notification addresses
+filtered out and spelling variants matched fuzzily (Shruthi/Sruthi/Shruti). A
+single exact match on a follow-up is added automatically; several matches return
+`attendee_confirm`; none returns `attendee_email`. **No email is ever fabricated**
+— if nothing verified is found, the assistant asks for the address. `"show my
+contacts"` (`contacts_list`) returns a merged, de-duplicated list across all those
+sources, not Google alone.
 
 **Complete React component example:**
 
@@ -2678,12 +2777,20 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?da
   "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
   "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
   "greeting": "Good afternoon, Alex! You have 1 event today.",
-  "suggestions": ["Leave by 1:20 PM to arrive comfortably."]
+  "suggestions": ["Leave by 1:20 PM to arrive comfortably."],
+  "termReminders": [
+    { "family_member_id": "665b…", "child_name": "Jamie", "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "days_until": 12 }
+  ]
 }
 ```
 
 `weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
 client can null-check to show or hide each card.
+
+`termReminders` (Epic E8) lists each child's school term dates whose start or end
+falls within the next 14 days — one entry per upcoming term, sorted soonest-first
+by `days_until` (the day-count to the nearer in-window date). It is a
+checked-but-empty list `[]` (never `null`) when no child has an upcoming term.
 
 **Errors**
 
@@ -2739,6 +2846,7 @@ MVP); new clients should use `/api/brief`.
 | `importantEmails` | array | Read-only digest of important recent mail, grouped. |
 | `summary` | string | One–two plain-English sentences describing the day. |
 | `suggestions` | array of string | Actionable, each backed by real data. |
+| `topSuggestion` | object \| null | The single AI-ranked suggestion from the Generic Suggestion Engine (Epic E4, §25) — additive; `null` when no rule fires. Distinct from `suggestions` above (E3's own deterministic one-liners). |
 
 **Calendar item fields:** `id`, `title`, `start_time`, `end_time`, `all_day`
 (bool), `duration_minutes` (int \| null; null for all-day), `location`,
@@ -3325,23 +3433,37 @@ Permanently erase the signed-in user's personal/household data.
 **Authentication:** required. Requests without a valid session (cookie or
 `Authorization: Bearer <token>`) receive `401 Unauthorized` before any body handling.
 
-**Verification (password re-confirmation).** The request must re-confirm the caller's
-identity by supplying their account password, validated with the shared
-`verify_password` (Argon2id) helper:
+**Verification (identity re-confirmation).** The request must re-confirm the caller's
+identity before the irreversible delete. Because identity can be a password *or* an
+OAuth provider, the required proof depends on the account type:
 
-```json
-{ "password": "user_password" }
-```
+- **Password accounts** (`password_hash` set) supply their password, validated with the
+  shared `verify_password` (Argon2id) helper:
 
-If the password is missing or incorrect the endpoint returns `403 Forbidden` with the
-exact body `{"error": "Password verification failed."}` and **nothing is deleted**.
+  ```json
+  { "password": "user_password" }
+  ```
 
-> **Design decision — password, not email confirmation.** For this pilot,
-> verification is by password re-confirmation only. Email-confirmation was
-> deliberately **not** implemented. **Known limitation:** OAuth-only accounts (Google,
-> Microsoft, Apple sign-in) have no `password_hash`, so they cannot self-serve erasure
-> through this endpoint yet — `verify_password(None, …)` fails and returns `403`. A
-> follow-up story should add an email/OAuth-based verification path for those accounts.
+  A missing/incorrect password returns `403 Forbidden` with the exact body
+  `{"error": "Password verification failed."}` and **nothing is deleted**.
+
+- **OAuth-only accounts** (Google/Microsoft/Apple sign-in, no `password_hash`) re-confirm
+  by re-typing their own account email (matched case-insensitively). The session cookie
+  already proves the OAuth login; the typed email is the deliberate "yes, really" step:
+
+  ```json
+  { "confirm_email": "user@example.com" }
+  ```
+
+  A missing/mismatched email returns `403 Forbidden` with the exact body
+  `{"error": "Email confirmation failed."}` and **nothing is deleted**.
+
+> **Design decision — dual verification.** Right-to-erasure must work for **every**
+> user, so verification adapts to the account type rather than assuming a password
+> exists. Password accounts prove identity with their password; OAuth-only accounts
+> (which have no `password_hash`) prove it by re-typing their account email over an
+> already-authenticated session. The password branch is authoritative when a
+> `password_hash` is present — a typed email is never a substitute for it.
 
 **Hard delete.** On success it hard-deletes **every** document owned by the user across
 a data-driven collection list, and removes any file it stored on disk. Every
@@ -3370,8 +3492,8 @@ user-generated personal record is covered — currently:
 | `entity_links` | `EntityLink` | Cross-app knowledge graph: edges between the above. |
 | `profiles` | `Profile` | The household profile. |
 | `family_members` | `FamilyMember` | **All** members, including soft-deleted ones and children's records (with `date_of_birth`) — full severity, no soft-retention. |
-| `suggestions` | `Suggestion` (US-E4-API-1) | Skipped gracefully while the model does not exist. |
-| `activity_logs` | `ActivityLog` (US-E5-API-1) | Skipped gracefully while the model does not exist. |
+| `suggestions` | `Suggestion` (US-E4-API-1) | Proactive suggestions — erased for completeness. |
+| `activity_logs` | `ActivityLog` (US-E5-API-1) | User-facing "TALO did X for me" trust feed — erased for completeness. |
 
 The cascade is generic: each entry is a `(Model, owner-field)` pair, so future
 user-owned collections join by adding one line — no route change. Collections whose
@@ -3453,3 +3575,592 @@ anonymisation of the `User`/connected-account records is a documented follow-up 
 | 401 | `{"error": "unauthorized", …}` | Missing/invalid session. |
 | 403 | `{"error": "Password verification failed."}` | Password missing or incorrect (also OAuth-only accounts with no password). |
 | 500 | `{"error": "internal_error", …}` | Unexpected server error (project-wide handler). |
+
+---
+
+## 25. Suggestion Engine & Lifecycle API (Epic E4)
+
+A proactive-suggestion layer: rule plugins (`app/automation/suggestion_rules/`)
+each independently inspect the same read-only data the Daily Brief already
+assembles (calendar, tasks, weather, travel, important email, family members)
+and propose a candidate suggestion; the engine
+(`app/automation/suggestion_engine.py`) collects every firing candidate,
+AI-ranks and personalises the winner (Gemini, with a deterministic
+priority-based fallback when AI is unavailable), and saves it. **Purely
+additive**: it never executes calendar/email/task actions, and it never
+changes the behaviour of any existing CRUD/read endpoint.
+
+**One suggestion surfaces per Daily Brief load** — see `topSuggestion` on
+`GET /api/brief` (§17), which is `null` whenever no rule fires or the engine
+degrades on any failure.
+
+### Lifecycle
+
+```
+generated → displayed → viewed → accepted → completed
+        ↘ dismissed          ↘ snoozed → (resurfaces once due) → displayed/viewed/…
+                              ↘ expired
+```
+Every transition not shown above is rejected with `409 invalid_transition`
+rather than a silent no-op (e.g. dismissing an already-`completed`
+suggestion). `archived` is a separate, orthogonal flag (like `deleted_at`
+elsewhere in this codebase) — it hides a suggestion from the default list
+view from **any** status, terminal or not.
+
+### `POST /api/suggestions/generate`
+
+Runs the suggestion engine now against a freshly-built brief context and
+returns the winner (or `null`). The Daily Brief also runs this itself on
+every load via its own `topSuggestion` field — this endpoint is the
+manual/on-demand trigger.
+
+**Response `200`:** `{"suggestion": {...} | null}`
+
+### `GET /api/suggestions`
+
+This user's suggestions, newest first. Resurfaces any `snoozed` suggestion
+whose `snoozed_until` has passed (flips it to `displayed`) before returning.
+
+**Query:** `status` (optional, filter to one lifecycle status) ·
+`include_archived` (optional, `true` to include archived suggestions —
+excluded by default).
+
+**Response `200`:** `{"suggestions": [{...}, ...]}`
+
+### `POST /api/suggestions/<id>/view` · `/accept` · `/complete` · `/dismiss` · `/expire` · `/archive`
+
+Each transitions the suggestion (or, for `archive`, sets `archived_at`) and
+returns the updated suggestion. `complete` is only valid from `accepted`
+(mirrors the model's allowed-transitions table). `accept` and `complete` are
+suggestion **outcomes** (Epic E5) — each also records an entry in the
+user-facing Activity Log (§26), linked by `suggestion_id`; the other
+transitions (`view`/`dismiss`/`snooze`/`expire`/`archive`) do not.
+
+**Response `200`:** the updated suggestion object. **Errors:** `404
+not_found` (unknown or owned by another user) · `409 invalid_transition`
+(current status can't move there).
+
+### `POST /api/suggestions/<id>/snooze`
+
+**Request:** `{"until": "<ISO-8601 datetime, must be in the future>"}`
+
+**Response `200`:** the updated suggestion, `status: "snoozed"`,
+`snoozed_until` set. **Errors:** `400 bad_request` (missing/malformed/past
+`until`) · `404 not_found` · `409 invalid_transition`.
+
+### Suggestion object
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | |
+| `source` | string | The rule plugin's name, e.g. `calendar_schedule`, `gift_reminder`. |
+| `title` | string | Plain, rule-generated. |
+| `short_message` | string \| null | User-facing copy; AI-personalised when ranking succeeds. |
+| `reason` | string \| null | Why it matters; filled only by AI ranking, `null` on the placeholder fallback. |
+| `priority` | int | Rule-assigned; the placeholder-ranking fallback picks the highest. |
+| `status` | string | `generated`\|`displayed`\|`viewed`\|`accepted`\|`dismissed`\|`snoozed`\|`completed`\|`expired`. |
+| `snoozed_until` | string \| null | ISO datetime. |
+| `metadata` | object | Source-specific payload (event/task/family-member ids, ...). |
+| `archived` | bool | Independent of `status`. |
+| `created_at` / `updated_at` | string | ISO datetime. |
+
+### Rule plugins (August MVP)
+
+`calendar_schedule` (back-to-back meetings) · `travel_time` (long
+commute/heavy traffic) · `weather_context` (rain before commute) ·
+`gift_reminder` (birthday in 7 days, from `FamilyMember.date_of_birth`) ·
+`tasks_due` (overdue task) · `meet_upcoming` (video meeting starting soon) ·
+`gmail_time_sensitive` (high-priority/action-required unread email).
+
+Registered but permanently inert pending a future dependency:
+`term_date` (needs US-E8-API-1's term-date extraction) and `public_holiday`
+(no holiday data source exists in this codebase yet).
+
+Registered as intentional no-op stubs proving the plugin interface
+generalises to future sources: `chat_stub`, `groups_stub`, `news_stub`,
+`keep_stub`, `travel_stub`.
+
+---
+
+## 26. Activity Log API (Epic E5)
+
+A **product-facing** feed of approved writes and suggestion accept/complete
+outcomes — "what did TALO do for me." Deliberately distinct from the
+internal `AuditLog` (§11, `GET /api/audit/logs`), which records every
+connector call (reads, previews, and executes alike, redacted JSON blobs)
+for security/compliance purposes. The two logs coexist and are written
+independently: an approved write is recorded to `AuditLog` (as always) *and*,
+only for the specific actions below, to `ActivityLog` too.
+
+**What is logged:** calendar event created/updated/deleted (Google and
+Outlook), Google Meet/Outlook Teams meeting created, task created/updated/
+completed/deleted (Google Tasks and Microsoft To Do), contact created/
+updated/deleted (Google Contacts; Outlook Contacts is create-only), and
+suggestion accepted/completed (§25) — the last two linked back to the
+suggestion via `suggestion_id`.
+
+**What is never logged:** any read-only query (Gmail search/count/unread/
+deep-read, calendar/task/contact reads), Daily Brief generation, suggestion
+generation, clarification questions, pending/rejected confirmations, and
+ordinary chat messages/AI responses — none of these ever reach the write
+choke point (`BaseConnector.execute_approved_action`) this log hooks into,
+so exclusion is structural, not a per-call-site judgment call.
+
+### `GET /api/activity`
+
+Most recent activity entries for the signed-in user, newest first.
+
+**Auth required:** Yes
+
+**Query params:**
+
+| Param | Default | Max |
+|---|---|---|
+| `limit` | `50` | `200` |
+
+**Response:**
+
+```json
+{
+  "activity": [
+    {
+      "id": "665f1234abcd",
+      "activity_type": "calendar_event_created",
+      "title": "Calendar event created",
+      "description": "Client meeting",
+      "suggestion_id": null,
+      "source": "chat",
+      "created_at": "2026-08-08T09:00:00+00:00"
+    }
+  ]
+}
+```
+
+`activity_type` values: `calendar_event_created` / `calendar_event_updated` /
+`calendar_event_deleted` · `task_created` / `task_updated` /
+`task_completed` / `task_deleted` · `contact_created` / `contact_updated` /
+`contact_deleted` · `suggestion_accepted` / `suggestion_completed`.
+
+**Errors:** `401 unauthorized` (missing/invalid session).
+
+---
+
+## 27. Voice APIs (Epic E6)
+
+Speech-to-text and text-to-speech behind a **pluggable provider**. The default
+provider is a dependency-free local **stub**, so these endpoints are live and the
+backend boots with **no** Google Speech credentials and **without** the Google
+client libraries installed. The stub never contacts any third party; it returns
+an obvious placeholder so it is clear no real speech processing occurred.
+
+Switching to a real provider (Google today; Azure / OpenAI Audio / ElevenLabs in
+future) is a configuration change plus a small adapter — the API contract below
+does not change. See `docs/E6-voice-endpoints.md` for the provider architecture,
+the full edge-case matrix, and the Google migration guide.
+
+**Provider selection** is controlled by the `VOICE_PROVIDER` env var
+(`stub` by default; `google` for the future Google provider). The Google
+provider additionally requires `GOOGLE_SPEECH_CREDENTIALS` (a service-account
+JSON path; falls back to `GOOGLE_APPLICATION_CREDENTIALS`) and the optional
+`google-cloud-speech` / `google-cloud-texttospeech` packages.
+
+**Common behaviour**
+
+- **Auth required:** Yes (session cookie or `Authorization: Bearer <jwt>`).
+- Every response carries an `X-Request-Id` header. Error bodies are
+  `{"error", "message", "request_id"}`; success bodies are exactly as specified
+  below (the request id is on the header only). Stack traces are never exposed.
+- Missing credentials / unavailable provider → **503 `voice_unavailable`**,
+  never 500.
+
+---
+
+### `POST /api/voice/transcribe`
+
+Transcribes base64-encoded audio to text.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "audio_base64": "AAECAwQ=",
+  "encoding": "LINEAR16",
+  "sample_rate_hz": 16000
+}
+```
+
+- `audio_base64` (string, required) — base64-encoded audio bytes. Decoded size
+  must be ≤ `VOICE_MAX_AUDIO_BYTES` (default 10 MB).
+- `encoding` (string, required) — one of `LINEAR16`, `FLAC`, `MULAW`,
+  `OGG_OPUS`, `AMR`, `AMR_WB`, `WEBM_OPUS`.
+- `sample_rate_hz` (integer, required) — positive integer.
+
+**Response:** `200`
+
+```json
+{ "text": "hello world" }
+```
+
+Silent or unrecognizable audio returns `200` with `{ "text": "" }` — **not** an
+error. With the default stub provider, non-silent audio returns
+`{ "text": "[stub transcription]" }`.
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Missing/invalid body, non-JSON content type, malformed JSON, missing/invalid `audio_base64`, invalid base64, missing/unsupported `encoding`, missing/non-positive `sample_rate_hz`. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 413 | `payload_too_large` | Decoded audio exceeds `VOICE_MAX_AUDIO_BYTES`. |
+| 502 | `voice_upstream_error` | The active provider failed. |
+| 503 | `voice_unavailable` | Provider not configured/available (e.g. Google credentials or SDK missing), or circuit breaker open. |
+| 504 | `voice_timeout` | The provider timed out. |
+
+**Example error:**
+
+```json
+{
+  "error": "voice_unavailable",
+  "message": "Voice provider 'google' is not configured (set GOOGLE_SPEECH_CREDENTIALS to a service-account JSON path).",
+  "request_id": "b1c2d3e4f5a6..."
+}
+```
+
+---
+
+### `POST /api/voice/synthesize`
+
+Synthesizes speech audio from text.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "text": "hello" }
+```
+
+- `text` (string, required) — non-empty after trimming; length ≤
+  `VOICE_MAX_TEXT_CHARS` (default 5000).
+
+**Response:** `200`
+
+```json
+{
+  "audio_base64": "U1RVQldBVgBoZWxsbw==",
+  "mime_type": "audio/mpeg"
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Missing/empty/whitespace `text`, non-string `text`, non-JSON body, or `text` longer than the limit. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 502 | `voice_upstream_error` | The active provider failed. |
+| 503 | `voice_unavailable` | Provider not configured/available. |
+| 504 | `voice_timeout` | The provider timed out. |
+
+---
+
+## Push notifications (Epic E7 — US-E7-API-1)
+
+Device push-token registry plus the server-side send-eligibility engine (2/day
+cap + 21:00–07:00 device-local quiet hours). Push delivery ships **disabled**
+(`PUSH_ENABLED=false`, the default) until FCM/APNs credentials exist: the
+registry endpoints below are fully live, but every send is a structured "push
+disabled" no-op — a send is **never** faked. Every response carries an
+`X-Request-Id` header; error bodies are `{ "error", "message", "request_id" }`
+(the `401` from the shared session guard uses the standard auth envelope).
+
+All queries are scoped to the signed-in user — a device token belonging to
+another user is never read, mutated, or exposed, and the stored `push_token` is
+never returned in any response.
+
+### `POST /api/push/register`
+
+Registers (or updates) the signed-in user's device push token. Idempotent by
+`(user, push_token)`: a repeat call updates the existing row and revives one that
+was previously unregistered — it never creates a duplicate.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "push_token": "ExponentPushToken[abc123]",
+  "platform": "ios",
+  "timezone_offset_minutes": -300
+}
+```
+
+- `push_token` (string, required) — the device push token (Expo/FCM/APNs). Never
+  echoed back in any response.
+- `platform` (string, required) — `ios` or `android`. Anything else → 400.
+- `timezone_offset_minutes` (integer, required) — minutes to **add to UTC** for
+  device-local time (east-positive), e.g. `0` = UTC, `60` = BST, `-300` =
+  America/New_York (EST). Must be an integer in `-720..840`. Drives quiet hours
+  and the per-device-day cap.
+
+**Response:** `200`
+
+```json
+{
+  "id": "6f1c…",
+  "platform": "ios",
+  "enabled": true,
+  "timezone_offset_minutes": -300,
+  "created_at": "2026-07-19T12:00:00+00:00",
+  "updated_at": "2026-07-19T12:00:00+00:00"
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_platform` | `platform` is not `ios`/`android`. |
+| 400 | `invalid_push_token` | `push_token` missing or empty. |
+| 400 | `invalid_timezone` | `timezone_offset_minutes` missing, non-integer, or out of range. |
+| 400 | `validation_error` | Body is not a JSON object / malformed JSON. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+
+**Example error:**
+
+```json
+{
+  "error": "invalid_platform",
+  "message": "'platform' must be one of ios, android.",
+  "request_id": "b1c2d3e4f5a6…"
+}
+```
+
+### `POST /api/push/unregister`
+
+Soft-deletes the signed-in user's device push token (stamps `deleted_at`,
+disables it). Idempotent and non-leaky: once the token is well-formed it always
+returns `200`, whether or not a row actually matched — so it never reveals
+another user's token.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "push_token": "ExponentPushToken[abc123]" }
+```
+
+- `push_token` (string, required) — the device push token to remove.
+
+**Response:** `200`
+
+```json
+{ "unregistered": true }
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | `push_token` missing/empty, or body is not a JSON object. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+
+---
+
+## Billing & day-7 paywall (Epic E7 — US-E7-API-2)
+
+Stripe-backed subscription infrastructure plus a **day-7 paywall** behind two
+feature flags. **Both flags default OFF** (`PAYWALL_NUDGE_ENABLED=false`,
+`PAYWALL_HARD_BLOCK_ENABLED=false`), so `GET /api/billing/status` reports no gate
+for any user until the product owner enables them — nothing is blocked
+server-side; the API only surfaces booleans that the native app enforces.
+
+Stripe delivery ships **disabled** (no credentials): `POST /api/billing/checkout`
+returns a controlled `503 stripe_not_configured` and never fabricates a checkout
+URL. Every response carries an `X-Request-Id` header; error bodies are
+`{ "error", "message", "request_id" }`.
+
+### `GET /api/billing/status`
+
+Day-7 gating status for the signed-in user.
+
+**Auth required:** Yes
+
+**Response:** `200`
+
+```json
+{
+  "day": 3,
+  "nudge_due": false,
+  "hard_blocked": false,
+  "subscription_status": "none"
+}
+```
+
+- `day` (integer) — whole days since signup (`User.created_at`).
+- `nudge_due` (boolean) — `PAYWALL_NUDGE_ENABLED and day ≥ 7 and not subscribed`.
+- `hard_blocked` (boolean) — `PAYWALL_HARD_BLOCK_ENABLED and day ≥ 7 and not subscribed`.
+- `subscription_status` (string) — `none` / `trialing` / `active` / `canceled` / `past_due`.
+
+An active/trialing subscription is never gated, regardless of day or flags.
+
+### `POST /api/billing/checkout`
+
+Creates a Stripe Checkout Session. No request body; the idempotency key travels
+in a header. A replayed key returns the same session (Stripe-native idempotency)
+— no duplicate session is created.
+
+**Auth required:** Yes
+
+**Request headers:**
+
+- `Idempotency-Key` (required) — a client-generated key (e.g. a UUID).
+
+**Response:** `200`
+
+```json
+{
+  "checkout_url": "https://checkout.stripe.com/c/pay/cs_test_...",
+  "session_id": "cs_test_..."
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `missing_idempotency_key` | `Idempotency-Key` header absent/blank. |
+| 401 | `unauthorized` | Missing, invalid, or expired session. |
+| 502 | `stripe_upstream_error` | Stripe reachable but the call failed. |
+| 503 | `stripe_not_configured` | No Stripe credentials — never a fabricated URL. |
+
+### `POST /api/billing/webhook`
+
+Stripe → us. **Unauthenticated by design** — verified by the `Stripe-Signature`
+header, not a session. **Idempotent**: a replayed event id is a `200` no-op
+(Stripe delivers at-least-once; a `WebhookEvent` ledger row per event id
+guarantees each event is applied once). Handles `checkout.session.completed`,
+`customer.subscription.updated`, and `customer.subscription.deleted`.
+
+**Request headers:**
+
+- `Stripe-Signature` (required) — Stripe's signature header.
+
+**Request body:** raw Stripe event JSON.
+
+**Response:** `200`
+
+```json
+{ "received": true, "duplicate": false }
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_signature` | Bad or missing `Stripe-Signature`. |
+| 503 | `stripe_not_configured` | No webhook secret configured. |
+
+---
+
+## School Term Dates (Epic E8 — US-E8-API-1)
+
+Extract school term/holiday dates from a PDF/photo the parent uploaded in chat,
+then save them to a child's family-member profile **only after the parent
+confirms** (and optionally edits) them. The extraction step persists nothing — the
+mandatory confirm step is the only writer, so an unconfirmed extraction is never
+saved. Term dates are children's personal data (CAT 12); they live embedded on the
+`family_members` document and are removed by the existing account-erasure flow.
+
+All responses carry a `request_id` (and the `X-Request-Id` header); error bodies
+are `{"error", "message", "request_id"}` (CAT 15). Ownership failures return `404`
+(existence is never leaked).
+
+### `POST /api/term-dates/extract`
+
+Extract candidate term dates from a previously uploaded attachment. **Persists
+nothing.**
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{ "attachment_id": "665a…" }
+```
+
+> `attachment_id` is the id returned by `POST /api/chat/attachments`. Required,
+> non-empty string.
+
+**Response:** `200 OK`
+
+```json
+{
+  "candidates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23" }
+  ],
+  "children": [ { "id": "665b…", "name": "Jamie" } ],
+  "ambiguous_child": false,
+  "auto_assigned_family_member_id": "665b…"
+}
+```
+
+- `candidates` — extracted ranges; **`[]`** when extraction fails, times out, or
+  finds nothing usable (the client falls back to manual entry). Malformed ranges
+  (missing/invalid dates, end before start, no label) are dropped, never guessed.
+- With exactly one child, `ambiguous_child` is `false` and
+  `auto_assigned_family_member_id` is that child's id; with zero or several
+  children it is `true` and the id is `null` (the client asks which child).
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Body is not a JSON object, or `attachment_id` is missing/empty. |
+| 401 | `unauthorized` | No valid session. |
+| 404 | `not_found` | `attachment_id` is unknown, malformed, or not the caller's. |
+
+### `POST /api/term-dates/confirm`
+
+Save the parent-confirmed term dates onto their child's family-member document.
+This is the only endpoint that writes term dates.
+
+**Auth required:** Yes
+
+**Request:**
+
+```json
+{
+  "family_member_id": "665b…",
+  "term_dates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23" }
+  ]
+}
+```
+
+> Each term date requires a non-empty `label` and ISO `YYYY-MM-DD` `start_date`
+> and `end_date` with `end_date` on or after `start_date`. The confirmed list
+> **replaces** the member's existing term dates (a repeated confirm is idempotent).
+
+**Response:** `200 OK`
+
+```json
+{
+  "family_member_id": "665b…",
+  "term_dates": [
+    { "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "source": "chat_upload" }
+  ]
+}
+```
+
+**Errors:**
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `validation_error` | Body not a JSON object; `family_member_id` missing/empty; `term_dates` not a non-empty list; any item has a missing label, non-ISO date, or `end_date` before `start_date` (with a `details` map). |
+| 401 | `unauthorized` | No valid session. |
+| 404 | `not_found` | `family_member_id` is unknown, deleted, or not the caller's — no write occurs. |

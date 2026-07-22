@@ -6,7 +6,25 @@ from __future__ import annotations
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
 
-PERSON_FIELDS = "names,emailAddresses,phoneNumbers,organizations"
+PERSON_FIELDS = "names,nicknames,emailAddresses,phoneNumbers,organizations"
+
+# The primary phone to surface, most-preferred type first (People API `type` is a
+# free-form label: "mobile"/"home"/"work"/"main"; iOS-synced contacts use "iPhone").
+_PHONE_TYPE_ORDER = ("mobile", "cell", "iphone", "main", "work", "home")
+
+
+def _pick_phone(phones: list[dict]) -> str | None:
+    """The best phone number for a contact, by type preference, else the first."""
+    by_type: dict[str, str] = {}
+    for p in phones or []:
+        value = (p.get("value") or "").strip()
+        if not value:
+            continue
+        by_type.setdefault((p.get("type") or "").strip().lower(), value)
+    for t in _PHONE_TYPE_ORDER:
+        if by_type.get(t):
+            return by_type[t]
+    return next((p.get("value") for p in (phones or []) if p.get("value")), None)
 
 
 class ContactsConnector(GoogleConnector):
@@ -36,13 +54,18 @@ class ContactsConnector(GoogleConnector):
 
     def _format(self, person: dict) -> dict:
         names = person.get("names", [])
+        nicks = person.get("nicknames", [])
         emails = person.get("emailAddresses", [])
-        phones = person.get("phoneNumbers", [])
+        n0 = names[0] if names else {}
         return {
             "resource_name": person.get("resourceName"),
-            "display_name": names[0].get("displayName") if names else None,
+            "display_name": n0.get("displayName"),
+            "given_name": n0.get("givenName"),
+            "family_name": n0.get("familyName"),
+            "nickname": nicks[0].get("value") if nicks else None,
             "email": emails[0].get("value") if emails else None,
-            "phone": phones[0].get("value") if phones else None,
+            "emails": [e.get("value") for e in emails if e.get("value")],
+            "phone": _pick_phone(person.get("phoneNumbers", [])),
         }
 
     # --- reads ---

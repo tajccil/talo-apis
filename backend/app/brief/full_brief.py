@@ -47,9 +47,15 @@ log = logging.getLogger(__name__)
 
 # Envelope keys, in the order the spec lists them. Kept as a constant so the API
 # and tests can assert the contract is stable.
+#
+# `topSuggestion` (Epic E4 — Generic Suggestion Engine) is purely additive:
+# every field above it is E3's original, unchanged envelope. It's computed the
+# same resilient way every other section is (see `_top_suggestion` below) --
+# any failure/timeout degrades to `null`, never blocks or fails the brief.
 ENVELOPE_KEYS = (
     "date", "greeting", "weather", "travel", "calendar",
     "tasks", "reminders", "importantEmails", "summary", "suggestions",
+    "topSuggestion",
 )
 
 
@@ -117,13 +123,29 @@ def _guarded(app, name: str, thunk):
         return None
 
 
+def _run_suggestion_engine(user, config: dict, brief_context: dict):
+    """Epic E4 entry point, called from inside the same guarded-thunk
+    machinery every other section uses -- imported lazily so a Daily Brief
+    request never pays for importing the suggestion engine/rule modules
+    unless a suggestion is actually being requested."""
+    from app.automation.suggestion_engine import run_suggestion_engine
+
+    return run_suggestion_engine(user, config, brief_context)
+
+
 def get_full_brief(user, date=None, tz_name: str | None = None,
                    cache_ttl_seconds: int = 900, section_timeout: float = 6.0,
-                   parallel: bool = True) -> dict:
+                   parallel: bool = True, suggestion_config: dict | None = None) -> dict:
     """Build the full Daily Brief envelope for ``user`` on ``date`` (default:
     today). ``date`` is an optional ``YYYY-MM-DD`` string — a malformed value
     raises ``ValueError`` so the API can answer 400. Never raises otherwise: any
-    section failure degrades to empty/null and the envelope is always complete."""
+    section failure degrades to empty/null and the envelope is always complete.
+
+    ``suggestion_config`` (Epic E4) is the Flask config dict, passed explicitly
+    (mirroring ``collect_service.collect``'s convention for LLM-consuming
+    code) so the suggestion engine can reach Gemini settings; omitted/``None``
+    skips the suggestion engine entirely and ``topSuggestion`` is ``null``.
+    """
     tz = brief_service._tz(tz_name)
     target = brief_service.parse_brief_date(date, tz)  # ValueError on malformed input
     now_utc = datetime.now(timezone.utc)
@@ -192,10 +214,30 @@ def get_full_brief(user, date=None, tz_name: str | None = None,
         "summary": summary,
         "suggestions": suggestions,
     }
+
+    # Epic E4 — additive only: every key above is E3's original envelope,
+    # unchanged. Guarded exactly like every other section (per-section
+    # timeout, exceptions swallowed to None) so a rule/AI failure or slow
+    # Gemini call degrades to `topSuggestion: null`, never blocks or fails
+    # the brief. Skipped entirely (stays null) when the caller doesn't pass
+    # `suggestion_config` — e.g. `US-E4-API-1`'s own `/generate` endpoint
+    # builds this same envelope via `get_full_brief` for its `brief_context`,
+    # without wanting a nested suggestion-engine run in the process.
+    top_suggestion = None
+    if suggestion_config is not None:
+        r3 = _run_jobs(
+            app, {"top_suggestion": lambda: _run_suggestion_engine(user, suggestion_config, brief)},
+            section_timeout, can_parallel,
+        )
+        winner = r3.get("top_suggestion")
+        top_suggestion = winner.to_public_dict() if winner else None
+    brief["topSuggestion"] = top_suggestion
+
     log.info(
         "brief.done user=%s date=%s events=%d tasks=%d reminders=%d email_groups=%d "
-        "weather=%s travel=%s suggestions=%d",
+        "weather=%s travel=%s suggestions=%d top_suggestion=%s",
         getattr(user, "id", "?"), date_key, len(calendar), len(tasks), len(reminders),
         len(email_groups), weather is not None, travel is not None, len(suggestions),
+        top_suggestion is not None,
     )
     return brief

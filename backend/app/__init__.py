@@ -47,8 +47,10 @@ def create_app(config_object=Config) -> Flask:
 
 
 def _register_blueprints(app: Flask) -> None:
+    from app.api.activity import activity_bp
     from app.api.audit import audit_bp
     from app.api.automation import automation_bp
+    from app.api.billing import billing_bp
     from app.api.brief import brief_bp
     from app.api.calendar import calendar_bp
     from app.api.chat import chat_bp
@@ -59,6 +61,10 @@ def _register_blueprints(app: Flask) -> None:
     from app.api.maps import maps_bp
     from app.api.memory import memory_bp
     from app.api.profile import profile_bp
+    from app.api.push import push_bp
+    from app.api.suggestions import suggestions_bp
+    from app.api.term_dates import term_dates_bp
+    from app.api.voice import voice_bp
     from app.api.weather import weather_bp
     from app.auth.routes import auth_bp, google_oauth_bp, microsoft_oauth_bp
 
@@ -70,6 +76,7 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(maps_bp)
     app.register_blueprint(automation_bp)
     app.register_blueprint(audit_bp)
+    app.register_blueprint(activity_bp)
     app.register_blueprint(chat_bp)
     app.register_blueprint(calendar_bp)
     app.register_blueprint(brief_bp)
@@ -78,6 +85,11 @@ def _register_blueprints(app: Flask) -> None:
     app.register_blueprint(profile_bp)
     app.register_blueprint(family_members_bp)
     app.register_blueprint(weather_bp)
+    app.register_blueprint(suggestions_bp)
+    app.register_blueprint(term_dates_bp)
+    app.register_blueprint(voice_bp)
+    app.register_blueprint(push_bp)
+    app.register_blueprint(billing_bp)
 
     if app.config.get("ENABLE_API_DOCS"):
         from app.api.docs import docs_bp

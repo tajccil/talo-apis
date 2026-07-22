@@ -47,17 +47,76 @@ def _flatten(candidates: list[dict]) -> list[dict]:
 def resolve_hint(user, hint: str) -> dict:
     """``{"status": NEEDS_CONFIRM, "candidates": [{"name","email"}, ...]}`` or
     ``{"status": NEEDS_EMAIL}``."""
-    candidates = _flatten(resolve_person_candidates(user, hint))
+    candidates = _flatten(resolve_person_candidates(user, hint, include_contacts=True))
     if candidates:
         return {"status": NEEDS_CONFIRM, "candidates": candidates}
     return {"status": NEEDS_EMAIL}
 
 
+def build_email_prompt(hint: str) -> str:
+    """Asked when a name resolves to ZERO known addresses -- name what's missing
+    and ask for the literal email, per the "say what's missing, then take the
+    mail" requirement, rather than silently dropping the guest or letting the
+    bare name reach the provider (which 400s on an invalid attendee email)."""
+    return (
+        f"I couldn't find an email address for \"{hint}\". "
+        "What's their email address? (or give me a different name to look up)"
+    )
+
+
+def interpret_email_reply(message: str) -> dict:
+    """Resume of the "what's their email?" ask (zero-candidate case).
+
+    ``{"action": "typed_email", "email": str}``  -- a literal address was given
+    ``{"action": "retry_name", "hint": str}``    -- another name to look up
+    ``{"action": "cancel"}``                     -- drop this guest / abandon
+    ``{"action": "unclear"}``                    -- nothing usable
+    """
+    text = (message or "").strip()
+    emails = slot_filler.find_emails(text)
+    if emails:
+        return {"action": "typed_email", "email": emails[0]}
+    if not text:
+        return {"action": "unclear"}
+    if slot_filler.is_decline(text) or _CANCEL_RE.match(text):
+        return {"action": "cancel"}
+    # Anything else is taken as a fresh name to resolve ("try Rizwan instead",
+    # "I said Jagan", or just "Rizwan"). Strip conversational lead-in so the hint
+    # is the NAME ("Jagan"), not the whole sentence ("I said Jagan") -- the caller
+    # re-runs resolve_hint on it and re-asks on a miss. (A reply that's actually a
+    # new, unrelated request is caught by the caller's tool-switch check first.)
+    hint = _LEADIN_RE.sub("", text).strip() or text
+    return {"action": "retry_name", "hint": hint}
+
+
+_CANCEL_RE = re.compile(
+    r"^(?:cancel|stop|forget it|never ?mind|nvm|leave it|skip|no one|nobody|"
+    r"no ?attendees?|without (?:them|him|her)|drop (?:it|them|him|her))[\s.!]*$",
+    re.I,
+)
+
+# Conversational lead-in before a corrected name ("I said Jagan", "it's Jagan",
+# "his name is Jagan", "try Rizwan"). Only strips the prefix; the remainder is
+# the name to look up.
+_LEADIN_RE = re.compile(
+    r"^(?:no[,\s]+)?(?:i\s+(?:said|meant|mean)|it'?s|its|the\s+name\s+is|name\s+is|"
+    r"his\s+name\s+is|her\s+name\s+is|their\s+name\s+is|try|use|add|invite)\s+",
+    re.I,
+)
+
+
+def _label(c: dict) -> str:
+    """"Harish Kumar — harish.kumar@x.com", or just the address when the name
+    is missing or is itself the address."""
+    name = (c.get("name") or "").strip()
+    email = c["email"]
+    return f"{name} — {email}" if name and name.lower() != email.lower() else email
+
+
 def build_prompt(hint: str, candidates: list[dict]) -> str:
     if len(candidates) == 1:
-        c = candidates[0]
-        return f'I found {c["email"]} for "{hint}" — is this who you meant? (yes/no)'
-    lines = [f'{i}. {c["email"]}' for i, c in enumerate(candidates, start=1)]
+        return f'I found {_label(candidates[0])} for "{hint}" — is this who you meant? (yes/no)'
+    lines = [f"{i}. {_label(c)}" for i, c in enumerate(candidates, start=1)]
     return (
         f'I found a few people matching "{hint}":\n' + "\n".join(lines) +
         "\n\nWhich one did you mean? Reply with a number, or type their email address."

@@ -54,11 +54,23 @@ _MEMORY_SLOTS = (
 )
 _SEARCH_RESULTS_KEY = "last_search_results"
 
-# A purely contextual reference — "it", "that meeting", "this one" — carries no
-# identifier of its own, so it must be resolved from conversation memory.
+# A purely contextual reference — "it", "that meeting", "this one", "my previous
+# event", "the calendar we created" — carries no identifier of its own, so it
+# must be resolved from conversation memory. Every alternative is anchored to a
+# referential DETERMINER (that/this/the/previous/last/…​ or "we/I created"); a
+# bare object noun is deliberately excluded so "create a calendar event" is a
+# fresh create, never a pointer at a prior event.
+_EVENT_NOUN = r"(?:calendar\s+)?(?:event|meeting|appointment|call|calendar)"
 _CONTEXTUAL_REF = re.compile(
-    r"\b(that one|that meeting|that event|this meeting|this event|"
-    r"the one|the meeting|the event|this one|it)\b",
+    r"\b("
+    r"that one|that meeting|that event|this meeting|this event|"
+    r"the one|the meeting|the event|this one|it|"
+    # "my previous event", "the last meeting", "that prior appointment"
+    rf"(?:previous|last|prior|earlier|recent|latest)\s+{_EVENT_NOUN}|"
+    # "the event we created", "the calendar we set up", "the one I scheduled"
+    rf"(?:the\s+)?(?:{_EVENT_NOUN}|one)\s+(?:we|i)\s+(?:just\s+)?"
+    r"(?:created|made|set\s*up|setup|scheduled|added|booked|planned)"
+    r")\b",
     re.I,
 )
 
@@ -98,6 +110,10 @@ def _slim_event(event: dict | None) -> dict | None:
         "hangout_link": event.get("hangout_link") or event.get("html_link"),
         "calendar_id": event.get("calendar_id") or "primary",
         "provider": event.get("provider"),
+        # The connector + tool that produced it, so a follow-up update routes
+        # back to the same provider. Omitted when absent to stay compact.
+        **({"connector": event["connector"]} if event.get("connector") else {}),
+        **({"tool": event["tool"]} if event.get("tool") else {}),
         # The guest list, when known, so a follow-up ("remove Rizwan", "who's
         # on it?") resolves against the remembered roster. Omitted when absent
         # so a read/list memory that never carried attendees stays compact.
@@ -326,6 +342,16 @@ def resolve_event(
             remember_event(calendar_context, "last_selected_event", remembered)
             return _resolved(remembered)
 
+    # 1b. Active-event shortcut for a NAMED delete/update: when the conversation
+    #     already has one event and the user's title clearly refers to it
+    #     ("delete the lunch plan" while last_created is "Client Lunch"), use
+    #     that event_id — do not open a fresh title search. A title that does
+    #     NOT match the active event still falls through to live search.
+    remembered = single_referenced_event(calendar_context)
+    if remembered is not None and title and _title_refers_to_event(title, remembered):
+        remember_event(calendar_context, "last_selected_event", remembered)
+        return _resolved(remembered)
+
     # 2. STEP 2 — search the LIVE calendar for the identifiers the user gave.
     if search_events is None:
         from app.automation import calendar_flow
@@ -398,6 +424,34 @@ for _g in _SYNONYM_GROUPS:
 
 def _summary_of(event: dict) -> str:
     return (event.get("summary") or event.get("title") or "").lower()
+
+
+# Determiners / generic nouns stripped when comparing a named delete/update
+# target ("the lunch plan") against the active event ("Client Lunch").
+_TITLE_NOISE = frozenset({
+    "the", "a", "an", "my", "our", "this", "that",
+    "plan", "event", "meeting", "appointment", "call", "calendar", "one",
+})
+
+
+def _title_refers_to_event(title: str, event: dict) -> bool:
+    """True when a named target clearly means the active conversation event.
+
+    Used so "delete the lunch plan" while ``last_created_event`` is "Client Lunch"
+    resolves by event_id instead of opening a fresh title search.
+    """
+    summary = _summary_of(event)
+    low = (title or "").strip().lower()
+    if not summary or not low:
+        return False
+    if low == summary or low in summary or summary in low:
+        return True
+    title_words = {w for w in re.findall(r"[a-z]+", low) if w not in _TITLE_NOISE}
+    summary_words = set(re.findall(r"[a-z]+", summary))
+    if title_words and (title_words <= summary_words or title_words & summary_words):
+        return True
+    aliases = _synonyms_for(low)
+    return bool(aliases and any(a in summary for a in aliases))
 
 
 def _shares_word(title: str, event: dict) -> bool:

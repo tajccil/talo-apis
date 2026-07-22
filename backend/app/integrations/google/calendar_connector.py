@@ -3,12 +3,18 @@ requiring preview + approval. Can also attach a Google Meet link on create.
 """
 from __future__ import annotations
 
+import logging
 import re
 import uuid
+from datetime import datetime, timedelta
 
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
 
+log = logging.getLogger(__name__)
+
+# Whole-string address check for the attendee backstop below.
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _RRULE_FREQ = {"daily": "DAILY", "weekly": "WEEKLY", "monthly": "MONTHLY", "yearly": "YEARLY"}
 _RRULE_DAY = {
     "monday": "MO", "tuesday": "TU", "wednesday": "WE", "thursday": "TH",
@@ -51,6 +57,70 @@ def _rrule_from_recurrence(recurrence: dict) -> str | None:
         # instance itself (a day-granularity UNTIL would wrongly keep it).
         parts.append(f"UNTIL={end['datetime']}")
     return "RRULE:" + ";".join(parts)
+
+
+def _parse_event_dt(value) -> datetime | None:
+    """Google ``start``/``end`` dict or ISO string → naive local datetime."""
+    raw = value
+    if isinstance(value, dict):
+        raw = value.get("dateTime") or value.get("date")
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).replace(tzinfo=None)
+    except (ValueError, TypeError):
+        return None
+
+
+def _combine_date_hm(base: datetime, hm: str) -> datetime | None:
+    try:
+        h, m = (int(x) for x in str(hm).split(":")[:2])
+        return datetime(base.year, base.month, base.day, h, m)
+    except (ValueError, TypeError):
+        return None
+
+
+def _apply_partial_times(params: dict, event: dict) -> dict:
+    """Merge clock-only / duration-only update fields onto the live event's date.
+
+    Follow-ups like "update it for 2–3 PM" or "make it 1 hour" compile
+    ``start_time``/``end_time``/``duration_minutes`` without a full ISO start —
+    without this merge the PATCH body has no ``start``/``end`` and Google no-ops.
+    """
+    out = dict(params or {})
+    base = _parse_event_dt(event.get("start"))
+    if base is None:
+        return out
+    if out.get("start_time") and not out.get("start"):
+        start_dt = _combine_date_hm(base, out["start_time"])
+        if start_dt:
+            out["start"] = start_dt.isoformat()
+    if out.get("end_time") and not out.get("end"):
+        end_dt = _combine_date_hm(base, out["end_time"])
+        if end_dt:
+            start_dt = _parse_event_dt({"dateTime": out["start"]}) if out.get("start") else base
+            if start_dt and end_dt <= start_dt:
+                end_dt = end_dt + timedelta(days=1)
+            out["end"] = end_dt.isoformat()
+    if out.get("duration_minutes") and not out.get("end"):
+        start_dt = _parse_event_dt({"dateTime": out["start"]}) if out.get("start") else base
+        if start_dt:
+            out["start"] = out.get("start") or start_dt.isoformat()
+            out["end"] = (start_dt + timedelta(minutes=int(out["duration_minutes"]))).isoformat()
+    for k in ("start_time", "end_time", "duration_minutes"):
+        out.pop(k, None)
+    return out
+
+
+def _times_applied(wanted: str | None, got) -> bool:
+    """True when Google's returned start/end matches the requested ISO (to the minute)."""
+    if not wanted:
+        return True
+    got_dt = _parse_event_dt(got)
+    want_dt = _parse_event_dt(wanted)
+    if got_dt is None or want_dt is None:
+        return False
+    return got_dt.replace(second=0, microsecond=0) == want_dt.replace(second=0, microsecond=0)
 
 
 def _first_rrule(recurrence_lines) -> str | None:
@@ -285,6 +355,15 @@ class CalendarConnector(GoogleConnector):
             # each existing guest's responseStatus survives the patch.
             body["attendees"] = params["_attendees_objs"]
         elif params.get("attendees"):
+            # Backstop: a bare name here (e.g. "harish") makes Google 400 with
+            # "Invalid attendee email". Attendee names are meant to be resolved to
+            # addresses upstream (see attendee_resolution); if one slips through,
+            # fail loud rather than dropping the guest silently or 400-ing raw.
+            invalid = [e for e in params["attendees"] if not _EMAIL_RE.match((e or "").strip())]
+            if invalid:
+                raise IntegrationError(
+                    "attendee is not an email address: " + ", ".join(map(str, invalid))
+                )
             body["attendees"] = [{"email": e} for e in params["attendees"]]
         if params.get("recurrence"):
             rrule = _rrule_from_recurrence(params["recurrence"])
@@ -417,6 +496,7 @@ class CalendarConnector(GoogleConnector):
           than leaving the old recurrence untouched.
         """
         adding_attendees = params.get("attendees_mode") == "add" and bool(params.get("attendees"))
+        removing_attendees = params.get("attendees_mode") == "remove" and bool(params.get("attendees"))
         event_id = params.get("event_id")
         if not event_id:
             return params
@@ -424,12 +504,12 @@ class CalendarConnector(GoogleConnector):
         try:
             event = self._service().events().get(calendarId=cal_id, eventId=event_id).execute()
         except Exception:  # noqa: BLE001 - best-effort; never block the update
-            # A failed read must NEVER let an attendee "add" fall through to a
-            # PATCH that ships only the new addresses — Google would REPLACE the
-            # whole guest list and silently drop everyone already invited. Strip
-            # the attendee change instead; the rest of the edit still applies.
+            # A failed read must NEVER let an attendee change fall through to a
+            # PATCH that ships only the delta — Google would REPLACE the whole
+            # guest list and silently drop everyone. Strip the attendee change
+            # instead; the rest of the edit still applies.
             return {k: v for k, v in params.items() if k not in ("attendees", "attendees_mode")} \
-                if adding_attendees else params
+                if (adding_attendees or removing_attendees) else params
 
         master = event
         if event.get("recurringEventId"):
@@ -446,6 +526,14 @@ class CalendarConnector(GoogleConnector):
         # attendee's responseStatus/organizer flags. Passed as `_attendees_objs`
         # so _build_event_body sends the merged roster rather than replacing it.
         if adding_attendees:
+            invalid = [e for e in params.get("attendees") or [] if not _EMAIL_RE.match((e or "").strip())]
+            if invalid:
+                # Backstop, mirroring _build_event_body: a bare name here would
+                # 400 ("Invalid attendee email"); it should have been resolved
+                # upstream (attendee_resolution), so fail loud, don't 400 raw.
+                raise IntegrationError(
+                    "attendee is not an email address: " + ", ".join(map(str, invalid))
+                )
             existing = master.get("attendees") or []
             seen = {(a.get("email") or "").lower() for a in existing}
             merged = list(existing)
@@ -454,6 +542,15 @@ class CalendarConnector(GoogleConnector):
                     merged.append({"email": e})
                     seen.add(e.lower())
             params = {**params, "_attendees_objs": merged}
+
+        # Attendee REMOVE: drop the named addresses from the CURRENT guest list
+        # and PATCH the remainder (never the delta alone). Every other guest's
+        # responseStatus/organizer flags are preserved by keeping their objects.
+        if removing_attendees:
+            drop = {(e or "").strip().lower() for e in params.get("attendees") or []}
+            kept = [a for a in (master.get("attendees") or [])
+                    if (a.get("email") or "").lower() not in drop]
+            params = {**params, "_attendees_objs": kept}
 
         rec = params.get("recurrence")
         if isinstance(rec, dict) and not rec.get("freq"):
@@ -468,6 +565,14 @@ class CalendarConnector(GoogleConnector):
                 # Can't form a valid rule from the fragment — drop it rather than
                 # send an incomplete recurrence the API would reject.
                 params = {k: v for k, v in params.items() if k != "recurrence"}
+        # Time-only / duration-only fields need the live event's date.
+        params = _apply_partial_times(params, master)
+        log.info(
+            "calendar _prepare_update event_id=%s start=%s end=%s duration_minutes=%s "
+            "start_time=%s end_time=%s",
+            params.get("event_id"), params.get("start"), params.get("end"),
+            params.get("duration_minutes"), params.get("start_time"), params.get("end_time"),
+        )
         return params
 
     def preview_update_event(self, params: dict) -> dict:
@@ -517,22 +622,63 @@ class CalendarConnector(GoogleConnector):
         }
 
     def execute_update_event(self, params: dict) -> dict:
+        log.info(
+            "calendar update request event_id=%s params_keys=%s start=%s end=%s "
+            "start_time=%s end_time=%s duration_minutes=%s title=%s",
+            params.get("event_id"), sorted(params.keys()),
+            params.get("start"), params.get("end"),
+            params.get("start_time"), params.get("end_time"),
+            params.get("duration_minutes"), params.get("title"),
+        )
+        raw = dict(params)
+        time_requested = any(
+            raw.get(k) not in (None, "", [], {})
+            for k in ("start", "end", "start_time", "end_time", "duration_minutes")
+        )
         params = self._prepare_update(params)
+        body = self._build_event_body(params)
+        log.info("calendar update PATCH event_id=%s body=%s", params.get("event_id"), body)
+        if time_requested and not (body.get("start") or body.get("end")):
+            raise IntegrationError(
+                "Couldn't apply the requested time change to this calendar event."
+            )
+        # Empty body is still sent for the attendee-stripped no-op path (live
+        # read failed → drop the attendee delta rather than wipe the roster).
         event = self._service().events().patch(
             calendarId=params.get("calendar_id", "primary"),
             eventId=params["event_id"],
-            body=self._build_event_body(params),
+            body=body or {},
             # "all" so a newly-added/changed attendee actually gets notified --
             # see execute_create_event's identical comment.
             sendUpdates="all",
         ).execute()
+        log.info(
+            "calendar update response event_id=%s start=%s end=%s summary=%s",
+            event.get("id"), event.get("start"), event.get("end"), event.get("summary"),
+        )
+        if params.get("start") and not _times_applied(params["start"], event.get("start")):
+            raise IntegrationError(
+                "Calendar did not apply the new start time "
+                f"(wanted {params['start']}, got {event.get('start')})."
+            )
+        if params.get("end") and not _times_applied(params["end"], event.get("end")):
+            raise IntegrationError(
+                "Calendar did not apply the new end time "
+                f"(wanted {params['end']}, got {event.get('end')})."
+            )
         return {
             "status": "updated",
             "event_id": event.get("id"),
             "title": event.get("summary") or params.get("title"),
             "html_link": event.get("htmlLink"),
-            "start": params.get("start"),
-            "end": params.get("end"),
+            # Echo Google's applied times (not the request) so success cards and
+            # memory reflect what actually landed.
+            "start": (event.get("start") or {}).get("dateTime")
+                     or (event.get("start") or {}).get("date")
+                     or params.get("start"),
+            "end": (event.get("end") or {}).get("dateTime")
+                   or (event.get("end") or {}).get("date")
+                   or params.get("end"),
             # The rule actually applied (merged from the existing one for a
             # day-only change) so the confirmation can say "now on Tuesdays".
             "recurrence": params.get("recurrence"),
@@ -546,6 +692,10 @@ class CalendarConnector(GoogleConnector):
         cal_id = params.get("calendar_id", "primary")
         event_id = params["event_id"]
         scope = (params.get("delete_scope") or "instance").lower()
+        log.info(
+            "calendar delete request event_id=%s calendar_id=%s scope=%s title=%s",
+            event_id, cal_id, scope, params.get("title"),
+        )
 
         # Plain single-event delete (the default and the non-recurring case):
         # no extra reads, exactly the original behaviour.
@@ -553,6 +703,7 @@ class CalendarConnector(GoogleConnector):
             self._service().events().delete(
                 calendarId=cal_id, eventId=event_id, sendUpdates="all",
             ).execute()
+            log.info("calendar delete executed event_id=%s scope=instance", event_id)
             return {"status": "cancelled", "event_id": event_id,
                     "title": params.get("title"), "delete_scope": "instance"}
 

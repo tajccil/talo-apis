@@ -23,7 +23,8 @@ class TasksConnector(GoogleConnector):
         {"name": "complete_task", "mode": WRITE, "description": "Mark a task complete. Requires approval.",
          "params": {"task_list_id": "string=@default", "task_id": "string"}},
         {"name": "update_task", "mode": WRITE, "description": "Update a task. Requires approval.",
-         "params": {"task_list_id": "string=@default", "task_id": "string", "title": "string", "notes": "string"}},
+         "params": {"task_list_id": "string=@default", "task_id": "string", "title": "string",
+                    "notes": "string", "due": "RFC3339"}},
         {"name": "delete_task", "mode": WRITE, "description": "Delete a task. Requires approval.",
          "params": {"task_list_id": "string=@default", "task_id": "string"}},
     ]
@@ -59,7 +60,8 @@ class TasksConnector(GoogleConnector):
     def preview_update_task(self, params: dict) -> dict:
         self._require_task(params)
         return {"summary": "Update task", "task_id": params["task_id"],
-                "title": params.get("title"), "notes": params.get("notes")}
+                "title": params.get("title"), "notes": params.get("notes"),
+                "due": params.get("due")}
 
     def preview_delete_task(self, params: dict) -> dict:
         self._require_task(params)
@@ -76,7 +78,8 @@ class TasksConnector(GoogleConnector):
         task = self._service().tasks().insert(
             tasklist=params.get("task_list_id", "@default"), body=body
         ).execute()
-        return {"status": "created", "task_id": task.get("id"), "title": task.get("title")}
+        return {"status": "created", "task_id": task.get("id"), "title": task.get("title"),
+                "due": task.get("due"), "task_list_id": params.get("task_list_id", "@default")}
 
     def execute_complete_task(self, params: dict) -> dict:
         task = self._service().tasks().patch(
@@ -92,12 +95,15 @@ class TasksConnector(GoogleConnector):
             body["title"] = params["title"]
         if params.get("notes") is not None:
             body["notes"] = params["notes"]
+        if params.get("due") is not None:
+            body["due"] = params["due"]
         if not body:
             raise IntegrationError("Nothing to update.")
         task = self._service().tasks().patch(
             tasklist=params.get("task_list_id", "@default"), task=params["task_id"], body=body
         ).execute()
-        return {"status": "updated", "task_id": task.get("id")}
+        return {"status": "updated", "task_id": task.get("id"), "due": task.get("due"),
+                "title": task.get("title")}
 
     def execute_delete_task(self, params: dict) -> dict:
         self._service().tasks().delete(

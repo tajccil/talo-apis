@@ -121,6 +121,63 @@ class Config:
     # requests are far smaller, so a global 10MB cap is safe.
     MAX_CONTENT_LENGTH = CHAT_ATTACHMENT_MAX_BYTES
 
+    # --- Voice: speech-to-text / text-to-speech (US-E6-API-1) ---
+    # Pluggable provider behind app/integrations/voice. Default "stub" is a
+    # deterministic, credential-free local provider: the endpoints are live and
+    # the app boots with NO Google Speech credentials or SDKs. Set to "google"
+    # (plus GOOGLE_SPEECH_CREDENTIALS + the optional client libs) to go live.
+    # The default NEVER contacts Google.
+    VOICE_PROVIDER = os.getenv("VOICE_PROVIDER", "stub")
+    # Service-account JSON path for the future Google provider (ADC — Google's
+    # speech libs authenticate via this, not an API key). Falls back to the
+    # standard GOOGLE_APPLICATION_CREDENTIALS. Only consulted when
+    # VOICE_PROVIDER=google; missing -> voice returns 503, app keeps running.
+    GOOGLE_SPEECH_CREDENTIALS = os.getenv("GOOGLE_SPEECH_CREDENTIALS", "") or os.getenv(
+        "GOOGLE_APPLICATION_CREDENTIALS", ""
+    )
+    # Decoded-audio cap on /transcribe and text cap on /synthesize.
+    VOICE_MAX_AUDIO_BYTES = int(os.getenv("VOICE_MAX_AUDIO_BYTES", str(10 * 1024 * 1024)))
+    VOICE_MAX_TEXT_CHARS = int(os.getenv("VOICE_MAX_TEXT_CHARS", "5000"))
+    # Upstream provider timeout (seconds); paired with the shared circuit breaker.
+    VOICE_TIMEOUT_SECONDS = int(os.getenv("VOICE_TIMEOUT_SECONDS", "10"))
+
+    # --- Push notifications (US-E7-API-1) ---
+    # Master switch for outbound push. Default OFF until FCM/APNs credentials
+    # exist (blocked on Lucy hosting + FCM/APNs). While off, the device registry
+    # endpoints stay live but every send is a structured "push disabled" no-op —
+    # never a faked delivery (see app/push/push_client.py::DisabledPushClient).
+    PUSH_ENABLED = _bool("PUSH_ENABLED", False)
+    # Real delivery credentials, consulted ONLY when PUSH_ENABLED=True. Android via
+    # FCM, iOS via APNs. Absent -> the real client is never selected and sends stay
+    # disabled no-ops (a half-configured deployment degrades, never crashes).
+    FCM_SERVER_KEY = os.getenv("FCM_SERVER_KEY", "")
+    APNS_KEY_ID = os.getenv("APNS_KEY_ID", "")
+    APNS_TEAM_ID = os.getenv("APNS_TEAM_ID", "")
+    APNS_AUTH_KEY = os.getenv("APNS_AUTH_KEY", "")
+    # Per-send upstream timeout (seconds); paired with the shared circuit breaker,
+    # so an unresponsive FCM/APNs call fails closed instead of hanging the caller.
+    PUSH_SEND_TIMEOUT_SECONDS = int(os.getenv("PUSH_SEND_TIMEOUT_SECONDS", "10"))
+    # Max pushes per user per device-local calendar day (Feature 7: "capped at
+    # 2/day"). Counted against PushNotificationLog rows for the device-local date.
+    PUSH_DAILY_CAP = int(os.getenv("PUSH_DAILY_CAP", "2"))
+
+    # --- Billing / day-7 paywall (US-E7-API-2) ---
+    # Both paywall flags default OFF and MUST stay off in every committed config:
+    # the mechanism is built end-to-end but gates NOBODY (including UAT) until the
+    # product owner flips a flag. The API only surfaces booleans; no request is
+    # blocked server-side, so enabling a flag can never break an existing endpoint.
+    PAYWALL_NUDGE_ENABLED = _bool("PAYWALL_NUDGE_ENABLED", False)
+    PAYWALL_HARD_BLOCK_ENABLED = _bool("PAYWALL_HARD_BLOCK_ENABLED", False)
+    # Stripe credentials, consulted ONLY by the real client. Absent -> checkout
+    # returns a controlled 503 and webhooks a 400; never a fabricated success.
+    STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
+    STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+    # The single subscription Price to check out (enough for the E2E test), plus
+    # the Stripe-hosted-checkout return URLs.
+    STRIPE_PRICE_ID = os.getenv("STRIPE_PRICE_ID", "")
+    STRIPE_SUCCESS_URL = os.getenv("STRIPE_SUCCESS_URL", f"{FRONTEND_URL}/billing/success")
+    STRIPE_CANCEL_URL = os.getenv("STRIPE_CANCEL_URL", f"{FRONTEND_URL}/billing/cancel")
+
     # --- LLM assist: natural-language -> tool parameters (provider: Google Gemini) ---
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")

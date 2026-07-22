@@ -26,6 +26,8 @@ import re
 
 from flask import Blueprint, current_app, jsonify, render_template_string
 
+from app.auth.password_service import MIN_PASSWORD_LENGTH
+
 docs_bp = Blueprint("docs", __name__, url_prefix="/api")
 
 # Flask "<int:workflow_id>" / "<service>" -> OpenAPI "{workflow_id}" / "{service}"
@@ -60,8 +62,13 @@ _PATH_PARAM_SCHEMAS: dict[str, dict] = {
 }
 
 _TAG_DESCRIPTIONS = {
+    "activity": "Product-facing feed of approved writes and suggestion outcomes "
+                "(Epic E5) -- distinct from the internal audit trail below.",
     "audit": "Read-only audit trail, scoped to the signed-in user.",
     "auth": "Registration, sign-in, and OAuth sign-in flows.",
+    "billing": "Stripe subscription billing and the day-7 paywall (Epic E7). Day-7 "
+               "nudge/hard-block status, Stripe Checkout, and the Stripe webhook. "
+               "Both paywall flags default OFF — no user is gated until enabled.",
     "automation": "Workflow interpretation, approval, and execution.",
     "brief": "The Daily Brief home-screen feed: calendar, tasks, reminders, read-only "
              "email, weather, travel, greeting, summary, and suggestions.",
@@ -78,8 +85,17 @@ _TAG_DESCRIPTIONS = {
     "microsoft_oauth": "Microsoft OAuth redirect endpoints.",
     "profile": "Household profile (display name, partner, locale/country/postcode) and "
                "the GDPR account-erasure endpoint.",
+    "push": "Device push-token registry (Epic E7). Register/unregister the device that "
+            "receives proactive notifications, delivered within a 2/day cap and "
+            "21:00-07:00 device-local quiet hours.",
     "family_members": "Household family members (children, partner) with ages and schools.",
+    "suggestions": "Proactive suggestion lifecycle (Epic E4): list, view, accept, "
+                   "dismiss, snooze, expire, and archive.",
+    "term_dates": "School term-date extraction from an uploaded PDF/photo and the "
+                  "confirm-to-save step (Epic E8).",
     "system": "Health and diagnostics.",
+    "voice": "Speech-to-text and text-to-speech behind a pluggable provider "
+             "(a local stub by default; Google/Azure/OpenAI/ElevenLabs pluggable).",
     "weather": "Current conditions and multi-day forecast (server-side provider call).",
 }
 
@@ -124,7 +140,7 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "requestBody": _body(
             {
                 "email": {"type": "string", "format": "email"},
-                "password": {"type": "string", "format": "password", "minLength": 8},
+                "password": {"type": "string", "format": "password", "minLength": MIN_PASSWORD_LENGTH},
                 "display_name": {"type": "string", "description": "Defaults to the email local-part."},
             },
             ["email", "password"],
@@ -149,7 +165,7 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         "requestBody": _body(
             {
                 "token": {"type": "string", "description": "Single-use token from the reset email."},
-                "new_password": {"type": "string", "format": "password", "minLength": 8},
+                "new_password": {"type": "string", "format": "password", "minLength": MIN_PASSWORD_LENGTH},
             },
             ["token", "new_password"],
         ),
@@ -202,6 +218,20 @@ _OVERLAY: dict[tuple[str, str], dict] = {
 
     # --- audit ---
     ("/api/audit/logs", "get"): {
+        "parameters": [
+            _q(
+                "limit",
+                {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "Clamped to 1..200. Unparseable values fall back to 50.",
+            )
+        ],
+    },
+
+    # --- activity (Epic E5 — distinct from the audit trail above) ---
+    ("/api/activity", "get"): {
+        "description": "Product-facing feed of approved writes and suggestion "
+                       "accept/complete outcomes. Distinct from `/api/audit/logs` "
+                       "(internal audit trail of every connector call).",
         "parameters": [
             _q(
                 "limit",
@@ -355,8 +385,10 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     # --- daily brief (Epic E3) ---
     ("/api/brief", "get"): {
         "description": "Full Daily Brief: greeting, calendar, tasks, reminders, read-only "
-                       "important email, weather, travel, a summary, and suggestions. Every "
-                       "section degrades gracefully; always 200 with a complete JSON envelope.",
+                       "important email, weather, travel, a summary, suggestions, and a "
+                       "single AI-ranked `topSuggestion` (Epic E4, additive — null when no "
+                       "rule fires). Every section degrades gracefully; always 200 with a "
+                       "complete JSON envelope.",
         "parameters": [
             _q("date", {"type": "string", "format": "date"},
                "Target day (`YYYY-MM-DD`). Defaults to today in the user's timezone. "
@@ -549,19 +581,25 @@ _OVERLAY: dict[tuple[str, str], dict] = {
     },
     ("/api/profile/erasure", "delete"): {
         "description": "GDPR / CAT 12 account erasure. A verified request: re-confirm your "
-                       "account password in `password`. Hard-deletes all household data "
-                       "(profile, family members — including children's records — and future "
-                       "user-owned collections), writes a single non-personal audit record, and "
-                       "invalidates every active session (the current token 401s on its next "
-                       "request). The User login record itself is retained (out of scope).",
+                       "identity. Password accounts send their password in `password`; "
+                       "OAuth-only accounts (no password) send their own account email in "
+                       "`confirm_email` (matched case-insensitively). Hard-deletes all "
+                       "household data (profile, family members — including children's records "
+                       "— and future user-owned collections), writes a single non-personal audit "
+                       "record, and invalidates every active session (the current token 401s on "
+                       "its next request). The User login record itself is retained (out of scope).",
         "requestBody": _body(
-            {"password": {"type": "string",
-                          "description": "Your account password, re-entered to verify the request."}},
-            ["password"],
+            {
+                "password": {"type": "string",
+                             "description": "Password accounts: your account password, re-entered."},
+                "confirm_email": {"type": "string",
+                                  "description": "OAuth-only accounts: your account email, re-typed."},
+            },
         ),
         "responses": {
             "200": {"description": "`{success: true, message: \"Account data erased successfully.\"}`."},
-            "403": {"description": "`{error: \"Password verification failed.\"}`."},
+            "403": {"description": "`{error: \"Password verification failed.\"}` (password accounts) "
+                                   "or `{error: \"Email confirmation failed.\"}` (OAuth-only accounts)."},
         },
     },
 
@@ -599,6 +637,47 @@ _OVERLAY: dict[tuple[str, str], dict] = {
         },
     },
 
+    # --- term dates (Epic E8: extract from an upload, then confirm-to-save) ---
+    ("/api/term-dates/extract", "post"): {
+        "requestBody": _body(
+            {
+                "attachment_id": {"type": "string",
+                                  "description": "Id from `POST /api/chat/attachments`."},
+            },
+            ["attachment_id"],
+        ),
+        "responses": {
+            "200": {"description": "Candidate term dates, the caller's children, and "
+                                   "ambiguity flags. Persists nothing (confirm step follows)."},
+            "400": {"description": "`validation_error` — 'attachment_id' is required."},
+            "404": {"description": "`not_found` — unknown, or not the caller's, attachment."},
+        },
+    },
+    ("/api/term-dates/confirm", "post"): {
+        "requestBody": _body(
+            {
+                "family_member_id": {"type": "string"},
+                "term_dates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "maxLength": 255},
+                            "start_date": {"type": "string", "format": "date"},
+                            "end_date": {"type": "string", "format": "date"},
+                        },
+                    },
+                },
+            },
+            ["family_member_id", "term_dates"],
+        ),
+        "responses": {
+            "200": {"description": "Confirmed term dates saved onto the family member."},
+            "400": {"description": "`validation_error` with a `details` map of field errors."},
+            "404": {"description": "`not_found` — member unknown or not the caller's."},
+        },
+    },
+
     ("/api/location/ping", "post"): {
         "requestBody": _body(
             {
@@ -627,6 +706,182 @@ _OVERLAY: dict[tuple[str, str], dict] = {
             "400": {"description": "`bad_request` — 'location' is required."},
             "502": {"description": "`upstream_service_error` — provider error (e.g. Weather API not enabled for the key)."},
             "503": {"description": "`maps_not_configured` — GOOGLE_MAPS_API_KEY is unset."},
+        },
+    },
+
+    # --- voice (STT/TTS; pluggable provider, stub by default) ---
+    ("/api/voice/transcribe", "post"): {
+        "requestBody": _body(
+            {
+                "audio_base64": {"type": "string", "format": "byte",
+                                 "description": "Base64-encoded audio bytes."},
+                "encoding": {"type": "string",
+                             "enum": ["LINEAR16", "FLAC", "MULAW", "OGG_OPUS", "AMR", "AMR_WB", "WEBM_OPUS"],
+                             "description": "Audio encoding of the decoded bytes."},
+                "sample_rate_hz": {"type": "integer", "minimum": 1,
+                                   "description": "Sample rate in Hz (positive integer)."},
+            },
+            ["audio_base64", "encoding", "sample_rate_hz"],
+        ),
+        "responses": {
+            "200": {"description": "`{text}` — transcript; empty string for silent/unrecognizable audio."},
+            "400": {"description": "`validation_error` — missing/invalid body, base64, encoding, or sample rate."},
+            "413": {"description": "`payload_too_large` — decoded audio exceeds VOICE_MAX_AUDIO_BYTES."},
+            "502": {"description": "`voice_upstream_error` — the active provider failed."},
+            "503": {"description": "`voice_unavailable` — provider not configured/available (e.g. Google creds missing)."},
+            "504": {"description": "`voice_timeout` — the provider timed out."},
+        },
+    },
+    ("/api/voice/synthesize", "post"): {
+        "requestBody": _body(
+            {"text": {"type": "string", "minLength": 1, "maxLength": 5000,
+                      "description": "Text to synthesize (1..VOICE_MAX_TEXT_CHARS chars)."}},
+            ["text"],
+        ),
+        "responses": {
+            "200": {"description": "`{audio_base64, mime_type}` — synthesized audio (default `audio/mpeg`)."},
+            "400": {"description": "`validation_error` — missing/empty text or over the length limit."},
+            "502": {"description": "`voice_upstream_error` — the active provider failed."},
+            "503": {"description": "`voice_unavailable` — provider not configured/available."},
+            "504": {"description": "`voice_timeout` — the provider timed out."},
+        },
+    },
+
+    # --- billing (Stripe + day-7 paywall; Epic E7) ---
+    ("/api/billing/status", "get"): {
+        "description": "Day-7 paywall status for the signed-in user. Both flags default "
+                       "OFF, so `nudge_due`/`hard_blocked` are `false` for everyone until "
+                       "enabled. An active/trialing subscription is never gated.",
+        "responses": {
+            "200": {"description": "`{day, nudge_due, hard_blocked, subscription_status}`."},
+        },
+    },
+    ("/api/billing/checkout", "post"): {
+        "description": "Create a Stripe Checkout Session. Send a client-generated "
+                       "`Idempotency-Key` header — a replayed key returns the same session "
+                       "(no duplicate). Requires no request body.",
+        "parameters": [
+            {"name": "Idempotency-Key", "in": "header", "required": True, "schema": _STR,
+             "description": "Client-generated idempotency key. A replay returns the same session."},
+        ],
+        "responses": {
+            "200": {"description": "`{checkout_url, session_id}`."},
+            "400": {"description": "`missing_idempotency_key` — header absent, with a `request_id`."},
+            "502": {"description": "`stripe_upstream_error` — Stripe reachable but the call failed."},
+            "503": {"description": "`stripe_not_configured` — no Stripe credentials (never a fabricated URL)."},
+        },
+    },
+    ("/api/billing/webhook", "post"): {
+        "description": "Stripe webhook receiver. **Unauthenticated by design** — verified by "
+                       "the `Stripe-Signature` header, not a session. Idempotent: a replayed "
+                       "event id is a 200 no-op (Stripe delivers at-least-once).",
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": True,
+                        "description": "Raw Stripe event JSON (verified by signature)."}}},
+        },
+        "responses": {
+            "200": {"description": "`{received: true, duplicate: bool}`."},
+            "400": {"description": "`invalid_signature` — bad/missing `Stripe-Signature`."},
+            "503": {"description": "`stripe_not_configured` — no webhook secret configured."},
+        },
+    },
+
+    # --- push (device registry; Epic E7) ---
+    ("/api/push/register", "post"): {
+        "description": "Register (or update) the signed-in user's device push token. Idempotent "
+                       "by `(user, push_token)` — a repeat call updates the row and revives a "
+                       "previously unregistered one. The stored token is never echoed back.",
+        "requestBody": _body(
+            {
+                "push_token": {"type": "string", "description": "The device push token (e.g. an "
+                               "Expo/FCM/APNs token). Never returned in any response."},
+                "platform": {"type": "string", "enum": ["ios", "android"]},
+                "timezone_offset_minutes": {
+                    "type": "integer",
+                    "description": "Minutes to ADD to UTC for device-local time (east-positive), "
+                                   "e.g. -300 = America/New_York (EST). Drives quiet hours + the cap.",
+                },
+            },
+            ["push_token", "platform", "timezone_offset_minutes"],
+        ),
+        "responses": {
+            "200": {"description": "`{id, platform, enabled, timezone_offset_minutes, created_at, updated_at}`."},
+            "400": {"description": "`invalid_platform` / `invalid_push_token` / `invalid_timezone` / "
+                                   "`validation_error`, each with a `request_id`."},
+        },
+    },
+    ("/api/push/unregister", "post"): {
+        "description": "Soft-delete the signed-in user's device push token. Idempotent and "
+                       "non-leaky: always 200 `{unregistered: true}`, whether or not a row matched.",
+        "requestBody": _body(
+            {"push_token": {"type": "string", "description": "The device push token to remove."}},
+            ["push_token"],
+        ),
+        "responses": {"200": {"description": "`{unregistered: true}`."}},
+    },
+
+    ("/api/suggestions/generate", "post"): {
+        "responses": {"200": {"description": "`{suggestion: {...} | null}` — runs the engine now; null if nothing fired."}},
+    },
+    ("/api/suggestions", "get"): {
+        "parameters": [
+            _q("status", {"type": "string"}, "Filter to one lifecycle status (e.g. `generated`, `dismissed`)."),
+            _q("include_archived", {"type": "boolean"}, "Include archived suggestions (excluded by default)."),
+        ],
+        "responses": {"200": {"description": "This user's suggestions, newest first. Resurfaces due-snoozed ones."}},
+    },
+    ("/api/suggestions/{suggestion_id}/snooze", "post"): {
+        "requestBody": _body(
+            {"until": {"type": "string", "format": "date-time", "description": "ISO-8601, must be in the future."}},
+            ["until"],
+        ),
+        "responses": {
+            "200": {"description": "Suggestion snoozed."},
+            "400": {"description": "`bad_request` — 'until' missing, malformed, or not in the future."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to snoozed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/view", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion marked viewed."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to viewed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/accept", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion accepted."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to accepted."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/complete", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion marked completed (records an Epic E5 activity log entry)."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to completed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/dismiss", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion dismissed."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to dismissed."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/expire", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion force-expired."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
+            "409": {"description": "`invalid_transition` — current status can't move to expired."},
+        },
+    },
+    ("/api/suggestions/{suggestion_id}/archive", "post"): {
+        "responses": {
+            "200": {"description": "Suggestion archived (hidden from the default list; works from any status)."},
+            "404": {"description": "`not_found` — unknown or owned by another user."},
         },
     },
 }

@@ -94,6 +94,10 @@ def get_daily_brief(user, date=None, tz_name: str | None = None,
         "travel": None,
         "greeting": None,
         "suggestions": [],
+        # Upcoming school-term reminders (US-E8-API-2). A checked-but-empty list
+        # (`[]`, like `events`/`suggestions`), never `null` — distinct from the
+        # `null` "no data source" placeholders above. Populated below.
+        "termReminders": [],
         # Knowledge-sourced sections (unanswered emails, deadlines, follow-ups);
         # a null placeholder so the home screen can build against it additively,
         # populated only when the knowledge base is enabled.
@@ -103,9 +107,22 @@ def get_daily_brief(user, date=None, tz_name: str | None = None,
     # best-effort: a missing location or an upstream error just leaves that field
     # null — the brief must never fail because an enrichment did.
     _enrich(brief, user, todays, tz, target, cache_ttl_seconds)
+    _enrich_term_reminders(brief, user, target)
     if include_knowledge:
         _enrich_knowledge(brief, user, target)
     return brief
+
+
+def _enrich_term_reminders(brief: dict, user, target) -> None:
+    """Additive `termReminders`: the user's children's upcoming term dates
+    (US-E8-API-2). Best-effort — an error leaves the already-present `[]`, so the
+    brief never fails because of it."""
+    try:
+        from app.brief import term_reminders
+
+        brief["termReminders"] = term_reminders.upcoming_term_reminders(user, target)
+    except Exception:  # noqa: BLE001 — a term-reminder error must never fail the brief
+        brief["termReminders"] = []
 
 
 def _enrich_knowledge(brief: dict, user, target) -> None:

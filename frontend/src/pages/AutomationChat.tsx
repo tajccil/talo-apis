@@ -95,6 +95,9 @@ interface CollectResponse {
   executed?: boolean;
   summary?: string;
   success?: Record<string, unknown>;
+  // Structured read payload some inline answers carry (e.g. { contacts, display:
+  // "contact_list" } for contact list/search) so the client can render cards.
+  result?: unknown;
   state?: unknown;
   // Present when a cancel/update matched several events: the tappable cards the
   // user chooses from (rendered by CollectingCard, resolved via pickEvent).
@@ -284,6 +287,40 @@ const messagesFrom = (result: unknown): MailMessage[] | null => {
 // usual truncated prose sentence.
 const isMailList = (result: unknown): boolean =>
   (result as { display?: unknown })?.display === "mail_list";
+
+// A contacts list/search result: { contacts: [{name, email, phone}], count,
+// query?, display: "contact_list" }. Rendered as structured cards (name + email
+// + phone) rather than the generic "Here's what I found." sentence.
+interface Contact {
+  name?: string;
+  email?: string;
+  phone?: string | null;
+}
+
+const contactsFrom = (result: unknown): Contact[] | null => {
+  const r = result as { contacts?: unknown; display?: unknown } | undefined;
+  if (!r || typeof r !== "object") return null;
+  if (r.display !== "contact_list" && !Array.isArray(r.contacts)) return null;
+  return Array.isArray(r.contacts) ? (r.contacts as Contact[]) : [];
+};
+
+const isContactList = (result: unknown): boolean =>
+  (result as { display?: unknown })?.display === "contact_list";
+
+// One-line headline for a contacts result that has no backend `summary`/`message`
+// (e.g. the client-driven /execute search path), so the bubble reads naturally.
+const contactsHeadlineFrom = (result: unknown): string | null => {
+  const contacts = contactsFrom(result);
+  if (!contacts) return null;
+  const query = (result as { query?: unknown })?.query;
+  const q = typeof query === "string" && query.trim() ? ` matching "${query}"` : "";
+  if (contacts.length === 0) {
+    return q ? `I couldn't find a contact${q}.` : "You don't have any contacts.";
+  }
+  return q
+    ? `Found ${contacts.length} contact${contacts.length === 1 ? "" : "s"}${q}.`
+    : `You have ${contacts.length} contact${contacts.length === 1 ? "" : "s"}.`;
+};
 
 // A ready-to-display sentence some read tools return (e.g. weather), so the
 // user sees plain English instead of a raw JSON blob.
@@ -1062,6 +1099,21 @@ export default function AutomationChat() {
       // pointed at an uploaded file but nothing could act on it, be honest that
       // files are stored but their contents can't be read yet (image/PDF
       // understanding isn't built) — clearer than the generic line.
+      // A contacts list/search inline answer carries structured contacts —
+      // render them as cards (name / email / phone), with the prose message as
+      // the headline, instead of ignoring result.contacts.
+      if (isContactList((data as CollectResponse).result)) {
+        const cText = data.message || contactsHeadlineFrom((data as CollectResponse).result) || "";
+        push({
+          role: "assistant", kind: "result", text: cText,
+          result: (data as CollectResponse).result,
+          suggestions: data.suggestions?.length ? data.suggestions : undefined,
+        });
+        if (cid && !persisted) {
+          persistMessage(cid, "assistant", { kind: "result", text: cText, result: (data as CollectResponse).result });
+        }
+        return;
+      }
       const ref = data.referenced_attachment;
       const text =
         ref && data.reply === "offtopic"
@@ -1158,6 +1210,7 @@ export default function AutomationChat() {
     // the MCP server) and fall back to the local wording only if it's absent.
     const readText =
       sentenceFromResult(outcome.result) || summaryFrom(outcome.result) || mapsHeadlineFrom(outcome.result)
+      || contactsHeadlineFrom(outcome.result)
       || "Here's what I found.";
     const resultText = isWrite ? outcome.summary || describeAction(data.intent, data.payload) : readText;
     // Writes show only the plain-language line; reads show their data.
@@ -1483,7 +1536,12 @@ export default function AutomationChat() {
 
                   {m.kind === "result" && (
                     <>
-                      {isMailList(m.result) ? (
+                      {isContactList(m.result) ? (
+                        <>
+                          {m.text && <span>{m.text}</span>}
+                          <ContactListView contacts={contactsFrom(m.result) || []} />
+                        </>
+                      ) : isMailList(m.result) ? (
                         <MailListView messages={messagesFrom(m.result) || []} />
                       ) : (
                         <span>{m.text}</span>
@@ -1713,6 +1771,21 @@ const STEP_ICON: Record<OrchTask["status"], string> = {
 // The clean {from, subject}-only list for a broad "what are my mails" turn —
 // every message shown in full, no snippet/date/truncation (unlike the normal
 // prose sentence path, which caps at 5 + "and N more").
+function ContactListView({ contacts }: { contacts: Contact[] }) {
+  if (contacts.length === 0) return <p className="muted small">No contacts found.</p>;
+  return (
+    <ul className="contact-list">
+      {contacts.map((c, i) => (
+        <li key={c.email || i} className="contact-row">
+          <div className="contact-name">{c.name || c.email}</div>
+          {c.email && <div className="contact-email">Email: {c.email}</div>}
+          <div className="contact-phone">Mobile: {c.phone ? c.phone : "Not available"}</div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function MailListView({ messages }: { messages: MailMessage[] }) {
   if (messages.length === 0) return <p className="muted small">No emails matched.</p>;
   return (

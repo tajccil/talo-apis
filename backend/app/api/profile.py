@@ -53,23 +53,44 @@ def put_profile():
 def erase_account():
     """Permanently erase the household data for the current user (GDPR / CAT 12).
 
-    A *verified* erasure request: the caller re-confirms their identity by
-    supplying their account password in the body (``{"password": "..."}``),
-    validated with the shared ``verify_password`` helper. On success every
-    household document owned by the user is HARD-deleted (no soft-retention,
-    including children's records with a ``date_of_birth``), a single
-    non-personal audit record is written, and all active sessions are
+    A *verified* erasure request: the caller re-confirms their identity before
+    the irreversible delete. Because identity can be a password OR an OAuth
+    provider (see ``User``), re-confirmation adapts to the account type so the
+    right to erasure works for *every* user, not just password accounts:
+
+    - **Password accounts** (``password_hash`` set) supply their password in the
+      body (``{"password": "..."}``), validated with ``verify_password``.
+    - **OAuth-only accounts** (no ``password_hash``) have no password to check, so
+      they re-confirm by typing their own email address
+      (``{"confirm_email": "..."}``), matched case-insensitively against the
+      session user's ``email``. The session cookie already proves the OAuth
+      login; the typed email is the deliberate "yes, really" step.
+
+    On success every household document owned by the user is HARD-deleted (no
+    soft-retention, including children's records with a ``date_of_birth``), a
+    single non-personal audit record is written, and all active sessions are
     invalidated (the current token 401s on its next request).
 
     The ``User`` record itself is deliberately left in place (out of scope per
-    the issue). Pilot limitation: password re-confirmation only covers accounts
-    that have a password set — OAuth-only accounts cannot erase via this
-    endpoint yet (documented in API_DOCUMENTATION.md).
+    the issue).
     """
     data = request.get_json(silent=True) or {}
-    password = data.get("password")
-    if not isinstance(password, str) or not verify_password(g.current_user.password_hash, password):
-        return jsonify({"error": "Password verification failed."}), 403
+    if g.current_user.password_hash:
+        password = data.get("password")
+        if not isinstance(password, str) or not verify_password(
+            g.current_user.password_hash, password
+        ):
+            return jsonify({"error": "Password verification failed."}), 403
+    else:
+        # OAuth-only account: re-confirm by typing the account email.
+        confirm_email = data.get("confirm_email")
+        account_email = (g.current_user.email or "").strip().lower()
+        if (
+            not isinstance(confirm_email, str)
+            or confirm_email.strip().lower() != account_email
+            or not account_email
+        ):
+            return jsonify({"error": "Email confirmation failed."}), 403
 
     erasure_service.erase_user_data(g.current_user)
     return jsonify({

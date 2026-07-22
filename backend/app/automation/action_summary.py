@@ -239,6 +239,153 @@ def _event_success(kind: str, payload: dict, result: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Structured event diff + detail block (shared by update/delete replies AND the
+# "what changed?" / "show me the event" read answers). Always compares STRUCTURED
+# event objects (never re-parses a formatted string), and renders times from the
+# real offset-aware datetime so 6:45 PM never displays as 6:45 AM.
+# ---------------------------------------------------------------------------
+
+def _clock12(dt: datetime) -> str:
+    """"6:45 PM" — like ``_clock`` but upper-case AM/PM for the detail/diff block."""
+    hour = dt.hour % 12 or 12
+    return f"{hour}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def _date_short(value) -> str:
+    dt = _parse(_iso(value))
+    return f"{dt.day} {dt.strftime('%B')}" if dt else ""
+
+
+def _time12(value) -> str:
+    dt = _parse(_iso(value))
+    return _clock12(dt) if dt else ""
+
+
+def _guest_emails(attendees) -> list[str]:
+    """Lowercased attendee emails from any shape: a bare string, Google
+    ``{"email"}``, or Graph ``{"emailAddress": {"address"}}``."""
+    out: list[str] = []
+    for a in attendees or []:
+        if isinstance(a, str):
+            email = a
+        elif isinstance(a, dict):
+            email = a.get("email") or (a.get("emailAddress") or {}).get("address")
+        else:
+            email = None
+        if email:
+            out.append(str(email).strip().lower())
+    return out
+
+
+def _guest_label(email: str, name: str | None = None) -> str:
+    """"Rizwan <rizwan@x.com>" — a friendly name (given, or derived from the
+    local-part) plus the address."""
+    nm = (name or "").strip()
+    if not nm:
+        nm = email.split("@", 1)[0].replace(".", " ").replace("_", " ").strip().title()
+    return f"{nm} <{email}>" if nm and nm.lower() != email else email
+
+
+def _event_view(ev: dict | None) -> dict:
+    """Normalize a connector event / compiled payload to a comparable view."""
+    ev = ev or {}
+    start = ev.get("start") if ev.get("start") is not None else ev.get("start_time")
+    end = ev.get("end") if ev.get("end") is not None else ev.get("end_time")
+    return {
+        "title": ev.get("title") or ev.get("summary"),
+        "start": start,
+        "end": end,
+        "date": _date_short(start),
+        "start_t": _time12(start),
+        "end_t": _time12(end),
+        "location": ev.get("location"),
+        "meet": ev.get("hangout_link") or ev.get("meeting_url") or ev.get("html_link"),
+        "recurrence": ev.get("recurrence"),
+        "guests": _guest_emails(ev.get("attendees")),
+    }
+
+
+def _time_range(view: dict) -> str:
+    if view["start_t"] and view["end_t"]:
+        return f"{view['start_t']}–{view['end_t']}"
+    return view["start_t"] or view["end_t"] or ""
+
+
+def format_event_details(ev: dict | None) -> str:
+    """The Title/Date/Start/End/Guests/Location/Meet block for one event."""
+    v = _event_view(ev)
+    lines: list[str] = []
+    if v["title"]:
+        lines.append(f"Title: {v['title']}")
+    if v["date"]:
+        lines.append(f"Date: {v['date']}")
+    if v["start_t"]:
+        lines.append(f"Start: {v['start_t']}")
+    if v["end_t"]:
+        lines.append(f"End: {v['end_t']}")
+    if v["location"]:
+        lines.append(f"Location: {v['location']}")
+    if v["guests"]:
+        lines.append("Guests:\n" + "\n".join(f"• {_guest_label(g)}" for g in v["guests"]))
+    if v["meet"]:
+        lines.append(f"Meet link: {v['meet']}")
+    return "\n".join(lines)
+
+
+def describe_event_changes(before: dict | None, after: dict | None) -> list[str]:
+    """Bullet lines for every field that actually changed between two events.
+    Only changed fields are reported; empty list when nothing changed."""
+    b, a = _event_view(before), _event_view(after)
+    out: list[str] = []
+    if a["title"] and b["title"] != a["title"]:
+        out.append(f"Title: {b['title']} → {a['title']}")
+    if (b["start"], b["end"]) != (a["start"], a["end"]) and (a["start_t"] or a["end_t"]):
+        out.append(f"Time: {_time_range(b)} → {_time_range(a)}")
+    b_guests, a_guests = set(b["guests"]), set(a["guests"])
+    for e in sorted(a_guests - b_guests):
+        out.append(f"Added attendee: {_guest_label(e)}")
+    for e in sorted(b_guests - a_guests):
+        out.append(f"Removed attendee: {_guest_label(e)}")
+    if a["location"] and b["location"] != a["location"]:
+        out.append(f"Location: {b['location'] or '(none)'} → {a['location']}")
+    if a["meet"] and b["meet"] != a["meet"]:
+        out.append(f"Meet link: {a['meet']}")
+    if a["recurrence"] and b["recurrence"] != a["recurrence"]:
+        out.append("Recurrence updated")
+    return out
+
+
+def _bullets(lines: list[str]) -> str:
+    return "\n".join(f"• {ln}" for ln in lines)
+
+
+def update_reply(before: dict | None, after: dict | None) -> str:
+    """The full update confirmation: what changed + the current event."""
+    changes = describe_event_changes(before, after)
+    details = format_event_details(after or before)
+    if changes:
+        return ("Updated successfully.\n\nChanges made:\n" + _bullets(changes)
+                + (f"\n\nCurrent event:\n{details}" if details else ""))
+    return "Updated successfully." + (f"\n\nCurrent event:\n{details}" if details else "")
+
+
+def delete_reply(before: dict | None) -> str:
+    details = format_event_details(before)
+    if not details:
+        return "Event deleted successfully. This event has been removed from your calendar."
+    return ("Event deleted successfully.\n\nDeleted event:\n" + details
+            + "\n\nThis event has been removed from your calendar.")
+
+
+def change_answer(before: dict | None, after: dict | None) -> str:
+    """Answer a read-only "what did you change?" from the remembered snapshot."""
+    changes = describe_event_changes(before, after)
+    if not changes:
+        return "No changes have been made to this event since it was created."
+    return "Here are the changes I made to your event:\n" + _bullets(changes)
+
+
 def success(intent: str | None, payload: dict | None, result: dict | None = None) -> dict | None:
     """A structured "here's exactly what happened" object for a completed write,
     so every client can render a titled success card (title/date/start/end/guests/

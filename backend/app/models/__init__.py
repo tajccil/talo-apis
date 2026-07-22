@@ -12,6 +12,7 @@ from app.models.async_job import (
     JOB_RUNNING,
     AsyncJob,
 )
+from app.models.activity_log import ActivityLog
 from app.models.brief_cache import CACHE_TRAVEL, CACHE_WEATHER, BriefCache
 from app.models.audit_log import AuditLog
 from app.models.automation_run import (
@@ -49,6 +50,20 @@ from app.models.knowledge_item import (
     ITEM_TASK,
     KnowledgeItem,
 )
+from app.models.suggestion import (
+    ACTIVE_STATUSES,
+    ALL_STATUSES,
+    STATUS_ACCEPTED,
+    STATUS_COMPLETED,
+    STATUS_DISMISSED,
+    STATUS_DISPLAYED,
+    STATUS_EXPIRED,
+    STATUS_GENERATED,
+    STATUS_SNOOZED,
+    STATUS_VIEWED,
+    InvalidTransition,
+    Suggestion,
+)
 from app.models.sync_state import (
     CURSOR_DELTA,
     CURSOR_NEXT,
@@ -80,6 +95,20 @@ from app.models.connected_account import (
     CONNECTION_REVOKED,
     ConnectedAccount,
 )
+from app.models.device_token import (
+    ALLOWED_PLATFORMS,
+    PLATFORM_ANDROID,
+    PLATFORM_IOS,
+    DeviceToken,
+)
+from app.models.push_notification_log import (
+    NOTIFICATION_BRIEF_READY,
+    NOTIFICATION_GIFT,
+    NOTIFICATION_TRAVEL,
+    PushNotificationLog,
+)
+from app.models.subscription import Subscription
+from app.models.webhook_event import WebhookEvent
 from app.models.erasure_audit import EVENT_ACCOUNT_ERASED, ErasureAudit
 from app.models.family_member import (
     RELATIONSHIP_CHILD,
@@ -202,4 +231,27 @@ __all__ = [
     "JOB_COMPLETED",
     "JOB_FAILED",
     "JOB_CANCELLED",
+    "ActivityLog",
+    "DeviceToken",
+    "PLATFORM_IOS",
+    "PLATFORM_ANDROID",
+    "ALLOWED_PLATFORMS",
+    "PushNotificationLog",
+    "NOTIFICATION_BRIEF_READY",
+    "NOTIFICATION_TRAVEL",
+    "NOTIFICATION_GIFT",
+    "Subscription",
+    "WebhookEvent",
+    "Suggestion",
+    "InvalidTransition",
+    "ALL_STATUSES",
+    "ACTIVE_STATUSES",
+    "STATUS_GENERATED",
+    "STATUS_DISPLAYED",
+    "STATUS_VIEWED",
+    "STATUS_ACCEPTED",
+    "STATUS_DISMISSED",
+    "STATUS_SNOOZED",
+    "STATUS_COMPLETED",
+    "STATUS_EXPIRED",
 ]

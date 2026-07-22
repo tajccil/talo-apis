@@ -299,9 +299,13 @@ def test_collect_move_it_after_create_uses_memory(client, make_user, auth_header
     user = make_user()
     connect_account(user, [CAL])
     headers = auth_headers(user)
-    # If resolution tried to search here it would hit this empty list and fail to
-    # resolve; the assertion that it DOES resolve proves the memory path is used.
-    _mock_calendar_list(monkeypatch, [])
+    # Seed the live calendar with the remembered event so the update connector
+    # can merge "6 pm" onto its real start date (empty get → no silent no-op).
+    store = _mock_calendar_list(monkeypatch, [{
+        "id": "evt_created", "summary": "Standup",
+        "start": {"dateTime": "2026-07-07T17:00:00"},
+        "end": {"dateTime": "2026-07-07T18:00:00"},
+    }])
 
     seed_state = calendar_flow.enrich_execute_response(
         "calendar_create_event",
@@ -314,5 +318,9 @@ def test_collect_move_it_after_create_uses_memory(client, make_user, auth_header
     r = _collect(client, headers, "move it to 6 pm", state=seed_state)
     assert r["intent"] == "update_calendar_event"
     assert r["complete"] is True
-    assert r["executed"] is True
+    assert r["executed"] is True, r
     assert r["success"]["event_id"] == "evt_created"
+    # The PATCH must have moved the start to 18:00 on the same day.
+    patched = store["evt_created"]
+    start = (patched.get("start") or {})
+    assert "18:00" in str(start.get("dateTime") or start)

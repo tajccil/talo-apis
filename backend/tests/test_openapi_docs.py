@@ -248,6 +248,21 @@ def test_reset_password_documents_new_password_not_password(spec):
     assert "password" not in schema["properties"]
 
 
+def test_password_minlength_matches_the_service_constant(spec):
+    """Guard the 8-vs-12 drift: the documented minLength for register/reset MUST
+    track password_service.MIN_PASSWORD_LENGTH, the real validation source."""
+    from app.auth.password_service import MIN_PASSWORD_LENGTH
+
+    register = spec["paths"]["/api/auth/register"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["properties"]["password"]
+    reset = spec["paths"]["/api/auth/reset-password"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["properties"]["new_password"]
+    assert register["minLength"] == MIN_PASSWORD_LENGTH
+    assert reset["minLength"] == MIN_PASSWORD_LENGTH
+
+
 def test_attachment_upload_is_multipart_not_json(spec):
     body = spec["paths"]["/api/chat/attachments"]["post"]["requestBody"]
     assert "multipart/form-data" in body["content"]
@@ -267,6 +282,16 @@ def test_every_post_and_patch_route_declares_a_body_or_is_deliberate(spec):
         ("/api/connections/{service}/disconnect", "post"),
         ("/api/automation/workflows/{workflow_id}/run", "post"),
         ("/api/automation/orchestrate/{run_id}/continue", "post"),
+        ("/api/suggestions/{suggestion_id}/view", "post"),
+        ("/api/suggestions/{suggestion_id}/accept", "post"),
+        ("/api/suggestions/{suggestion_id}/dismiss", "post"),
+        ("/api/suggestions/{suggestion_id}/expire", "post"),
+        ("/api/suggestions/{suggestion_id}/archive", "post"),
+        ("/api/suggestions/{suggestion_id}/complete", "post"),
+        ("/api/suggestions/generate", "post"),
+        # Checkout is deliberately body-less: auth via session, idempotency via the
+        # Idempotency-Key header (US-E7-API-2).
+        ("/api/billing/checkout", "post"),
     }
 
 
