@@ -38,6 +38,17 @@ def _automation_limit():
     return current_app.config["AUTOMATION_RATE_LIMIT"]
 
 
+def _celery_workers_reachable() -> bool:
+    """True when at least one Celery worker answers ping (short timeout)."""
+    try:
+        from app.tasks.celery_app import celery
+
+        replies = celery.control.inspect(timeout=0.5).ping()
+        return bool(replies)
+    except Exception:  # noqa: BLE001 - broker/inspect failures => treat as no workers
+        return False
+
+
 @automation_bp.before_request
 def _check_enabled():
     if not current_app.config.get("GOOGLE_AUTOMATION_ENABLED", True):
@@ -235,10 +246,20 @@ def chat_stream():
     # endpoint emits in-process (meta/chunk/done/saved/error), so the frontend
     # contract is byte-identical. We SUBSCRIBE before dispatching so no early
     # event can be missed (pub/sub has no replay). Falls back to the in-process
-    # generator below when the queue is disabled or Redis is unavailable.
+    # generator below when the queue is disabled, Redis is unavailable, or no
+    # Celery worker answers ping (local flask-only bring-up: Redis up, workers
+    # down — otherwise ``.delay()`` succeeds and SSE heartbeats forever).
     from app.tasks import events as job_events
 
-    if config.get("QUEUE_ENABLED") and job_events.available():
+    use_queue = bool(config.get("QUEUE_ENABLED") and job_events.available())
+    if use_queue and not _celery_workers_reachable():
+        current_app.logger.warning(
+            "chat/stream: QUEUE_ENABLED but no Celery workers reachable; "
+            "falling back to in-process reply"
+        )
+        use_queue = False
+
+    if use_queue:
         from app.models import JOB_KIND_CHAT, JOB_QUEUED, AsyncJob
         from app.tasks.llm_tasks import run_llm_job
 
