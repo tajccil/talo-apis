@@ -53,6 +53,8 @@ def test_microsoft_login_redirects_with_pkce_and_state(client, app, make_user, a
     assert query["state"]
     assert "login.microsoftonline.com" in url
     assert "Calendars.Read" in query["scope"]
+    assert query["login_hint"] == user.email
+    assert query["prompt"] == "select_account"
 
 
 def test_microsoft_login_reports_missing_config(client, app, make_user, auth_headers):

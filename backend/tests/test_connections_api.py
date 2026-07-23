@@ -42,6 +42,11 @@ def test_connect_returns_authorization_url(client, app, make_user, auth_headers)
     requested_scopes = set(query["scope"][0].split(" "))
     assert set(scope_registry.scopes_for("calendar")) <= requested_scopes
     assert not any("gmail" in s for s in requested_scopes)
+    # Prefer the Talo-signed-in email; force account picker so Custom Tabs do not
+    # silently continue with a different Google session on the phone.
+    assert query["login_hint"] == [user.email]
+    assert "select_account" in query["prompt"][0]
+    assert "consent" in query["prompt"][0]
 
 
 def test_connect_reports_missing_oauth_config(client, app, make_user, auth_headers):

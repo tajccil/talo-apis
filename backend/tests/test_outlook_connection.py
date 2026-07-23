@@ -104,14 +104,20 @@ def test_an_outlook_grant_does_not_make_google_calendar_look_connected(app, make
 
 # --- connect routes to the right provider --------------------------------
 def test_connecting_outlook_goes_to_microsoft_not_google(client, app, make_user, auth_headers):
+    from urllib.parse import parse_qs, urlparse
+
     _configure_ms(app)
+    user = make_user()
     response = client.post("/api/connections/outlook_calendar/connect",
-                           headers=auth_headers(make_user()), json={})
+                           headers=auth_headers(user), json={})
     assert response.status_code == 200
 
     url = response.get_json()["authorization_url"]
     assert "login.microsoftonline.com" in url
     assert "accounts.google.com" not in url
+    query = parse_qs(urlparse(url).query)
+    assert query["login_hint"] == [user.email]
+    assert query["prompt"] == ["select_account"]
 
 
 def test_connecting_gmail_still_goes_to_google(client, app, make_user, auth_headers):

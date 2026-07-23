@@ -478,6 +478,7 @@ def login_microsoft():
         flow=msauth.FLOW_CONNECT,
         user_id=str(g.current_user.id),
         service="outlook_calendar",
+        login_hint=g.current_user.email,
         return_to=resolve_return_to(return_to),
         redirect_uri=_microsoft_redirect_uri(),
     )

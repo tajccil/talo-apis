@@ -98,6 +98,8 @@ def build_authorization_url(
     return_to: str | None = None,
     redirect_uri: str | None = None,
     service: str | None = None,
+    login_hint: str | None = None,
+    prompt: str | None = "select_account",
 ) -> tuple[str, str]:
     """Return (authorization_url, state) for a sign-in or connect flow (PKCE S256).
 
@@ -110,6 +112,10 @@ def build_authorization_url(
     ``service`` is the scope_registry key (e.g. ``microsoft_teams``) so the
     callback can redirect with ``connected=<service>`` and verify the token
     actually includes that service's required scopes.
+
+    ``login_hint`` + ``prompt=select_account`` steer Chrome Custom Tabs away from
+    silently continuing with a different Microsoft account already signed in on
+    the device (Talo JWT email is not visible to Entra without these params).
     """
     if flow == FLOW_CONNECT and not user_id:
         raise ValueError("A connect flow requires the user_id to attach the account to.")
@@ -142,6 +148,10 @@ def build_authorization_url(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
+    if login_hint:
+        params["login_hint"] = login_hint
+    if prompt:
+        params["prompt"] = prompt
     return f"{_AUTH_URI_TMPL.format(tenant=_tenant())}?{urlencode(params)}", state
 
 

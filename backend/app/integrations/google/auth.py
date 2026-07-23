@@ -99,7 +99,10 @@ def build_authorization_url(
         "code_challenge_method": "S256",
         "access_type": "offline",
         "include_granted_scopes": "true",
-        "prompt": "consent",
+        # select_account: Chrome Custom Tabs reuse the last Google session; without
+        # this, login_hint is often ignored when another account is already signed in.
+        # consent: still required so incremental connect can obtain a refresh token.
+        "prompt": "select_account consent",
     }
     if login_hint:
         params["login_hint"] = login_hint
