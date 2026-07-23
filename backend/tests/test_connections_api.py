@@ -47,6 +47,18 @@ def test_connect_returns_authorization_url(client, app, make_user, auth_headers)
     assert query["login_hint"] == [user.email]
     assert "select_account" in query["prompt"][0]
     assert "consent" in query["prompt"][0]
+    # Workspace-style emails get hd= so Chrome's @gmail session is de-prioritized.
+    assert query["hd"] == ["example.com"]
+
+
+def test_connect_gmail_user_skips_hd(client, app, make_user, auth_headers):
+    from urllib.parse import parse_qs, urlparse
+
+    user = make_user(email="person@gmail.com")
+    r = client.post("/api/connections/calendar/connect", headers=auth_headers(user))
+    query = parse_qs(urlparse(r.get_json()["authorization_url"]).query)
+    assert query["login_hint"] == ["person@gmail.com"]
+    assert "hd" not in query
 
 
 def test_connect_reports_missing_oauth_config(client, app, make_user, auth_headers):

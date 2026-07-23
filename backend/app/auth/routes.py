@@ -733,13 +733,33 @@ def _handle_connect(state: dict, tokens: dict, granted: list[str]):
         if user is None or str(user.id) != str(state_user_id):
             return _frontend_redirect("/dashboard", base=web_base, connect_error="session_mismatch")
 
-    sub = None
+    # Prefer the Google account that matches Talo sign-in. Chrome Custom Tabs
+    # often complete consent as a different Chrome-session account; reject that
+    # so we never store the wrong grant under this user.
+    connected_sub = None
     if tokens.get("id_token"):
         try:
-            sub = gauth.verify_id_token(tokens["id_token"]).get("sub")
+            connected_sub = gauth.verify_id_token(tokens["id_token"]).get("sub")
         except Exception:
-            sub = None
-    sub = sub or user.google_subject_id
+            connected_sub = None
+    if (
+        user.google_subject_id
+        and connected_sub
+        and connected_sub != user.google_subject_id
+    ):
+        log.warning(
+            "google connect: account mismatch user_sub=%s connected_sub=%s user_email=%s",
+            user.google_subject_id,
+            connected_sub,
+            user.email,
+        )
+        if mobile_return:
+            return redirect_to_client(mobile_return, connect_error="google_account_mismatch")
+        return _frontend_redirect(
+            "/dashboard", base=web_base, connect_error="google_account_mismatch"
+        )
+
+    sub = connected_sub or user.google_subject_id
 
     token_manager.save_connection(
         user=user,

@@ -34,6 +34,24 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 FLOW_SIGNIN = "signin"
 FLOW_CONNECT = "connect"
 
+# Personal Google accounts — do not set OAuth ``hd`` (hosted-domain) for these.
+_CONSUMER_EMAIL_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
+
+
+def hosted_domain_for_hint(login_hint: str | None) -> str | None:
+    """Return a Google Workspace ``hd`` value when ``login_hint`` is not consumer Gmail.
+
+    Chrome Custom Tabs reuse the phone's Chrome Google session. ``login_hint`` is
+    soft; for Workspace emails, ``hd`` steers the account chooser away from a
+    personal @gmail.com session that is already signed into Chrome.
+    """
+    if not login_hint or "@" not in login_hint:
+        return None
+    domain = login_hint.rsplit("@", 1)[-1].strip().lower()
+    if not domain or domain in _CONSUMER_EMAIL_DOMAINS:
+        return None
+    return domain
+
 REQUIRED_OAUTH_CONFIG = (
     "GOOGLE_OAUTH_CLIENT_ID",
     "GOOGLE_OAUTH_CLIENT_SECRET",
@@ -106,6 +124,9 @@ def build_authorization_url(
     }
     if login_hint:
         params["login_hint"] = login_hint
+        hd = hosted_domain_for_hint(login_hint)
+        if hd:
+            params["hd"] = hd
     return f"{AUTH_URI}?{urlencode(params)}", state
 
 

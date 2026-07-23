@@ -7,6 +7,8 @@ own separate grant. Which consent screen a user sees is decided by the service's
 """
 from __future__ import annotations
 
+from urllib.parse import parse_qs, urlparse
+
 from flask import Blueprint, current_app, g, jsonify, request
 
 from app.auth.client_redirect import backend_redirect_uri, origin_allowed, resolve_return_to
@@ -91,6 +93,13 @@ def connect(service: str):
                 current_app.config["MICROSOFT_OAUTH_REDIRECT_URI"],
             ),
         )
+        query = parse_qs(urlparse(url).query)
+        current_app.logger.info(
+            "microsoft connect auth url has login_hint=%s prompt=%s service=%s",
+            (query.get("login_hint") or [None])[0],
+            (query.get("prompt") or [None])[0],
+            service,
+        )
         return jsonify({"requires_oauth": True, "authorization_url": url})
 
     missing = gauth.missing_oauth_config()
@@ -108,6 +117,14 @@ def connect(service: str):
         redirect_uri=backend_redirect_uri(
             "/api/google/oauth/callback", current_app.config["GOOGLE_OAUTH_REDIRECT_URI"]
         ),
+    )
+    query = parse_qs(urlparse(url).query)
+    current_app.logger.info(
+        "google connect auth url has login_hint=%s prompt=%s hd=%s service=%s",
+        (query.get("login_hint") or [None])[0],
+        (query.get("prompt") or [None])[0],
+        (query.get("hd") or [None])[0],
+        service,
     )
     return jsonify({"requires_oauth": True, "authorization_url": url})
 
