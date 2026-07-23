@@ -189,9 +189,9 @@ class MapsConnector(GoogleConnector):
         } for p in resp.json().get("places", [])]
         if places:
             top = places[0]
+            addr = f" ({top['address']})" if top.get("address") else ""
             summary = (f"I found {len(places)} place{'s' if len(places) != 1 else ''} for "
-                       f"'{query}'. The top result is {top['name']}"
-                       f"{f' ({top['address']})' if top.get('address') else ''}.")
+                       f"'{query}'. The top result is {top['name']}{addr}.")
         else:
             summary = (f"I couldn't find any places for '{query}'. "
                        "Make sure the Places API is enabled for the server's Google Maps key.")
