@@ -162,21 +162,41 @@ def _current_weather(user, date_key: str, cache_ttl_seconds: int) -> dict | None
     return weather
 
 
+def _weather_from_travel(travel: dict | None) -> dict | None:
+    """Use destination weather embedded in a travel plan when live weather is missing."""
+    if not travel:
+        return None
+    w = travel.get("weather")
+    return w if isinstance(w, dict) and w else None
+
+
 def _next_travel(user, events: list[dict], now_utc: datetime, tz,
                  date_key: str, cache_ttl_seconds: int) -> dict | None:
-    """A leave-by plan for the next upcoming event today that has a location."""
+    """Leave-by plan for the next upcoming event with a location or saved travel."""
     from app.models import CACHE_TRAVEL, brief_cache
+    from app.models.event_travel import get_event_travel, save_event_travel
     from app.travel import travel_planner
 
     target_ev = None
     for e in events:
-        loc = (e.get("location") or "").strip()
         starts = travel_planner._parse_dt(e.get("start_time"))
-        if loc and starts and starts >= now_utc:
+        if not starts or starts < now_utc:
+            continue
+        eid = e.get("id") or e.get("event_id")
+        if eid:
+            stored = get_event_travel(user, eid)
+            if stored:
+                stored_arrive = travel_planner._parse_dt(stored.get("arrive_by"))
+                if not stored_arrive or abs((stored_arrive - starts).total_seconds()) <= 120:
+                    return stored
+        loc = (e.get("location") or "").strip()
+        if loc:
             target_ev = e
             break
+
     if not target_ev:
         return None
+
     uid = str(user.id)
     key = f"{date_key}:{target_ev['location']}:{target_ev.get('start_time')}"
     cached = brief_cache.cache_get(uid, CACHE_TRAVEL, key)
@@ -192,6 +212,15 @@ def _next_travel(user, events: list[dict], now_utc: datetime, tz,
         return None
     if travel:
         brief_cache.cache_set(uid, CACHE_TRAVEL, key, travel, cache_ttl_seconds)
+        eid = target_ev.get("id") or target_ev.get("event_id")
+        if eid:
+            save_event_travel(
+                user,
+                event_id=str(eid),
+                destination=target_ev["location"],
+                start_time=target_ev.get("start_time"),
+                travel=travel,
+            )
     return travel
 
 
@@ -217,12 +246,14 @@ def _enrich(brief: dict, user, events: list[dict], tz, target: date,
     suggestions: list[str] = []
 
     weather = _current_weather(user, date_key, cache_ttl_seconds)
+    travel = _next_travel(user, events, now_utc, tz, date_key, cache_ttl_seconds)
+    if not weather:
+        weather = _weather_from_travel(travel)
     if weather:
         brief["weather"] = weather
         if travel_planner._weather_is_wet(weather):
             suggestions.append("Rain is likely today — keep an umbrella handy and allow extra travel time.")
 
-    travel = _next_travel(user, events, now_utc, tz, date_key, cache_ttl_seconds)
     if travel:
         brief["travel"] = travel
         # The plan already phrases the leave-by advice; surface it as the lead

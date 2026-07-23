@@ -70,6 +70,32 @@ def test_engine_saves_suggestion_with_generated_status(monkeypatch, user):
     assert saved.status == STATUS_GENERATED
 
 
+def test_engine_refresh_does_not_duplicate_active(monkeypatch, user):
+    from app.models.suggestion import ACTIVE_STATUSES
+
+    _rules(monkeypatch, _MockRule("only_one", fires=True, priority=1))
+    first = suggestion_engine.run_suggestion_engine(user, {}, {})
+    second = suggestion_engine.run_suggestion_engine(user, {}, {})
+    assert first is not None and second is not None
+    assert first.id == second.id
+    active = Suggestion.objects(user_id=str(user.id), status__in=list(ACTIVE_STATUSES))
+    assert active.count() == 1
+
+
+def test_engine_refresh_expires_other_active_sources(monkeypatch, user):
+    from app.models.suggestion import ACTIVE_STATUSES, STATUS_EXPIRED
+
+    _rules(monkeypatch, _MockRule("alpha", fires=True, priority=1))
+    first = suggestion_engine.run_suggestion_engine(user, {}, {})
+    _rules(monkeypatch, _MockRule("beta", fires=True, priority=9))
+    second = suggestion_engine.run_suggestion_engine(user, {}, {})
+    assert second.source == "beta"
+    assert first.id != second.id
+    first.reload()
+    assert first.status == STATUS_EXPIRED
+    assert Suggestion.objects(user_id=str(user.id), status__in=list(ACTIVE_STATUSES)).count() == 1
+
+
 def test_one_raising_rule_does_not_stop_the_others(monkeypatch, user):
     _rules(
         monkeypatch,

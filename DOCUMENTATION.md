@@ -254,13 +254,18 @@ suggestion will do / still needs).
 disambiguation → optional attach to a location-less upcoming calendar event →
 [`travel_planner.plan_travel`](backend/app/travel/travel_planner.py) (Epic E3).
 
+After every successful calendar **create/update** (including conflict-resolved
+time changes), the same module's `enrich_after_calendar_write` auto-resolves
+place-like titles/locations, persists `location` on the event, plans travel,
+and warms the brief travel cache so **`GET /api/brief`** returns a populated
+`travel` object.
+
 - Reply kinds: `place_confirm`, `place_selection`, `event_location_confirm`,
   `travel_plan`, `place_not_found`.
 - State: `calendar_context.pending_destination` (round-trip with `state`).
-- Daily Brief does **not** infer destinations; it only reads event `location`
-  and then fills `travel` + travel lines in `suggestions`.
-- Details and manual test steps: [API_DOCUMENTATION.md](API_DOCUMENTATION.md) §7
-  *Destination-aware travel*; tests in `tests/test_destination_travel.py`.
+- Details and which E3 APIs to hit: [API_DOCUMENTATION.md](API_DOCUMENTATION.md) §7
+  *Destination-aware travel* / *Which Epic E3 APIs to test*;
+  tests in `tests/test_destination_travel.py`.
 
 ### 7.5 Workflows
 [workflow_service.py](backend/app/automation/workflow_service.py) is CRUD for

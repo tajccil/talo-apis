@@ -30,7 +30,7 @@ def _q(
 
 # Static fallback suggestions for common "what should I call it?" fields, used
 # when the LLM does not supply its own context-aware list.
-_EVENT_TITLES = ["Interview", "Project meeting", "1:1", "Team sync", "Client call", "Doctor appointment"]
+_EVENT_TITLES: list[str] = []
 _TASK_TITLES = ["Follow up with client", "Prepare report", "Review pull request", "Send invoice", "Plan sprint"]
 
 

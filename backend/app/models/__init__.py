@@ -41,6 +41,7 @@ from app.models.chat_message import ROLE_ASSISTANT, ROLE_USER, ChatMessage
 from app.models.conversation import Conversation
 from app.models.conversation_embedding import ConversationEmbedding
 from app.models.conversation_summary import ConversationSummary
+from app.models.event_travel import EventTravel
 from app.models.ios_synced_event import IosSyncedEvent
 from app.models.knowledge_item import (
     ITEM_CONTACT,

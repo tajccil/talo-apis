@@ -216,6 +216,11 @@ def chat_stream():
     if not str(message).strip():
         return jsonify({"error": "bad_request", "message": "'message' is required."}), 400
 
+    current_app.logger.info(
+        "[Message] User message received conversation_id=%s message=%r",
+        conversation_id, str(message)[:80],
+    )
+
     user = g.current_user
     config = current_app.config
     # Capture the client IP in the request context now: the worker replay and the
@@ -473,6 +478,44 @@ def approve():
     )
     if chat_state:
         outcome["chat_state"] = chat_state
+    # Epic E3 post-write travel enrichment (create/update, including rescheduled times).
+    from app.automation import destination_travel
+    if tool in destination_travel.CALENDAR_TRAVEL_ENRICH_TOOLS:
+        try:
+            enrich = destination_travel.enrich_after_calendar_write(
+                g.current_user, tool=tool, payload=params, result=outcome.get("result"),
+            )
+        except Exception:  # noqa: BLE001
+            enrich = None
+        if enrich and enrich.get("status") in (
+            "needs_place_selection", "needs_title_clarification",
+        ):
+            outcome["needs_place_selection"] = enrich.get("status") == "needs_place_selection"
+            outcome["needs_title_clarification"] = (
+                enrich.get("status") == "needs_title_clarification"
+            )
+            outcome["places"] = enrich.get("places")
+            outcome["suggestions"] = enrich.get("suggestions") or []
+            tip = enrich.get("message")
+            if tip:
+                outcome["summary"] = f"{outcome.get('summary') or ''}\n\n{tip}".strip()
+            pending = enrich.get("pending")
+            if pending and chat_state and isinstance(chat_state.get("calendar_context"), dict):
+                chat_state["calendar_context"][destination_travel.PENDING_KEY] = pending
+                outcome["chat_state"] = chat_state
+            elif pending:
+                outcome["chat_state"] = {
+                    "calendar_context": {destination_travel.PENDING_KEY: pending},
+                }
+        elif enrich and enrich.get("travel"):
+            outcome["travel"] = enrich["travel"]
+            outcome["suggestions"] = enrich.get("suggestions") or []
+            tip = enrich.get("summary")
+            if tip:
+                outcome["summary"] = f"{outcome.get('summary') or ''}\n\n{tip}".strip()
+            if chat_state and isinstance(chat_state.get("calendar_context"), dict):
+                chat_state["calendar_context"]["last_travel"] = enrich["travel"]
+                outcome["chat_state"] = chat_state
     return jsonify(outcome)
 
 

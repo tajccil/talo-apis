@@ -38,6 +38,7 @@ from app.automation import (
     knowledge_reply,
     llm_extractor,
     location as location_mod,
+    meeting_workflow,
     pipeline_trace,
     read_response,
     reasoning,
@@ -212,6 +213,9 @@ def _remember_email_context(conversation_id, results: list[dict]) -> None:
 _CALENDAR_MEMORY_KEYS = (
     "last_selected_event", "last_updated_event", "last_created_event",
     "last_viewed_event", "last_search_results", "last_person",
+    # Active contact after a successful search/show — "delete her" / "update
+    # Shruthi's email" without repeating the search.
+    "last_contact", "last_contact_results",
     # The before/after snapshot of the most recent update/delete, so "what did
     # you change?" answers from it (see action_summary.change_answer).
     "last_change",
@@ -396,6 +400,24 @@ def _looks_like_confirm_answer(message: str) -> bool:
     )
 
 
+def _offtopic_while_pending(message: str, conversation_id, schema, collected, asked,
+                            calendar_context, referenced) -> dict:
+    """Answer an out-of-domain mid-collection question without re-asking the slot.
+
+    Preserves the incomplete workflow in ``state`` (and stashes ``pending_action``)
+    so a later slot answer or "continue" can resume — never corrupts collected.
+    """
+    _remember_pending_action(conversation_id, schema.intent, collected, asked)
+    chat = smalltalk.reply(message)
+    return {
+        "matched": False,
+        "reply": chat["kind"],
+        "message": chat["message"],
+        "state": _build_state(schema.intent, collected, list(asked or []), calendar_context),
+        "referenced_attachment": referenced,
+    }
+
+
 # Cancellation replies per pending-confirm kind. Flows that already had their own
 # "cancelled" reply keep it (so existing clients/tests render the same thing);
 # everything else — general slot-filling, the "anyone else?" round, the provider
@@ -438,7 +460,7 @@ def _cancel_pending_workflow(conversation_id, calendar_context: dict, referenced
 
     for key in ("pending_conflict", "pending_attendee_confirm", "pending_attendee_email",
                 "pending_delete_scope", "pending_provider", "pending_contact_write",
-                "pending_destination",
+                "pending_destination", PENDING_PHONE_LOOKUP,
                 "_pending_attendee_hint", "_attendee_name_queue"):
         calendar_context.pop(key, None)
     _clear_pending_action(conversation_id)
@@ -492,6 +514,26 @@ def _resume_destination_travel(
     stage = pending.get("stage")
     carried_collected = carried_collected or {}
 
+    # User rejects the current interpretation — drop travel pending so the
+    # message can be re-routed with full conversation context.
+    if destination_travel.is_interpretation_correction(message):
+        calendar_context.pop(destination_travel.PENDING_KEY, None)
+        if pending.get("after_write") and not re.search(r"\bi\s+meant\b", message or "", re.I):
+            return {
+                "matched": False,
+                "reply": "interpretation_corrected",
+                "message": (
+                    "Understood — I won't plan travel from that. "
+                    "Tell me what you meant and I'll take it from there."
+                ),
+                "state": calendar_flow.state_with_calendar_context(
+                    None, {}, [], calendar_context,
+                ),
+                "referenced_attachment": referenced,
+            }
+        # "I meant …" — clear pending and fall through to normal routing.
+        return None
+
     def _finish(place: dict, event: dict | None) -> dict:
         calendar_context.pop(destination_travel.PENDING_KEY, None)
         return _destination_travel_reply(
@@ -504,12 +546,55 @@ def _resume_destination_travel(
         )
 
     def _after_place(place: dict) -> dict:
+        # Post-write enrichment already has a calendar event — skip attach prompt.
+        if pending.get("after_write") and pending.get("event"):
+            calendar_context.pop(destination_travel.PENDING_KEY, None)
+            return _destination_travel_reply(
+                calendar_context,
+                destination_travel.complete_after_write_place(
+                    user, place, pending, now=now, tzinfo=tzinfo,
+                ),
+                referenced,
+                clear_pending=True,
+            )
         nxt = destination_travel.after_place_chosen(
             user, place, now=now, tzinfo=tzinfo,
         )
         if nxt.get("proceed_travel"):
             return _finish(place, None)
         return _destination_travel_reply(calendar_context, nxt, referenced)
+
+    if stage == destination_travel.STAGE_TITLE_MEANING:
+        meaning = destination_travel.interpret_title_meaning_reply(message)
+        override = None
+        if meaning is None:
+            # Free-text place name after clarification ("Apollo Clinic").
+            text = (message or "").strip()
+            if (
+                len(text) >= 2
+                and not slot_filler.is_decline(text)
+                and not slot_filler.is_affirmation(text)
+                and not _looks_like_confirm_answer(text)
+            ):
+                meaning = "place"
+                override = text
+            else:
+                # Re-ask rather than dropping the clarification.
+                return _destination_travel_reply(
+                    calendar_context,
+                    destination_travel.build_title_meaning_clarification(
+                        pending.get("event") or {},
+                        pending.get("label") or "",
+                    ),
+                    referenced,
+                )
+        calendar_context.pop(destination_travel.PENDING_KEY, None)
+        payload = destination_travel.continue_after_title_meaning(
+            user, pending, meaning, now=now, tzinfo=tzinfo, override_query=override,
+        )
+        return _destination_travel_reply(
+            calendar_context, payload, referenced, clear_pending=True,
+        )
 
     if stage in (
         destination_travel.STAGE_PLACE_CONFIRM,
@@ -538,11 +623,12 @@ def _resume_destination_travel(
                     destination_travel.build_place_confirm(place, query),
                     referenced,
                 )
-            return _destination_travel_reply(
-                calendar_context,
-                destination_travel.build_place_selection(places, query),
-                referenced,
-            )
+            sel = destination_travel.build_place_selection(places, query)
+            if pending.get("after_write") and pending.get("event"):
+                sel = destination_travel.build_after_write_place_selection(
+                    places, query, pending["event"],
+                )
+            return _destination_travel_reply(calendar_context, sel, referenced)
 
         place = destination_travel.pick_place_from_reply(message, pending)
         if place is None:
@@ -877,11 +963,20 @@ def _route_contact_tool(message: str) -> str:
         re.search(r"\badd\b", low) and domain_router._CONTACT_NOUN_RE.search(low)
     ):
         return "contacts_create_contact"
+    # Explicit search verbs → search tool (even with no name yet — slot-fill asks).
+    if _CONTACT_SEARCH_CUE_RE.search(low):
+        return "contacts_search_contacts"
     # List phrasing wins over residual token extraction (Bug: "what contacts do
     # I have" misread as a named search for leftover filler).
     if _is_contacts_list_request(message):
         return "contacts_list_contacts"
     # A named target -> search that person; otherwise list the whole book.
+    # Reverse phone asks ("whose number is this?") without digits go to search
+    # so the ask/pending handler can prompt — never dump the whole address book.
+    if _is_reverse_phone_ask(message):
+        return "contacts_search_contacts"
+    if domain_router._BARE_PHONE_RE.match(message or ""):
+        return "contacts_search_contacts"
     return "contacts_search_contacts" if slot_filler.extract_person_query(message) else "contacts_list_contacts"
 
 
@@ -1209,6 +1304,121 @@ _CREATE_ATTENDEE_TOOLS = (
     "outlook_calendar_create_event", "outlook_calendar_create_meeting",
 )
 
+# Create-family tools/intents that must keep collected slots across a mid-turn
+# reclassify (create_reminder shares calendar_create_event; meet ↔ event).
+_CREATE_FAMILY_TOOLS = frozenset({
+    "calendar_create_event", "meet_create_meeting",
+    "outlook_calendar_create_event", "outlook_calendar_create_meeting",
+})
+_CREATE_FAMILY_INTENTS = frozenset({
+    "create_calendar_event", "create_meeting", "create_reminder",
+    "create_calendar_event_outlook", "create_meeting_outlook",
+})
+
+
+def _parse_reminder_offset_minutes(message: str) -> int | None:
+    """Optional popup offset from phrases like 'remind me 15 minutes before'."""
+    text = message or ""
+    m = re.search(
+        r"(\d{1,3})\s*(?:min(?:ute)?s?)\s*(?:before)?|"
+        r"(?:remind(?:\s+me)?|reminder)\s+(?:me\s+)?(\d{1,3})\s*(?:min(?:ute)?s?)",
+        text, re.I,
+    )
+    if m:
+        return int(m.group(1) or m.group(2))
+    if re.search(r"\b(?:an?\s+)?hour\s+before\b", text, re.I):
+        return 60
+    if re.search(r"\b(?:half\s+an?\s+hour|30\s*min)\s+before\b", text, re.I):
+        return 30
+    return None
+
+
+def _is_create_family_continuation(current_schema, switch_name: str | None) -> bool:
+    """True when a mid-collection reclassify must KEEP slots, not wipe them.
+
+    ``create_reminder`` is an *intent* that shares ``calendar_create_event`` —
+    comparing the raw string to ``schema.tool`` falsely treated it as a switch
+    and replaced ``collected`` with ``{}`` (the forgotten-title/time bug).
+    """
+    if not current_schema or not switch_name:
+        return False
+    if current_schema.tool not in _CREATE_FAMILY_TOOLS and current_schema.intent not in _CREATE_FAMILY_INTENTS:
+        return False
+    if switch_name == "create_reminder":
+        return True
+    new_schema = intent_schemas.resolve(switch_name)
+    if new_schema is None:
+        return False
+    if new_schema.tool == current_schema.tool:
+        return True
+    if (
+        new_schema.tool in _CREATE_FAMILY_TOOLS
+        and current_schema.tool in _CREATE_FAMILY_TOOLS
+    ):
+        return True
+    if new_schema.intent in _CREATE_FAMILY_INTENTS:
+        return True
+    return False
+
+
+def _apply_create_family_continuation(schema, collected: dict, switch_name: str, message: str):
+    """Keep slots; optionally adopt meet schema or attach reminderMinutes."""
+    new_schema = intent_schemas.resolve(switch_name) if switch_name else None
+    if switch_name == "create_reminder" or (new_schema and new_schema.intent == "create_reminder"):
+        mins = _parse_reminder_offset_minutes(message)
+        if mins is not None:
+            collected["reminderMinutes"] = mins
+        elif "reminderMinutes" not in collected:
+            # Bare "add a reminder" mid-create → default 30 minutes before.
+            collected["reminderMinutes"] = 30
+        return schema, collected
+    if new_schema is not None and new_schema.tool != schema.tool and new_schema.tool in _CREATE_FAMILY_TOOLS:
+        # meet ↔ event: switch schema, preserve every collected slot.
+        return new_schema, dict(collected)
+    if new_schema is not None and new_schema.tool == schema.tool:
+        return new_schema, dict(collected)
+    return schema, collected
+
+
+def _try_attach_reminder_to_active_event(message: str, calendar_context: dict | None,
+                                         preferred_tool: str | None = None):
+    """Bind a bare 'set a reminder' to the active event via update + reminderMinutes.
+
+    Returns ``(schema, collected, asked)`` or ``None`` when this should stay a
+    fresh ``create_reminder`` (new subject, or no referenced event).
+    """
+    if reminder_resolution.has_new_reminder_subject(message):
+        return None
+    event = event_resolution.single_referenced_event(calendar_context or {})
+    if not isinstance(event, dict) or not event.get("id"):
+        return None
+    mins = _parse_reminder_offset_minutes(message)
+    if mins is None:
+        mins = 30
+    provider = str(event.get("provider") or "").lower()
+    if preferred_tool and str(preferred_tool).startswith("outlook_"):
+        tool = "outlook_calendar_update_event"
+    elif provider in ("microsoft", "outlook"):
+        tool = "outlook_calendar_update_event"
+    else:
+        tool = "calendar_update_event"
+    schema = intent_schemas.for_tool(tool)
+    if schema is None:
+        return None
+    collected = {
+        "event_id": event["id"],
+        "calendar_id": event.get("calendar_id") or "primary",
+        "reminderMinutes": mins,
+    }
+    summary = event.get("summary") or event.get("title")
+    if summary:
+        collected["title"] = summary
+    log.info(
+        "[Orchestrator] attach reminderMinutes=%s to event_id=%s",
+        mins, event.get("id"),
+    )
+    return schema, collected, []
+
 # Calendar write tools whose collected date/time must pass the past/duration
 # sanity checks before we compile a payload (create/meet/reminder share the
 # create tool; update can also move an event into the past or invert its times).
@@ -1491,6 +1701,50 @@ def _remember_person(calendar_context: dict, name: str | None, email: str | None
     reference ("invite him too") resolves without another contact search."""
     if email:
         calendar_context["last_person"] = {"name": name, "email": email}
+
+
+def _remember_contact(calendar_context: dict | None, contact: dict | None) -> None:
+    """Persist the active address-book contact for follow-up updates/deletes."""
+    if not isinstance(calendar_context, dict) or not isinstance(contact, dict):
+        return
+    public = _contact_public(contact) if contact.get("name") or contact.get("email") else None
+    if not public:
+        return
+    # Keep resource ids so a later write can target the same row.
+    slim = dict(public)
+    for key in ("resource_name", "contact_id", "service"):
+        if contact.get(key):
+            slim[key] = contact[key]
+    calendar_context["last_contact"] = slim
+
+
+def _active_contact_name(calendar_context: dict | None, message: str) -> str | None:
+    """Name of the active contact when the user refers to them without re-naming.
+
+    Handles "delete her", "update it", and bare CRUD that follows a single-result
+    search. Returns ``None`` when there is no active contact or the message names
+    someone else.
+    """
+    ctx = calendar_context if isinstance(calendar_context, dict) else {}
+    active = ctx.get("last_contact")
+    if not isinstance(active, dict):
+        return None
+    name = (active.get("name") or "").strip()
+    if not name:
+        return None
+    low = (message or "").strip().lower()
+    # Explicit other person in the message → do not override.
+    named = slot_filler.extract_person_query(message, prefer_name=True)
+    if named and named.casefold() not in name.casefold() and name.casefold() not in named.casefold():
+        return None
+    if named and (named.casefold() in name.casefold() or name.casefold() in named.casefold()):
+        return name
+    # Pronoun / bare "the contact" / update-delete without a new name.
+    if re.search(r"\b(her|him|them|it|that contact|this contact|the contact)\b", low):
+        return name
+    if not named and re.search(r"\b(delete|remove|update|change|edit)\b", low):
+        return name
+    return None
 
 
 def _attendee_name_map(calendar_context: dict) -> dict:
@@ -1994,6 +2248,21 @@ def collect(user, config, message: str, state: dict | None, now: datetime | None
     _attach_followups(user, config, message, conversation_id, result)
     _sync_pending_confirm(conversation_id, result)
     _sync_calendar_context(conversation_id, result)
+    if isinstance(result, dict):
+        st = result.get("state") if isinstance(result.get("state"), dict) else {}
+        ctx = st.get("calendar_context") if isinstance(st.get("calendar_context"), dict) else {}
+        slots = st.get("collected") if isinstance(st.get("collected"), dict) else result.get("collected")
+        filled = {
+            k: v for k, v in (slots or {}).items()
+            if v not in (None, "", [], {})
+        }
+        log.info(
+            "[Orchestrator] intent=%s stage=%s filled=%s reply=%s",
+            st.get("intent") or result.get("intent"),
+            ctx.get(meeting_workflow.STAGE_KEY) or "n/a",
+            sorted(filled.keys()),
+            result.get("reply") or ("ask" if result.get("ask") else result.get("tool")),
+        )
     return result
 
 
@@ -2082,6 +2351,7 @@ def _attach_followups(user, config, message: str, conversation_id, result) -> No
         history_text = conversation_context.build_history_text(history_messages)
         suggestions = conversation_context.follow_up_suggestions(
             config, None, history_text, message,
+            user=user, preferred_provider=_recall_provider(conversation_id),
         )
         if suggestions:
             result["suggestions"] = suggestions
@@ -2282,13 +2552,66 @@ def _normalize_phone(value: str | None) -> str:
     return re.sub(r"\D", "", value or "")
 
 
+def _phone_match_keys(digits: str) -> set[str]:
+    """Normalized variants for comparison (full digits + without country code).
+
+    Strips leading ``00`` / common country prefixes and also keeps the last 10
+    digits so ``8885851826``, ``+91 88858 51826`` and ``+91-8885851826`` match.
+    """
+    d = _normalize_phone(digits)
+    if not d:
+        return set()
+    keys = {d}
+    if d.startswith("00") and len(d) > 10:
+        keys.add(d[2:])
+        d = d[2:]
+    # Keep national number (last 10) when an international prefix is present.
+    if len(d) > 10:
+        keys.add(d[-10:])
+    # India (+91) and similar 1–3 digit country codes before a 10-digit local.
+    for prefix_len in (1, 2, 3):
+        if len(d) >= 10 + prefix_len:
+            keys.add(d[prefix_len:])
+    return {k for k in keys if len(k) >= 7}
+
+
+def _phones_match(query_digits: str, contact_digits: str) -> tuple[bool, bool]:
+    """Return ``(exact_digit_match, normalized_variant_match)``."""
+    q = _normalize_phone(query_digits)
+    c = _normalize_phone(contact_digits)
+    if not q or not c:
+        return False, False
+    if q == c:
+        return True, True
+    qk, ck = _phone_match_keys(q), _phone_match_keys(c)
+    if qk & ck:
+        return False, True
+    # Conservative suffix match for truncated queries (min 7 digits).
+    for a in qk:
+        for b in ck:
+            if len(a) >= 7 and len(b) >= 7 and (a.endswith(b) or b.endswith(a)):
+                return False, True
+    return False, False
+
+
+def _contact_phone_list(c: dict) -> list[str]:
+    phones = []
+    seen = set()
+    for p in (c.get("phones") or []):
+        if p and p not in seen:
+            seen.add(p)
+            phones.append(p)
+    primary = c.get("phone") or c.get("mobile_phone")
+    if primary and primary not in seen:
+        phones.insert(0, primary)
+    return phones
+
+
 def _gather_contacts(user) -> list[dict] | None:
     """Every REAL address-book contact (Google + Outlook / user-created), filtered
     of automated/notification/resource identities and de-duplicated by primary
-    email. Each row: name, given/family/nickname, primary email, all emails,
-    phone. Returns ``None`` when no contacts service is connected (so the caller
-    can fall back). Email senders, calendar attendees and the Person DB are NOT
-    consulted here — those are not contacts."""
+    email (or phone when email-less). Each row: name, emails, phone(s). Returns
+    ``None`` when no contacts service is connected."""
     connected = [
         (svc, tool_name) for svc, tool_name in
         (("contacts", "contacts_list_contacts"), ("outlook_contacts", "outlook_contacts_list_contacts"))
@@ -2296,7 +2619,8 @@ def _gather_contacts(user) -> list[dict] | None:
     ]
     if not connected:
         return None
-    seen: set[str] = set()
+    seen_email: set[str] = set()
+    seen_phone: set[str] = set()
     rows: list[dict] = []
     for svc, tool_name in connected:
         try:
@@ -2308,36 +2632,60 @@ def _gather_contacts(user) -> list[dict] | None:
             raw_emails = c.get("emails") or ([c["email"]] if c.get("email") else [])
             emails = [e.lower() for e in raw_emails if e and not _is_non_contact_address(e)]
             primary = emails[0] if emails else ""
-            if not primary or primary in seen:
+            phones = _contact_phone_list(c)
+            phone_keys = set()
+            for p in phones:
+                phone_keys |= _phone_match_keys(p)
+            if primary and primary in seen_email:
                 continue
-            seen.add(primary)
+            if not primary and phone_keys and phone_keys & seen_phone:
+                continue
+            if not primary and not phones:
+                # Nothing to identify the contact by — skip empty shells.
+                continue
+            if primary:
+                seen_email.add(primary)
+            seen_phone |= phone_keys
+            if phones:
+                log.info(
+                    "contacts.gather saved name=%r email=%s phones=%s",
+                    (c.get("display_name") or c.get("name") or "").strip(),
+                    primary or None, phones[:5],
+                )
             rows.append({
-                "name": (c.get("display_name") or c.get("name") or "").strip() or primary,
+                "name": (c.get("display_name") or c.get("name") or "").strip()
+                        or primary or (phones[0] if phones else "Unknown"),
                 "given": (c.get("given_name") or "").strip(),
                 "family": (c.get("family_name") or c.get("surname") or "").strip(),
                 "nickname": (c.get("nickname") or "").strip(),
                 "email": primary,
                 "emails": emails,
-                "phone": c.get("phone") or c.get("mobile_phone") or None,
-                # Provenance for a follow-up WRITE (update/delete): which
-                # connector holds this contact and its id there.
+                "phone": phones[0] if phones else None,
+                "phones": phones,
                 "service": svc,
-                "resource_name": c.get("resource_name"),  # Google People id
-                "contact_id": c.get("id"),                # Outlook contact id
+                "resource_name": c.get("resource_name"),
+                "contact_id": c.get("id"),
             })
     return rows
 
 
 def _contact_public(c: dict) -> dict:
     """The structured contact the client renders (result.contacts)."""
-    return {"name": c["name"], "email": c["email"], "phone": c.get("phone")}
+    return {
+        "name": c["name"],
+        "email": c.get("email") or None,
+        "phone": c.get("phone"),
+        "phones": c.get("phones") or ([c["phone"]] if c.get("phone") else []),
+    }
 
 
 def _contact_block(c: dict) -> str:
-    lines = [f"• {c['name']}"]
+    """Plain contact card — name, Phone, Email (Epic contact lookup format)."""
+    lines = [c["name"]]
+    phone = c.get("phone")
+    lines.append(f"Phone: {phone}" if phone else "Phone: Not available")
     if c.get("email"):
-        lines.append(f"  Email: {c['email']}")
-    lines.append(f"  Mobile: {c['phone'] if c.get('phone') else 'Not available'}")
+        lines.append(f"Email: {c['email']}")
     return "\n".join(lines)
 
 
@@ -2349,7 +2697,7 @@ def _contacts_list_answer(user, referenced, on_chunk):
     rows = _gather_contacts(user)
     if rows is None:
         return None
-    rows.sort(key=lambda c: (c["name"] or c["email"]).lower())
+    rows.sort(key=lambda c: (c["name"] or c.get("email") or "").lower())
     contacts = [_contact_public(c) for c in rows]
     if not contacts:
         msg = "I couldn't find any contacts."
@@ -2371,13 +2719,46 @@ _CONTACT_LOOKUP_RE = re.compile(
     r"|\b(?:phone|mobile|cell|contact)?\s*number\s+(?:of|for)\b"
     r"|\b(?:phone|mobile|cell)\s+number\b"
     r"|\b(?:email|e-?mail)\s+(?:address\s+)?(?:of|for)\b"
-    r"|\b(?:look\s*up|find|search(?:\s+for)?|dial|call|text)\b[^\d]*\d[\d\s\-().]{5,}",
+    r"|\b(?:look\s*up|find|search(?:\s+for)?|dial|call|text)\b[^\d]*\d[\d\s\-().]{5,}"
+    r"|\bwhose\s+(?:number|contact|phone|mobile)\b"
+    r"|\bwho\s+owns\b"
+    r"|\bidentify\s+this\s+(?:number|phone|contact)\b"
+    r"|\bsearch\s+number\b",
+    re.I,
+)
+
+PENDING_PHONE_LOOKUP = "pending_phone_lookup"
+
+_REVERSE_PHONE_ASK_RE = re.compile(
+    r"\bwhose\s+(?:number|contact|phone|mobile)(?:\s+is\s+(?:this|that))?\s*[.!?]*\s*$"
+    r"|\bwhose\s+(?:number|contact|phone|mobile)\s+is\s+(?:this|that)\b"
+    r"|\bwho(?:se)?\s+owns\s+this\s+(?:number|phone|contact)?\b"
+    r"|\bidentify\s+this\s+(?:number|phone|contact)\b"
+    r"|\bwhose\s+contact\s+is\s+this\b",
     re.I,
 )
 
 
 def _is_contact_lookup(message: str) -> bool:
     return bool(_CONTACT_LOOKUP_RE.search(message or ""))
+
+
+def _is_reverse_phone_ask(message: str) -> bool:
+    """True when the user asks to identify a number but hasn't supplied digits yet."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _normalize_phone(text) and len(_normalize_phone(text)) >= 7 and not re.search(r"[A-Za-z]{3,}", text):
+        return False  # bare / embedded number → search now, don't ask
+    # Has enough digits already in a sentence → single-turn search.
+    if len(_normalize_phone(text)) >= 7 and _REVERSE_PHONE_ASK_RE.search(text):
+        return False
+    if len(_normalize_phone(text)) >= 7 and re.search(
+        r"\b(?:whose|who\s+owns|find\s+contact|search\s+number|tell\s+me\s+whose)\b",
+        text, re.I,
+    ):
+        return False
+    return bool(_REVERSE_PHONE_ASK_RE.search(text))
 
 
 def _contact_search_query(message: str) -> str:
@@ -2391,35 +2772,47 @@ def _contact_search_query(message: str) -> str:
 
 def _contact_match_rank(c: dict, ql: str, qphone: str, phoneish: bool) -> int | None:
     """Rank a contact against a query (lower = better), or ``None`` for no match.
-    Exact name/nickname (0) > exact email (1) > name-token prefix (2) > name/
-    nickname substring (3) > email local-part substring (4) > phone (5)."""
+
+    Priority: exact phone → normalized phone → email → contact name (exact /
+    prefix / substring / email local-part).
+    """
     name = (c.get("name") or "").casefold()
     fields = {name, (c.get("given") or "").casefold(),
               (c.get("family") or "").casefold(), (c.get("nickname") or "").casefold()}
     fields.discard("")
-    emails = c.get("emails") or []
+    emails = [e.casefold() for e in (c.get("emails") or [])]
+    best_phone: int | None = None
     if phoneish and qphone:
-        cphone = _normalize_phone(c.get("phone"))
-        if cphone and (cphone.endswith(qphone) or qphone.endswith(cphone) or qphone in cphone):
-            return 5
+        for p in _contact_phone_list(c):
+            exact, normalized = _phones_match(qphone, p)
+            if exact:
+                best_phone = 0
+                break
+            if normalized:
+                best_phone = 1 if best_phone is None else min(best_phone, 1)
+        if best_phone is not None:
+            return best_phone
+        if not ql:
+            return None
     if not ql:
         return None
-    if ql in fields:
-        return 0
     if ql in emails:
-        return 1
+        return 2
+    if ql in fields:
+        return 3
     tokens = name.split()
     nick = (c.get("nickname") or "").casefold()
     if name.startswith(ql) or any(t.startswith(ql) for t in tokens) or (nick and nick.startswith(ql)):
-        return 2
-    if ql in name or (nick and ql in nick):
-        return 3
-    if any(ql in e.split("@", 1)[0] for e in emails):
         return 4
+    if ql in name or (nick and ql in nick):
+        return 5
+    if any(ql in e.split("@", 1)[0] for e in emails):
+        return 6
     return None
 
 
-def _contacts_search_answer(user, query: str, referenced, on_chunk):
+def _contacts_search_answer(user, query: str, referenced, on_chunk,
+                            calendar_context: dict | None = None):
     """Inline answer for a contact SEARCH ("find John's contact", "what's
     Rizwan's number", "look up 98765..."): matches real contacts by name /
     first / last / nickname / email / (normalized) phone, ranks exact matches
@@ -2431,31 +2824,158 @@ def _contacts_search_answer(user, query: str, referenced, on_chunk):
     q = (query or "").strip()
     ql = q.casefold()
     qphone = _normalize_phone(q)
-    phoneish = len(qphone) >= 4 and not re.search(r"[A-Za-z]{3,}", q)
+    phoneish = len(qphone) >= 7 and not re.search(r"[A-Za-z]{3,}", q)
 
     scored = []
     for c in rows:
         rank = _contact_match_rank(c, ql, qphone, phoneish)
         if rank is not None:
-            scored.append((rank, (c["name"] or c["email"]).lower(), c))
+            scored.append((rank, (c["name"] or c.get("email") or "").lower(), c))
     scored.sort(key=lambda t: (t[0], t[1]))
     matches = [c for _, _, c in scored]
+    # Email-only rows: refresh phones from the live People / Outlook search
+    # rather than fabricating numbers. No-op when the provider has none.
+    matches = [_enrich_contact_phones(user, c) for c in matches]
 
     if not matches:
-        msg = (f'I couldn\'t find a contact matching "{q}". '
-               "I searched by name, email and phone number — try a different name, "
-               "or add them to your contacts.")
+        if phoneish:
+            msg = f"I couldn't find any contact matching phone number {q}."
+        else:
+            msg = (f'I couldn\'t find a contact matching "{q}". '
+                   "I searched by name, email and phone number — try a different name, "
+                   "or add them to your contacts.")
         contacts: list[dict] = []
     else:
-        head = (f'Here is the contact matching "{q}":' if len(matches) == 1
-                else f'Here are the {len(matches)} contacts matching "{q}":')
-        msg = head + "\n\n" + "\n\n".join(_contact_block(c) for c in matches)
+        if phoneish and len(matches) == 1:
+            msg = _contact_block(matches[0])
+        elif phoneish:
+            msg = ("I found multiple contacts with that number:\n\n"
+                   + "\n\n".join(_contact_block(c) for c in matches))
+        else:
+            head = (f'Here is the contact matching "{q}":' if len(matches) == 1
+                    else f'Here are the {len(matches)} contacts matching "{q}":')
+            msg = head + "\n\n" + "\n\n".join(_contact_block(c) for c in matches)
         contacts = [_contact_public(c) for c in matches]
+        if isinstance(calendar_context, dict):
+            if len(matches) == 1:
+                _remember_contact(calendar_context, matches[0])
+                calendar_context.pop("last_contact_results", None)
+            else:
+                calendar_context["last_contact_results"] = contacts
+                calendar_context.pop("last_contact", None)
     _stream_words(msg, on_chunk)
-    return {"matched": False, "reply": "contacts_search", "message": msg,
-            "result": {"contacts": contacts, "count": len(contacts), "query": q,
-                       "display": "contact_list"},
-            "referenced_attachment": referenced}
+    out = {"matched": False, "reply": "contacts_search", "message": msg,
+           "result": {"contacts": contacts, "count": len(contacts), "query": q,
+                      "display": "contact_list"},
+           "referenced_attachment": referenced}
+    if isinstance(calendar_context, dict) and (
+        calendar_context.get("last_contact") or calendar_context.get("last_contact_results")
+    ):
+        out["state"] = calendar_flow.state_with_calendar_context(
+            None, {}, [], calendar_context,
+        )
+    return out
+
+
+def _enrich_contact_phones(user, contact: dict) -> dict:
+    """If a matched contact has email/name but no phone, re-query the live
+    address book once. Never invents a number — keeps null when provider has none."""
+    if _contact_phone_list(contact):
+        return contact
+    query = (contact.get("email") or contact.get("name") or "").strip()
+    if not query:
+        return contact
+    service = contact.get("service")
+    tool = None
+    if service == "contacts" and pp.has_service(user, "contacts"):
+        tool = "contacts_search_contacts"
+    elif service == "outlook_contacts" and pp.has_service(user, "outlook_contacts"):
+        tool = "outlook_contacts_search_contacts"
+    elif pp.has_service(user, "contacts"):
+        tool = "contacts_search_contacts"
+    elif pp.has_service(user, "outlook_contacts"):
+        tool = "outlook_contacts_search_contacts"
+    if not tool:
+        return contact
+    try:
+        result = tool_registry.run_read(user, tool, {"query": query, "max_results": 5})
+    except Exception:  # noqa: BLE001 — enrichment is best-effort
+        log.info("contacts.enrich phone refresh failed tool=%s", tool, exc_info=True)
+        return contact
+    for hit in (result or {}).get("contacts") or []:
+        phones = _contact_phone_list(hit)
+        if not phones:
+            continue
+        # Prefer same email when both have one.
+        hit_emails = {
+            e.lower() for e in (hit.get("emails") or ([hit["email"]] if hit.get("email") else []))
+            if e
+        }
+        mine = (contact.get("email") or "").lower()
+        if mine and hit_emails and mine not in hit_emails:
+            continue
+        contact = dict(contact)
+        contact["phone"] = phones[0]
+        contact["phones"] = phones
+        log.info("contacts.enrich filled phones for %r count=%d", contact.get("name"), len(phones))
+        return contact
+    return contact
+
+
+def _ask_phone_lookup(calendar_context: dict, referenced, on_chunk) -> dict:
+    """Enter pending reverse phone-lookup state (next message = the number)."""
+    calendar_context[PENDING_PHONE_LOOKUP] = {"stage": "await_number"}
+    msg = "Sure — send me the phone number and I'll look up whose contact it is."
+    _stream_words(msg, on_chunk)
+    return {
+        "matched": False,
+        "reply": "contacts_phone_lookup",
+        "message": msg,
+        "ask": msg,
+        "referenced_attachment": referenced,
+        "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+    }
+
+
+def _resume_phone_lookup(user, message: str, calendar_context: dict, referenced, on_chunk):
+    """Continue a pending reverse phone lookup with the number the user sent."""
+    pending = calendar_context.get(PENDING_PHONE_LOOKUP)
+    if not isinstance(pending, dict):
+        return None
+    qphone = _normalize_phone(message)
+    # User cancelled or changed topic without a number — clear and let normal
+    # routing handle the message (caller sees None only when not a phone answer).
+    if len(qphone) < 7:
+        # Still looks like they're answering with a short/invalid number.
+        if re.search(r"\d", message or "") or len((message or "").split()) <= 3:
+            calendar_context.pop(PENDING_PHONE_LOOKUP, None)
+            msg = ("That doesn't look like a phone number. "
+                   "Send the digits (e.g. 8885851826) and I'll look it up.")
+            _stream_words(msg, on_chunk)
+            calendar_context[PENDING_PHONE_LOOKUP] = pending
+            return {
+                "matched": False,
+                "reply": "contacts_phone_lookup",
+                "message": msg,
+                "ask": msg,
+                "referenced_attachment": referenced,
+                "state": calendar_flow.state_with_calendar_context(
+                    None, {}, [], calendar_context,
+                ),
+            }
+        calendar_context.pop(PENDING_PHONE_LOOKUP, None)
+        return None
+    calendar_context.pop(PENDING_PHONE_LOOKUP, None)
+    # Prefer the raw digit run from the message for display.
+    query = message.strip()
+    pm = slot_filler._PHONE_RE.search(message or "")
+    if pm:
+        query = pm.group().strip(" ,.!?")
+    elif qphone:
+        query = qphone
+    return _contacts_search_answer(
+        user, query, referenced, on_chunk, calendar_context=calendar_context,
+    )
 
 
 def _resolve_contacts(rows: list[dict], target: str) -> list[dict]:
@@ -2723,6 +3243,10 @@ def _contact_write_answer(user, message: str, tool: str, referenced, on_chunk,
     target = (_contact_write_target(message, changes) if not is_delete
               else slot_filler.extract_person_query(message, prefer_name=True)
               or slot_filler.extract_person_query(message))
+    # Continuation: after a successful search, "delete her" / bare "update …"
+    # without a new name uses the active contact.
+    if not target:
+        target = _active_contact_name(calendar_context, message)
 
     def _reply(msg):
         _stream_words(msg, on_chunk)
@@ -2815,10 +3339,24 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     # contact", "what's Rizwan's number") is answered inline with the real
     # details + ranking. When no target is present ("find a contact") it falls
     # through to the normal "whose contact?" slot-fill.
+    # Reverse asks ("Whose number is this?") stash pending_phone_lookup and wait
+    # for the number on the next turn instead of listing every contact.
     if tool == "contacts_search_contacts":
+        if _is_reverse_phone_ask(message):
+            return _ask_phone_lookup(calendar_context, referenced, on_chunk)
         query = _contact_search_query(message)
         if query:
-            env = _contacts_search_answer(user, query, referenced, on_chunk)
+            env = _contacts_search_answer(
+                user, query, referenced, on_chunk, calendar_context=calendar_context,
+            )
+            if env is not None:
+                return env
+        # Bare phone that extract_person_query missed — still try digits.
+        qphone = _normalize_phone(message)
+        if len(qphone) >= 7 and not re.search(r"[A-Za-z]{3,}", message or ""):
+            env = _contacts_search_answer(
+                user, message.strip(), referenced, on_chunk, calendar_context=calendar_context,
+            )
             if env is not None:
                 return env
     # Contact update/delete: resolve the named contact against the real address
@@ -2967,9 +3505,31 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
                 on_chunk(word + " ")
         return {"matched": False, "reply": chat["kind"], "message": chat["message"],
                 "referenced_attachment": referenced}
+    # Bare "set a reminder" / "remind me 15 min before" after creating an event
+    # must PATCH that event — not start an empty create_reminder (forgotten slots).
+    if schema.intent == "create_reminder":
+        attached = _try_attach_reminder_to_active_event(
+            message, calendar_context,
+            preferred_tool=getattr(carried_schema, "tool", None),
+        )
+        if attached is not None:
+            return attached
     same_intent = carried_schema is not None and schema.intent == carried_schema.intent
+    create_cont = (
+        carried_schema is not None
+        and _is_create_family_continuation(carried_schema, tool)
+    )
     if same_intent:
         collected, asked = carried_collected, carried_asked
+    elif create_cont:
+        schema, collected = _apply_create_family_continuation(
+            carried_schema, dict(carried_collected or {}), tool, message,
+        )
+        asked = list(carried_asked or [])
+        log.info(
+            "[Orchestrator] route create-family keep intent=%s slots=%s",
+            getattr(schema, "intent", None), sorted(collected.keys()),
+        )
     else:
         collected, asked = {}, []
         if schema.extractor not in ("calendar", "none"):
@@ -3072,6 +3632,7 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
     # an update. The AFTER is re-read live so the diff reflects what the provider
     # actually stored (correct times/roster), never a re-parsed display string.
     summary = action_summary.describe(schema.intent, payload, result)
+    after_event = None
     if schema.intent == "update_calendar_event":
         after_event = _live_get_event(
             user, schema.tool,
@@ -3084,7 +3645,77 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
         summary = action_summary.delete_reply(before_event)
         ctx["last_change"] = {"before": before_event, "after": None}
 
-    return {
+    # Epic E3 travel enrichment — never for people-meetings (Meet / attendees /
+    # create_meeting). Maps must not run as part of meeting creation.
+    travel_enrichment = None
+    _people_meeting = (
+        schema.intent == "create_meeting"
+        or schema.tool in ("meet_create_meeting", "outlook_calendar_create_meeting")
+        or bool(payload.get("attendees") or collected.get("attendees"))
+    )
+    if (
+        schema.tool in destination_travel.CALENDAR_TRAVEL_ENRICH_TOOLS
+        and not _people_meeting
+    ):
+        enrich_payload = dict(payload or {})
+        # Prefer live after-state times/location when we already re-read them.
+        if isinstance(after_event, dict):
+            if after_event.get("start_time") or after_event.get("start"):
+                enrich_payload["start"] = after_event.get("start_time") or after_event.get("start")
+            if after_event.get("location"):
+                enrich_payload["location"] = after_event.get("location")
+            if after_event.get("title") or after_event.get("summary"):
+                enrich_payload["title"] = after_event.get("title") or after_event.get("summary")
+        try:
+            travel_enrichment = destination_travel.enrich_after_calendar_write(
+                user, tool=schema.tool, payload=enrich_payload, result=result,
+            )
+        except Exception:  # noqa: BLE001 — enrichment must never fail the write
+            log.exception("collect: travel enrichment failed for %s", schema.tool)
+            travel_enrichment = None
+        if travel_enrichment and travel_enrichment.get("travel"):
+            ctx["last_travel"] = travel_enrichment["travel"]
+            tip = travel_enrichment.get("summary")
+            if tip and tip not in (summary or ""):
+                summary = f"{summary}\n\n{tip}" if summary else tip
+        elif travel_enrichment and travel_enrichment.get("status") in (
+            "needs_place_selection", "needs_title_clarification",
+        ):
+            pending = travel_enrichment.get("pending")
+            if pending:
+                ctx[destination_travel.PENDING_KEY] = pending
+            place_msg = travel_enrichment.get("message") or travel_enrichment.get("ask") or ""
+            combined = f"{summary}\n\n{place_msg}".strip() if summary else place_msg
+            # matched=False so the chat UI shows the clarifier; calendar write
+            # already succeeded (executed=True).
+            return {
+                "matched": False,
+                "complete": True,
+                "executed": True,
+                "reply": travel_enrichment.get("reply") or destination_travel.STAGE_PLACE_SELECTION,
+                "message": combined,
+                "ask": place_msg,
+                "summary": summary,
+                "result": result,
+                "success": action_summary.success(schema.intent, payload, result),
+                "places": travel_enrichment.get("places"),
+                "suggestions": travel_enrichment.get("suggestions") or [],
+                "missing_fields": [],
+                "questions": [],
+                "state": calendar_flow.state_with_calendar_context(
+                    None, {}, [], ctx,
+                ) if ctx else (
+                    chat_state or _build_state(schema.intent, collected, [], calendar_context)
+                ),
+            }
+
+    # Meeting create succeeded — terminate workflow session; no leftover pending
+    # invite state. Place-like calendar creates (no attendees) may still carry travel.
+    if _people_meeting:
+        meeting_workflow.clear_session(ctx)
+        meeting_workflow.clear_session(calendar_context)
+
+    out = {
         "complete": True,
         "executed": True,
         "reply": "executed",
@@ -3093,8 +3724,16 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
         "success": action_summary.success(schema.intent, payload, result),
         "missing_fields": [],
         "questions": [],
-        "state": chat_state or _build_state(schema.intent, collected, [], calendar_context),
+        "state": {"calendar_context": ctx} if ctx else (
+            chat_state or _build_state(schema.intent, collected, [], calendar_context)
+        ),
     }
+    if travel_enrichment and travel_enrichment.get("travel"):
+        out["travel"] = travel_enrichment["travel"]
+        out["suggestions"] = travel_enrichment.get("suggestions") or []
+    if _people_meeting:
+        out["suggestions"] = []
+    return out
 
 
 def _collect_impl(user, config, message: str, state: dict | None, now: datetime | None = None,
@@ -3226,6 +3865,16 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     if _resumable_pending:
         if _RESUME_RE.search(message) or _looks_like_confirm_answer(message):
             _auto_resume = True
+        elif reasoning.looks_like_unrelated_chat(message):
+            # Out-of-domain while a write is stashed — answer offtopic and leave
+            # the stash intact (never auto-resume into the paused meeting).
+            chat = smalltalk.reply(message)
+            return {
+                "matched": False,
+                "reply": chat["kind"],
+                "message": chat["message"],
+                "referenced_attachment": referenced,
+            }
         elif not confirmation.is_cancellation(message) and _detect_tool(
                 config, message, history=history_text, now=now) is None:
             _auto_resume = True
@@ -3274,6 +3923,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # flip a ``user@gmail.com`` pick into a Gmail search).
     pending_contact_write = calendar_context.get("pending_contact_write")
     resuming_contact_write = bool(pending_contact_write and not carried_schema)
+    pending_phone_lookup = calendar_context.get(PENDING_PHONE_LOOKUP)
+    resuming_phone_lookup = bool(pending_phone_lookup and not carried_schema)
     # An "is this who you meant?" / numbered-candidate prompt for a meeting
     # invite (see attendee_resolution.py) is schema-complete already -- that's
     # *why* it paused, same reasoning as pending_conflict above -- so it needs
@@ -3309,18 +3960,98 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
              or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
     )
 
-    # Central cancellation: if ANY workflow is waiting on a follow-up question or a
-    # confirmation and the user explicitly bails ("cancel", "cancel it", "never
-    # mind", "stop", "forget it"...), tear the pending workflow down here — before
-    # the reply is ever routed to a tool. This is the shared fix that stops a
-    # mid-workflow "cancel it" from being re-read as a fresh "cancel <an event>"
-    # delete request, and applies uniformly to every flow (calendar, email, tasks,
-    # reminders, meetings, provider prompts). A plain decline ("no", "that's all")
-    # is deliberately NOT a cancellation, so an "anyone else? -> no" still books
-    # the meeting (see confirmation.is_cancellation).
-    if (mid_collection or resuming_provider or resuming_contact_write
-            or resuming_destination) and confirmation.is_cancellation(message):
+    # Conversation decision layer: re-evaluate every message before cancel /
+    # resume / tool routing. Classifies only — existing handlers still execute.
+    if resuming_conflict:
+        _pending_prompt = "conflict"
+    elif resuming_attendee_confirm:
+        _pending_prompt = "attendee_confirm"
+    elif resuming_attendee_email:
+        _pending_prompt = "attendee_email"
+    elif resuming_delete_scope:
+        _pending_prompt = "delete_scope"
+    elif resuming_provider:
+        _pending_prompt = "provider"
+    elif resuming_destination:
+        _pending_prompt = "destination"
+    elif resuming_phone_lookup:
+        _pending_prompt = "phone"
+    elif resuming_contact_write:
+        _pending_prompt = "contact_write"
+    else:
+        _pending_prompt = None
+    _has_active_entity = bool(
+        event_resolution.single_referenced_event(calendar_context)
+        or calendar_context.get("last_created_event")
+        or calendar_context.get("last_updated_event")
+        or calendar_context.get("last_selected_task")
+        or calendar_context.get("last_contact")
+    )
+    _turn = reasoning.classify_turn(
+        config, message,
+        mid_collection=mid_collection,
+        pending_prompt=_pending_prompt,
+        intent=(carried_schema.intent if carried_schema else None),
+        collected=carried_collected,
+        asked=list(state.get("asked") or []),
+        history=history_text,
+        now=now,
+        has_active_entity=_has_active_entity,
+    )
+    _turn_decision = _turn["decision"]
+    _turn_verdict = _turn.get("verdict")
+
+    # CANCEL — tear down before any tool routing (replaces the old cancellation if).
+    if _turn_decision == reasoning.CANCEL and (
+        mid_collection or resuming_provider or resuming_contact_write
+        or resuming_destination or resuming_phone_lookup
+    ):
         return _cancel_pending_workflow(conversation_id, calendar_context, referenced)
+
+    # OUT_OF_SCOPE mid-collection — answer offtopic; never re-ask the pending slot.
+    if (
+        _turn_decision == reasoning.OUT_OF_SCOPE
+        and mid_collection
+        and carried_schema is not None
+    ):
+        return _offtopic_while_pending(
+            message, conversation_id, carried_schema, carried_collected,
+            list(state.get("asked") or []), calendar_context, referenced,
+        )
+
+    # NEW_REQUEST / GENERAL_QUERY against a structured micro-prompt: drop that
+    # prompt so resume handlers below do not trap the new request.
+    if _turn_decision in (reasoning.NEW_REQUEST, reasoning.GENERAL_QUERY) and _pending_prompt:
+        if _pending_prompt == "conflict":
+            calendar_context.pop("pending_conflict", None)
+            resuming_conflict = False
+        elif _pending_prompt == "attendee_confirm":
+            calendar_context.pop("pending_attendee_confirm", None)
+            resuming_attendee_confirm = False
+        elif _pending_prompt == "attendee_email":
+            calendar_context.pop("pending_attendee_email", None)
+            calendar_context.pop("_attendee_name_queue", None)
+            resuming_attendee_email = False
+        elif _pending_prompt == "delete_scope":
+            calendar_context.pop("pending_delete_scope", None)
+            resuming_delete_scope = False
+        elif _pending_prompt == "provider":
+            calendar_context.pop("pending_provider", None)
+            resuming_provider = False
+        elif _pending_prompt == "destination":
+            calendar_context.pop(destination_travel.PENDING_KEY, None)
+            resuming_destination = False
+        elif _pending_prompt == "phone":
+            calendar_context.pop(PENDING_PHONE_LOOKUP, None)
+            resuming_phone_lookup = False
+        elif _pending_prompt == "contact_write":
+            calendar_context.pop("pending_contact_write", None)
+            resuming_contact_write = False
+        mid_collection = bool(
+            carried_schema
+            and (not carried_complete or resuming_resolution or resuming_conflict
+                 or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
+        )
 
     # Resume destination-aware travel before any other routing so "yes" / "2"
     # answer the place/event prompt instead of starting a new tool.
@@ -3357,6 +4088,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                         destination_travel.build_event_location_confirm(evs[0], place, tzinfo=now.tzinfo),
                         referenced,
                     )
+            if stage == destination_travel.STAGE_TITLE_MEANING:
+                return _destination_travel_reply(
+                    calendar_context,
+                    destination_travel.build_title_meaning_clarification(
+                        (pending_destination or {}).get("event") or {},
+                        (pending_destination or {}).get("label") or "",
+                    ),
+                    referenced,
+                )
 
     # READ-ONLY event questions must NEVER invoke an update. "What did you
     # change?"/"what are the updated timings?"/"show me the event details" are
@@ -3406,6 +4146,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             return resumed
         # Not a pick — fall through as a fresh turn (pending already cleared).
         resuming_contact_write = False
+
+    if resuming_phone_lookup:
+        resumed = _resume_phone_lookup(
+            user, message, calendar_context, referenced, on_chunk,
+        )
+        if resumed is not None:
+            return resumed
+        resuming_phone_lookup = False
 
     if resuming_provider:
         cue = _provider_cue(message)
@@ -3805,6 +4553,22 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                     if isinstance(result, dict):
                         return result
                     schema, collected, asked = result
+                elif _turn_decision == reasoning.OUT_OF_SCOPE or reasoning.looks_like_unrelated_chat(message):
+                    # Decision layer (or heuristic) says this isn't a slot answer.
+                    return _offtopic_while_pending(
+                        message, conversation_id, schema, collected, asked,
+                        calendar_context, referenced,
+                    )
+            elif switch_tool and _is_create_family_continuation(schema, switch_tool):
+                # create_reminder shares calendar_create_event; meet ↔ event.
+                # Comparing switch_tool != schema.tool wiped title/time/date.
+                log.info(
+                    "[Orchestrator] create-family continuation tool=%s switch=%s slots=%s",
+                    schema.tool, switch_tool, sorted((collected or {}).keys()),
+                )
+                schema, collected = _apply_create_family_continuation(
+                    schema, dict(collected or {}), switch_tool, message,
+                )
             elif switch_tool and switch_tool != schema.tool:
                 # Same-domain topic switch (e.g. glancing at the calendar —
                 # "what do I have tomorrow?" — mid create). Stash the unfinished
@@ -3899,6 +4663,29 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 collected["attendees_mode"] = "remove"
                 collected["attendees_done"] = True
         else:
+            # Additive: ordinal pick from last_search_results ("the second one")
+            # before fresh tool routing — extends event memory, does not replace it.
+            ordinal_event = (
+                None if _looks_like_confirm_answer(message)
+                else event_resolution.select_ordinal_from_search(message, calendar_context)
+            )
+            if ordinal_event is not None and event_resolution.is_bare_ordinal_pick(message):
+                title = (
+                    ordinal_event.get("summary")
+                    or ordinal_event.get("title")
+                    or "that event"
+                )
+                msg = f'Okay — I\'ll use "{title}". What would you like to do with it?'
+                _stream_words(msg, on_chunk)
+                return {
+                    "matched": False,
+                    "reply": "event_selected",
+                    "message": msg,
+                    "state": calendar_flow.state_with_calendar_context(
+                        None, {}, [], calendar_context,
+                    ),
+                    "referenced_attachment": referenced,
+                }
             tool = _detect_tool(config, message, history=history_text, now=now, trace=trace,
                                 calendar_context=calendar_context)
             result = _route_detected_tool(
@@ -3938,16 +4725,82 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     reply_for_extract = message
     if not _skip_reply_extract and mid_collection:
         _pending_fields = [q.get("field") for q in _qs_before_extract if q.get("field")]
-        _verdict = reasoning.interpret_followup(
-            config, message, intent=schema.intent, collected=collected,
-            asked=asked or _pending_fields, history=history_text, now=now,
-        )
+        # Reuse the decision-layer verdict when present (already ran interpret_followup).
+        _verdict = _turn_verdict if isinstance(_turn_verdict, dict) else None
+        if _verdict is None:
+            _verdict = reasoning.interpret_followup(
+                config, message, intent=schema.intent, collected=collected,
+                asked=asked or _pending_fields, history=history_text, now=now,
+            )
         if _verdict.get("kind") == reasoning.CORRECTION and _verdict.get("value"):
             reply_for_extract = _verdict["value"]
+        elif (
+            (_turn_decision in (reasoning.NEW_REQUEST, reasoning.GENERAL_QUERY, reasoning.OUT_OF_SCOPE)
+             or _verdict.get("kind") == reasoning.NEW_INTENT)
+            and not _looks_like_confirm_answer(message)
+        ):
+            # Supported tools interrupt; offtopic never loops on the pending slot.
+            detected = _detect_tool(config, message, history=history_text, now=now)
+            if detected and _is_create_family_continuation(schema, detected):
+                schema, collected = _apply_create_family_continuation(
+                    schema, dict(collected or {}), detected, message,
+                )
+            elif detected and detected != schema.tool:
+                _remember_pending_action(conversation_id, schema.intent, collected, asked)
+                result = _route_detected_tool(
+                    user, config, message, detected, conversation_id, calendar_context,
+                    None, {}, [], history_text, now, referenced, on_chunk,
+                )
+                if isinstance(result, dict):
+                    return result
+                schema, collected, asked = result
+            elif (
+                _turn_decision == reasoning.OUT_OF_SCOPE
+                or reasoning.looks_like_unrelated_chat(message)
+            ):
+                return _offtopic_while_pending(
+                    message, conversation_id, schema, collected, asked,
+                    calendar_context, referenced,
+                )
+            # NEW_REQUEST with no tool match: fall through to extract / re-ask.
     if not _skip_reply_extract:
         updates = _extract(config, schema, collected, asked, reply_for_extract, now,
                            history=history_text, calendar_context=calendar_context)
+        stage = meeting_workflow.sync_stage(calendar_context, schema, collected)
+        if mid_collection and meeting_workflow.is_meeting_create_tool(schema.tool):
+            updates = meeting_workflow.protect_updates(
+                collected, updates, message=reply_for_extract, stage=stage,
+            )
         collected = _merge(collected, updates)
+
+    # WAIT_INVITE: "no" / "don't invite" / "skip attendees" is a boolean skip —
+    # never treat it as a contact-search query.
+    if (
+        meeting_workflow.is_meeting_create_tool(getattr(schema, "tool", None))
+        and not resuming_attendee_confirm
+        and not resuming_attendee_email
+        and meeting_workflow.is_skip_invite(message)
+        and (
+            meeting_workflow.derive_stage(schema, collected, calendar_context)
+            == meeting_workflow.STAGE_WAIT_INVITE
+            or any(
+                q.get("field") in ("attendees", "attendees_more")
+                for q in (schema.questions_for(collected) if schema else [])
+            )
+            or "attendees" in (asked or [])
+            or "attendees_done" in (asked or [])
+        )
+    ):
+        collected["attendees_skipped"] = True
+        collected["attendees_done"] = True
+        # Keep only real emails already confirmed; drop noise like "no".
+        collected["attendees"] = [
+            a for a in (collected.get("attendees") or []) if slot_filler.is_email(a)
+        ]
+        calendar_context.pop("pending_attendee_confirm", None)
+        calendar_context.pop("pending_attendee_email", None)
+        calendar_context.pop("_attendee_name_queue", None)
+        meeting_workflow.sync_stage(calendar_context, schema, collected)
 
     # A bare attendee NAME ("invite Taj", "book a meeting with Taj") needs
     # resolving to a real email before it can go anywhere near the connector --
@@ -3959,7 +4812,8 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # the "anyone else?" round below, since extract_attendee_name_hint itself
     # returns None once the message already carries a literal email instead.
     if (schema.tool in _ATTENDEE_HINT_TOOLS and not resuming_attendee_confirm
-            and not resuming_attendee_email and not _follow_up_update):
+            and not resuming_attendee_email and not _follow_up_update
+            and not collected.get("attendees_skipped")):
         # extract_attendee_name_hint treats the WHOLE reply as an attendee name
         # when "attendees" is in `asked` -- but `asked` accumulates every field
         # ever presented, so on a title/time turn it would misread "project sync"
@@ -4025,9 +4879,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # a bare name the LLM extractor dropped straight into `collected['attendees']`
     # (the "add harish" -> Google 400 bug). Path-independent: whatever put a
     # non-email there, this resolves it to an address or asks the user.
-    if schema.tool in _ATTENDEE_HINT_TOOLS:
+    if schema.tool in _ATTENDEE_HINT_TOOLS and not collected.get("attendees_skipped"):
         gate = _gate_write_attendees(user, schema, collected, calendar_context, asked, referenced)
         if gate is not None:
+            meeting_workflow.sync_stage(calendar_context, schema, collected)
+            if isinstance(gate.get("state"), dict):
+                gate["state"] = _build_state(
+                    schema.intent, collected, list(asked), calendar_context,
+                )
             return gate
 
     # The optional "anyone else?" round closes on an explicit decline ("no",
@@ -4088,6 +4947,7 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         "connected": pp.has_service(user, connector_key) if connector_key else True,
         "suggestions": conversation_context.follow_up_suggestions(
             config, schema, history_text, message,
+            user=user, preferred_provider=_recall_provider(conversation_id),
         ),
         "referenced_attachment": referenced,
     }
@@ -4524,6 +5384,10 @@ def stream_reply(user, config, message: str, state: dict | None,
             q.put((_STREAM_SENTINEL, None))
 
     threading.Thread(target=worker, daemon=True).start()
+    log.info(
+        "[Orchestrator] Started conversation_id=%s message=%r",
+        conversation_id, (message or "")[:80],
+    )
 
     # The first item off the queue tells us, before writing anything else,
     # whether this turn will stream prose (a chunk arrived) or return a
@@ -4532,7 +5396,10 @@ def stream_reply(user, config, message: str, state: dict | None,
     first_kind, first_payload = q.get()
     streamed_any = first_kind is not _STREAM_SENTINEL
     yield "meta", {"reply_mode": "stream" if streamed_any else "structured"}
-
+    log.info(
+        "[Assistant] Reply mode=%s conversation_id=%s",
+        "stream" if streamed_any else "structured", conversation_id,
+    )
     if streamed_any:
         yield "chunk", {"text": first_payload}
         while True:
@@ -4547,11 +5414,30 @@ def stream_reply(user, config, message: str, state: dict | None,
         return
 
     result = holder.get("result") or {}
+    log.info(
+        "[Orchestrator] Completed conversation_id=%s reply=%s matched=%s tool=%s",
+        conversation_id, result.get("reply"), result.get("matched"), result.get("tool"),
+    )
+
+    # Persist BEFORE yielding `done` so the DB row exists by the time the
+    # frontend applies the final bubble. Previously save ran after `done`, and
+    # the client returned on `done` — a race that left the live UI empty until
+    # refresh reloaded from Mongo.
+    assistant_message_id = None
+    if convo is not None:
+        log.info("[Database] Saving assistant message conversation_id=%s", conversation_id)
+        assistant_message_id = _persist_assistant_turn(user, convo, result)
+        log.info(
+            "[Database] Assistant message saved id=%s conversation_id=%s",
+            assistant_message_id, conversation_id,
+        )
+
     yield "done", result
+    log.info("[Notification] Frontend notified (done) conversation_id=%s", conversation_id)
 
     if convo is not None:
-        assistant_message_id = _persist_assistant_turn(user, convo, result)
         yield "saved", {"assistant_message_id": assistant_message_id}
+        log.info("[Notification] Frontend notified (saved) id=%s", assistant_message_id)
 
         # Deferred, never blocking the reply: (re)summarize + re-embed this
         # conversation and propose long-term-memory updates from this turn.

@@ -50,7 +50,11 @@ def test_lifecycle_view_accept(client, user, auth_headers):
 
     r = client.post(f"/api/suggestions/{s.id}/accept", headers=headers)
     assert r.status_code == 200
-    assert r.get_json()["status"] == "accepted"
+    body = r.get_json()
+    # Without connected calendar, phrase execution answers but does not complete.
+    assert body["status"] in ("accepted", "completed")
+    assert "execution" in body
+    assert isinstance(body["execution"], dict)
 
 
 def test_lifecycle_dismiss(client, user, auth_headers):
@@ -66,15 +70,20 @@ def test_complete_transition(client, user, auth_headers):
     from app.models.activity_log import ActivityLog
 
     headers = auth_headers(user)
-    s = _seed(user)
+    s = _seed(user, source="gift_reminder", metadata={})  # no default phrase
     # Can't complete a freshly-generated suggestion -- must accept first.
     r = client.post(f"/api/suggestions/{s.id}/complete", headers=headers)
     assert r.status_code == 409
 
-    client.post(f"/api/suggestions/{s.id}/accept", headers=headers)
-    r = client.post(f"/api/suggestions/{s.id}/complete", headers=headers)
+    r = client.post(f"/api/suggestions/{s.id}/accept", headers=headers)
     assert r.status_code == 200
-    assert r.get_json()["status"] == "completed"
+    body = r.get_json()
+    if body["status"] == "accepted":
+        r = client.post(f"/api/suggestions/{s.id}/complete", headers=headers)
+        assert r.status_code == 200
+        assert r.get_json()["status"] == "completed"
+    else:
+        assert body["status"] == "completed"
 
     entries = ActivityLog.objects(user_id=str(user.id), activity_type="suggestion_completed")
     assert entries.count() == 1

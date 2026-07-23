@@ -23,5 +23,9 @@ class TasksDueRule(SuggestionRule):
         return self.candidate(
             user, title="Overdue task",
             short_message=f"You have an overdue task: \"{title}\"{plural}.",
-            priority=6, metadata={"task_ids": [t.get("id") for t in overdue]},
+            priority=6,
+            metadata={
+                "task_ids": [t.get("id") for t in overdue],
+                "phrase": "List my overdue tasks",
+            },
         )

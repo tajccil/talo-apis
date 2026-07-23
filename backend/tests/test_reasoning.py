@@ -83,6 +83,80 @@ def test_confirmation_and_cancellation_and_plain_value():
     assert v["value"] == "tomorrow at 3pm for 45 minutes"
 
 
+def test_unrelated_chat_is_new_intent_not_a_slot_value():
+    for msg in ("What is cricket?", "Tell me a joke", "What does traffic alert mean?",
+                "What is a traffic alert?"):
+        assert r.looks_like_unrelated_chat(msg) is True
+        assert r.interpret_followup({}, msg, intent="create_calendar_event")["kind"] == r.NEW_INTENT
+    assert r.looks_like_unrelated_chat("hmm not sure honestly") is False
+    assert r.looks_like_unrelated_chat("11") is False
+    assert r.looks_like_unrelated_chat("what's on my calendar today") is False
+
+
+def test_fresh_tool_request_mid_collection_is_new_intent():
+    for msg in ("Show today's emails", "Show unread emails", "Search emails"):
+        assert r.interpret_followup({}, msg, intent="create_calendar_event")["kind"] == r.NEW_INTENT
+    # Bare slot answers stay slot values.
+    assert r.interpret_followup({}, "11", intent="create_calendar_event")["kind"] == r.SLOT_VALUE
+
+
+# --- 3. Conversation decision layer (classify_turn) ------------------------
+
+def test_classify_turn_cancel_mid_collection():
+    d = r.classify_turn({}, "never mind", mid_collection=True, intent="create_calendar_event")
+    assert d["decision"] == r.CANCEL
+
+
+def test_classify_turn_continue_slot_answer():
+    d = r.classify_turn({}, "11", mid_collection=True, intent="create_calendar_event",
+                       asked=["startTime"])
+    assert d["decision"] == r.CONTINUE
+    assert d["verdict"]["kind"] == r.SLOT_VALUE
+
+
+def test_classify_turn_out_of_scope_unrelated():
+    d = r.classify_turn({}, "What is cricket?", mid_collection=True,
+                        intent="create_calendar_event")
+    assert d["decision"] == r.OUT_OF_SCOPE
+
+
+def test_classify_turn_new_request_show_emails():
+    d = r.classify_turn({}, "Show today's emails", mid_collection=True,
+                        intent="create_calendar_event")
+    assert d["decision"] == r.NEW_REQUEST
+
+
+def test_classify_turn_modify_active_correction():
+    d = r.classify_turn({}, "no, 3 PM", mid_collection=True, intent="create_calendar_event",
+                        asked=["startTime"])
+    assert d["decision"] == r.MODIFY_ACTIVE
+    assert d["verdict"]["kind"] == r.CORRECTION
+    assert d["verdict"]["value"] == "3 PM"
+
+
+def test_classify_turn_answer_pending_confirm():
+    d = r.classify_turn({}, "yes", mid_collection=False, pending_prompt="conflict")
+    assert d["decision"] == r.ANSWER_PENDING
+
+
+def test_classify_turn_fresh_new_request_default():
+    d = r.classify_turn({}, "schedule a meeting tomorrow at 4pm")
+    assert d["decision"] == r.NEW_REQUEST
+
+
+def test_classify_turn_general_query_connection():
+    d = r.classify_turn({}, "Do I have Teams calendar?")
+    assert d["decision"] == r.GENERAL_QUERY
+    assert d["inquiry"] == "connection"
+
+
+def test_classify_turn_modify_active_with_entity():
+    d = r.classify_turn({}, "invite Shruthi", has_active_entity=True)
+    assert d["decision"] == r.MODIFY_ACTIVE
+
+    assert r.interpret_followup({}, "make it from 11", intent="create_calendar_event")["kind"] == r.CORRECTION
+
+
 # --- 3. connection answers (live connection state) -------------------------
 
 def _connect_microsoft(user, service_keys):

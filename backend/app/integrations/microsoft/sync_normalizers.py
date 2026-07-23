@@ -103,29 +103,53 @@ def normalize_event(raw: dict) -> dict | None:
 
 
 def normalize_contact(raw: dict) -> dict | None:
+    """Graph contact → knowledge item; persist mobile + business + home phones."""
+    import logging
+
     if not isinstance(raw, dict) or not raw.get("id"):
         return None
     name = raw.get("displayName") or _join(raw.get("givenName"), raw.get("surname")) or "(no name)"
     emails = _email_list(raw.get("emailAddresses"))
-    # Give the contact a self-identity participant so the fallback extractor and
-    # the entity linker both see a {name,email} to resolve on.
     primary_email = emails[0]["email"] if emails else ""
     company = raw.get("companyName") or ""
     title = raw.get("jobTitle") or ""
+    phones: list[str] = []
+    seen: set[str] = set()
+    mobile = (raw.get("mobilePhone") or "").strip()
+    if mobile:
+        seen.add(mobile)
+        phones.append(mobile)
+    for key in ("businessPhones", "homePhones"):
+        for v in raw.get(key) or []:
+            value = (v or "").strip()
+            if value and value not in seen:
+                seen.add(value)
+                phones.append(value)
+    logging.getLogger(__name__).info(
+        "contacts.normalize.outlook id=%s phones=%d saved=%s",
+        raw.get("id"), len(phones), phones[:5],
+    )
+    self_id = {"name": name, "email": primary_email}
+    if phones:
+        self_id["phone"] = phones[0]
     return {
         "source_id": raw["id"],
         "etag": raw.get("@odata.etag"),
         "item_type": "contact",
         "item_timestamp": raw.get("lastModifiedDateTime"),
         "title": name,
-        "text": _join(name, company, title),
+        "text": _join(name, company, title, *phones),
         "raw": {
-            "self": {"name": name, "email": primary_email},
+            "self": self_id,
             "name": name,
             "given_name": raw.get("givenName"),
             "surname": raw.get("surname"),
             "emails": [e["email"] for e in emails if e["email"]],
-            "mobile_phone": raw.get("mobilePhone"),
+            "mobile_phone": mobile or None,
+            "phone": phones[0] if phones else None,
+            "phones": phones,
+            "business_phones": [v for v in (raw.get("businessPhones") or []) if v],
+            "home_phones": [v for v in (raw.get("homePhones") or []) if v],
             "company": company,
             "title": title,
         },

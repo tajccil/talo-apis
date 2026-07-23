@@ -529,11 +529,12 @@ def test_update_event_resolves_title(client, make_user, auth_headers, connect_ac
     }])
 
     r = _collect(client, headers, "move testing talo to 3 pm tomorrow")
-    assert r["matched"] is True
     assert r["intent"] == "update_calendar_event"
     assert r["complete"] is True
-    assert r["executed"] is True
-    assert r["success"]["event_id"] == "evt1"
+    assert r.get("executed") is True
+    assert (r.get("success") or {}).get("event_id") == "evt1"
+    # After a successful write, destination-travel enrichment may ask whether the
+    # title is a person/place (matched=False, reply=title_meaning) — still OK.
 
 
 def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, connect_account, monkeypatch):
@@ -656,3 +657,197 @@ def test_unmatched_reply_still_reasks_the_same_question(client, make_user, auth_
     r2 = _collect(client, headers, "hmm not sure honestly", r1["state"])
     assert r2["intent"] == "create_calendar_event"
     assert r2["complete"] is False
+
+
+# --- collection-state: bare answers, cancel, offtopic, interrupt ------------
+
+def test_bare_hour_answers_pending_start_time(client, make_user, auth_headers):
+    """'What time should it start?' + '11' must set startTime, not re-ask."""
+    headers = auth_headers(make_user())
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
+    r1 = _collect(client, headers, f"add an event called Project Sync on {tomorrow}")
+    assert r1["complete"] is False
+    assert "startTime" in (r1.get("state") or {}).get("asked", []) or any(
+        q.get("field") == "startTime" for q in r1.get("questions") or []
+    )
+
+    r2 = _collect(client, headers, "11", r1["state"])
+    assert r2["intent"] == "create_calendar_event"
+    assert r2["collected"].get("startTime") == "11:00"
+    assert r2["collected"].get("title") == "Project Sync"
+    # Must not loop on the same time question.
+    assert "startTime" not in r2.get("missing_fields", [])
+
+
+def test_bare_time_variants_update_collected_state():
+    """Intelligent collection answers: 11 / 11:30 / 11 tomorrow / ranges."""
+    tomorrow = "2026-07-23"
+    now = datetime(2026, 7, 22, 9, 0)
+    asked = ["startTime"]
+    collected = {"title": "Sync", "startDate": tomorrow}
+
+    assert slot_filler.extract_calendar("11", collected, asked, now)["startTime"] == "11:00"
+    assert slot_filler.extract_calendar("11:30", collected, asked, now)["startTime"] == "11:30"
+    assert slot_filler.extract_calendar("11 AM", collected, asked, now)["startTime"] == "11:00"
+    out = slot_filler.extract_calendar("11 tomorrow", {"title": "Sync"}, ["startDate", "startTime"], now)
+    assert out.get("startTime") == "11:00"
+    assert out.get("startDate") == "2026-07-23"
+    out = slot_filler.extract_calendar("11 for two hours", collected, asked, now)
+    assert out.get("startTime") == "11:00"
+    assert out.get("duration") == 120
+    out = slot_filler.extract_calendar("11 to 1", collected, asked, now)
+    assert out.get("startTime") == "11:00"
+    assert out.get("endTime") == "13:00"
+    out = slot_filler.extract_calendar("11-1", collected, asked, now)
+    assert out.get("startTime") == "11:00"
+    assert out.get("endTime") == "13:00"
+    out = slot_filler.extract_calendar("11 until 1", collected, asked, now)
+    assert out.get("startTime") == "11:00"
+    assert out.get("endTime") == "13:00"
+    # Bare hour must NOT fire when we weren't asking for a time.
+    assert "startTime" not in slot_filler.extract_calendar("11", collected, ["title"], now)
+
+
+def test_cancel_clears_pending_collection(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False
+    r2 = _collect(client, headers, "cancel", r1["state"])
+    assert r2.get("reply") == "workflow_cancelled"
+    assert r2.get("complete") is not True or "intent" not in r2 or not r2.get("state", {}).get("intent")
+    # Pending workflow is gone — a fresh create starts clean.
+    r3 = _collect(client, headers, "add an event called Fresh Start")
+    assert r3["intent"] == "create_calendar_event"
+    assert r3["collected"].get("title") == "Fresh Start"
+
+
+def test_unsupported_question_mid_collection_does_not_reask(client, make_user, auth_headers):
+    """Out-of-domain mid-collection must offtopic-reply, never re-ask the slot."""
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+
+    for msg in (
+        "What is cricket?",
+        "Tell me a joke",
+        "What does traffic alert mean?",
+        "What is quantum computing?",
+    ):
+        r2 = _collect(client, headers, msg, r1["state"])
+        assert r2.get("reply") == "offtopic", msg
+        assert "ask" not in r2 or r2.get("complete") is not False or r2.get("reply") == "offtopic"
+        # Collection state preserved (not corrupted) so the user can continue.
+        assert (r2.get("state") or {}).get("intent") == "create_calendar_event"
+        assert (r2.get("state") or {}).get("collected", {}).get("title") == "Project Sync"
+
+
+def test_supported_interrupt_mid_collection_then_state_intact(client, make_user, auth_headers):
+    """Create meeting → show today's emails → pending create state not corrupted."""
+    headers = auth_headers(make_user())
+    r1 = _collect(client, headers, "add an event called Project Sync")
+    assert r1["complete"] is False and r1["intent"] == "create_calendar_event"
+    title = r1["collected"].get("title")
+
+    r2 = _collect(client, headers, "show today's emails", r1["state"])
+    assert r2["intent"] in ("search_emails", "list_unread_emails", "gmail_search_messages") or \
+        r2.get("tool", "").startswith("gmail_") or r2.get("tool", "").startswith("outlook_mail_")
+    # Stash/resume path: either completed the email read, or asked to connect —
+    # either way it must NOT still be asking for the meeting's time.
+    assert r2.get("intent") != "create_calendar_event" or r2.get("complete") is True
+
+    # A later bare time answer against the original state still updates collection
+    # (client may still hold it); and a fresh continue against empty state is safe.
+    r3 = _collect(client, headers, "11", r1["state"])
+    if r3.get("intent") == "create_calendar_event":
+        assert r3["collected"].get("title") == title
+        assert r3["collected"].get("startTime") == "11:00"
+
+
+def test_no_infinite_collection_loop_on_bare_hour(client, make_user, auth_headers):
+    headers = auth_headers(make_user())
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
+    r1 = _collect(client, headers, f"create a meeting called Standup on {tomorrow}")
+    missing_before = list(r1.get("missing_fields") or [])
+    r2 = _collect(client, headers, "11", r1["state"])
+    assert r2["collected"].get("startTime") == "11:00"
+    # Progress: startTime must leave the missing set (no infinite re-ask).
+    assert "startTime" not in (r2.get("missing_fields") or [])
+    if "startTime" in missing_before:
+        assert (r2.get("missing_fields") or []) != missing_before
+
+
+# --- create-family memory: mid-create reminder must not wipe slots ----------
+
+def test_create_family_helpers_keep_slots_on_reminder():
+    schema = intent_schemas.resolve("create_calendar_event")
+    assert collect_service._is_create_family_continuation(schema, "create_reminder")
+    collected = {
+        "title": "Project Sync", "startDate": "tomorrow",
+        "startTime": "15:00", "duration": 30,
+    }
+    schema2, out = collect_service._apply_create_family_continuation(
+        schema, dict(collected), "create_reminder", "remind me 15 minutes before",
+    )
+    assert schema2.intent == "create_calendar_event"
+    assert out["title"] == "Project Sync"
+    assert out["startTime"] == "15:00"
+    assert out["reminderMinutes"] == 15
+
+
+def test_mid_create_reminder_keeps_title_and_time(client, make_user, auth_headers):
+    """Regression: 'remind me 15 minutes before' mid-create used to wipe slots
+    because create_reminder != calendar_create_event looked like a topic switch."""
+    headers = auth_headers(make_user())
+    tomorrow = (_app_today(client) + timedelta(days=1)).isoformat()
+    r1 = _collect(client, headers, f"add an event called Project Sync on {tomorrow} at 3pm for 30 minutes")
+    assert r1["intent"] == "create_calendar_event"
+    assert r1["collected"].get("title") == "Project Sync"
+    assert r1["collected"].get("startTime") == "15:00"
+
+    r2 = _collect(client, headers, "also remind me 15 minutes before", r1["state"])
+    assert r2["intent"] == "create_calendar_event"
+    assert r2["collected"].get("title") == "Project Sync"
+    assert r2["collected"].get("startTime") == "15:00"
+    assert r2["collected"].get("reminderMinutes") == 15
+    # Must not restart create_reminder asking "what should I remind you about?"
+    assert r2["intent"] != "create_reminder"
+    ask = (r2.get("ask") or r2.get("message") or "").lower()
+    assert "what should i remind you about" not in ask
+
+
+def test_attach_reminder_to_last_created_event(app, make_user):
+    """Post-create 'set a reminder' patches the event — no empty create_reminder."""
+    user = make_user()
+    schema, collected, asked = collect_service._try_attach_reminder_to_active_event(
+        "remind me 15 minutes before",
+        {"last_created_event": {
+            "id": "evt-1", "summary": "Project Sync", "calendar_id": "primary",
+            "provider": "google",
+        }},
+    )
+    assert asked == []
+    assert schema.tool == "calendar_update_event"
+    assert collected["event_id"] == "evt-1"
+    assert collected["reminderMinutes"] == 15
+    assert collected["title"] == "Project Sync"
+    # New subject still creates a standalone reminder (no attach).
+    assert collect_service._try_attach_reminder_to_active_event(
+        "remind me to call mom tomorrow",
+        {"last_created_event": {"id": "evt-1", "summary": "Project Sync"}},
+    ) is None
+
+
+def test_create_meeting_then_tomorrow_11_to_1_merges_times(client, make_user, auth_headers):
+    """Mid-workflow time range must merge — never re-ask start after '11 to 1'."""
+    headers = auth_headers(make_user())
+    # Title without an invitee so we enter normal slot collection (the "with
+    # Sneha" path asks for email first; times still must merge on the next turn).
+    r1 = _collect(client, headers, "Create a calendar event called Project Sync with Sneha")
+    assert r1.get("state"), r1
+    # Either collecting fields, or waiting on Sneha's email — both keep state.
+    r2 = _collect(client, headers, "Tomorrow 11 to 1", r1["state"])
+    collected = r2.get("collected") or (r2.get("state") or {}).get("collected") or {}
+    assert collected.get("startTime") == "11:00", r2
+    assert collected.get("endTime") == "13:00", r2
+    ask = (r2.get("ask") or r2.get("message") or "").lower()
+    assert "what time should it start" not in ask

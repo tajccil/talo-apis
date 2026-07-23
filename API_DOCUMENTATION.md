@@ -3,6 +3,10 @@
 A complete reference for every REST endpoint, written for a frontend developer
 connecting a React (or any JS/TS) app to this Flask backend.
 
+> **Branch:** `4-epic-e3-daily-brief-home-and-personalization` (includes Epic E3
+> Daily Brief plus the Epic E0 chat pipeline merged as source of truth for
+> `/api/automation/collect`).
+>
 > **Testing this API by hand?** See
 > [`docs/SWAGGER_TESTING_GUIDE.md`](docs/SWAGGER_TESTING_GUIDE.md) — how to open
 > the interactive Swagger UI, get a bearer token, and exercise any endpoint
@@ -1163,6 +1167,37 @@ Pass `state` back on every confirm turn (`pending_destination` under
 5. Refresh `GET /api/brief` — `travel` should be non-null when the next upcoming event now has a location; `suggestions` includes weather + travel tips.
 
 **Automated:** `pytest tests/test_destination_travel.py tests/test_travel_planner.py`.
+
+**Post-write enrichment (Epic E3).** After a successful calendar **create** or
+**update** (including conflict resolution that changes the start time),
+`/collect` and `/approve` run `destination_travel.enrich_after_calendar_write`:
+
+1. Detect destination from event `location` or place-like `title` (e.g. "Meghana Hotel", "Dinner at Indiranagar"). Any Places-resolvable place — hotels, restaurants, offices, stations, airports, malls, hospitals, colleges, tourist spots — not airports only.
+2. Places resolve (exact / fuzzy). **One high-confidence match** → continue automatically. **Multiple matches** → `place_selection` (ask the user); calendar write already succeeded.
+3. Persist normalized location on the calendar event **and** `EventTravel` metadata (travel plan keyed by `event_id`).
+4. Compute travel via `plan_travel` (origin, destination, distance, duration, traffic, leave-by, ETA, destination weather + warnings).
+5. Warm the brief travel cache so the next brief load is fast.
+
+Non-place titles ("Daily Standup", "1:1") are skipped when there is no location.
+
+`GET /api/brief` reads stored travel (and destination weather as a weather fallback when live-location weather is unavailable).
+
+#### Which Epic E3 APIs to test
+
+| What you want to verify | API | Expected |
+|---|---|---|
+| Full Daily Brief with `travel`, `weather`, `suggestions`, `calendar`, `tasks` | **`GET /api/brief`** | `travel` object (not `null`) after a located upcoming event exists |
+| Lighter events-focused brief | **`GET /api/brief/daily`** | `travel` + `suggestions` when next event has a location; **no** `tasks` field |
+| Create/update event (triggers enrichment) | **`POST /api/automation/collect`** | Create "Meghana Hotel at 6pm" → executed reply may include `travel` + suggestions; ambiguous Places → `place_selection` |
+| Approve path (if client still uses it) | **`POST /api/automation/approve`** | Same enrichment on calendar create/update tools |
+
+**Primary brief test:** `GET /api/brief` (not `/api/brief/daily` alone if you need `tasks` / `reminders` / `importantEmails`).
+
+Flow to validate Meghana Hotel 3pm → 6pm:
+
+1. Create the event via chat ("Meghana Hotel tomorrow at 3") → enrichment resolves Places (or asks which one).
+2. Resolve conflict ("Make it for 6") → update runs enrichment again with the new start.
+3. Call **`GET /api/brief`** — confirm `travel` is populated (`destination`, `distance_km`, `duration_text`, `leave_by`, `suggestions`, nested `weather`) and `arrive_by` / `leave_by` match the **6pm** start.
 
 1. **Tasks** — `"add a new task"`, `"create task"`, `"make a task"` → always
    Tasks (`tasks_create_task` / Microsoft To Do twin). Never Contacts.
@@ -2500,7 +2535,7 @@ workflows. The frontend can also discover this list dynamically via
 | `tasks_delete_task` | **write** | Delete a task |
 | `contacts_list_contacts` | read | List contacts |
 | `contacts_search_contacts` | read | Search contacts |
-| `contacts_create_contact` | **write** | Create a contact |
+| `contacts_create_contact` | **write** | Create a contact (name required; phone/email optional) |
 | `contacts_update_contact` | **write** | Update a contact |
 | `contacts_delete_contact` | **write** | Delete a contact |
 | `meet_create_meeting` | **write** | Create a Calendar event with Meet link |
@@ -2844,167 +2879,12 @@ no connected calendars → `{"events":[],"count":0}`.
 
 ## 17. Daily Brief (Epic E3)
 
-### Daily Brief (US-E3-API-1/-2/-3)
+> **Branch note.** On `4-epic-e3-daily-brief-home-and-personalization` this
+> section documents the Daily Brief APIs. Chat orchestration (`/collect`) on the
+> same branch matches **Epic E0** (`1-epic-e0-chat-assistant-core`) — see §7 for
+> domain routing, task reminders, contacts, and pending-intent behaviour.
 
-| Method | Path | Auth | Query |
-|--------|------|------|-------|
-| GET | `/api/brief/daily` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
 
-The home-screen feed. Returns the target day's events plus, **for today**, a
-personalised `greeting`, a `weather` snapshot, a `travel` (leave-by) plan for the
-next located event, and derived `suggestions`.
-
-Events are read through the same aggregator as `GET /api/calendar/events` and use
-the identical shape (`{"id","title","start_time","end_time","location","provider"}`),
-filtered to the target day and sorted by `start_time`. No connected calendar →
-`events: []` with `200` (never an error). An external provider outage degrades
-gracefully (that provider is skipped), so the brief never returns 5xx because a
-third party is down.
-
-**Enrichment fields (today only; `null` for past/future dates):**
-- `greeting` (US-E3-API-3): time-of-day + the user's name + today's real event
-  count, e.g. `"Good morning, Alex! You have 3 events today."` No name on the
-  account → a name-less greeting (never `"Hi null"`); zero events → a "free day"
-  phrasing.
-- `weather` (US-E3-API-2): current conditions for the user's location. **`null`**
-  when no location is known, `GOOGLE_MAPS_API_KEY` is unset, or the upstream call
-  fails/times out — a `200` is always returned, never a `500`.
-- `travel` (US-E3-API-2): a leave-by plan for the **next upcoming event that has a
-  `location`**. `null` when there is no such event or the route call fails. No
-  travel duration is ever fabricated.
-- Weather and travel are **cached per user/day** (`BRIEF_CACHE_TTL_SECONDS`,
-  default 900s) so a second brief load in the window is served from cache and
-  hits the `<800ms` P95 target.
-
-**Request**
-
-```bash
-curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/brief/daily
-# optional explicit day:
-curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief/daily?date=2026-07-11"
-```
-
-**Response** `200` (today, enriched)
-
-```json
-{
-  "date": "2026-07-11",
-  "events": [
-    {
-      "id": "abc123",
-      "title": "Board meeting",
-      "start_time": "2026-07-11T14:00:00Z",
-      "end_time": "2026-07-11T15:00:00Z",
-      "location": "HQ Tower",
-      "provider": "google"
-    }
-  ],
-  "weather": { "location": "19.0,72.8", "condition": "Cloudy", "temperature_c": 24.0, "precipitation_chance_percent": 20 },
-  "travel": { "destination": "HQ Tower", "summary": "Leave by 1:20 PM to arrive comfortably.", "distance_km": 12.4 },
-  "greeting": "Good afternoon, Alex! You have 1 event today.",
-  "suggestions": ["Leave by 1:20 PM to arrive comfortably."],
-  "termReminders": [
-    { "family_member_id": "665b…", "child_name": "Jamie", "label": "Autumn Term", "start_date": "2026-09-01", "end_date": "2026-10-23", "days_until": 12 }
-  ]
-}
-```
-
-`weather`/`travel`/`greeting` remain `null` (not omitted) when unavailable, so a
-client can null-check to show or hide each card.
-
-`termReminders` (Epic E8) lists each child's school term dates whose start or end
-falls within the next 14 days — one entry per upcoming term, sorted soonest-first
-by `days_until` (the day-count to the nearer in-window date). It is a
-checked-but-empty list `[]` (never `null`) when no child has an upcoming term.
-
-**Errors**
-
-| Situation | HTTP | Body |
-|-----------|------|------|
-| No / invalid token | 401 | `{"error":"unauthorized","message":"Sign in required."}` |
-| Malformed `date` (not `YYYY-MM-DD`) | 400 | `{"error":"bad_request","message":"'date' must be an ISO date (YYYY-MM-DD)."}` |
-
-### Full Daily Brief (Epic E3)
-
-| Method | Path | Auth | Query |
-|--------|------|------|-------|
-| GET | `/api/brief` | Yes | `date` (optional, `YYYY-MM-DD`; default: today in the user's timezone) |
-
-The complete, intelligent home-screen overview. It combines **calendar, tasks,
-reminders, read-only email, weather, travel, a personalised greeting, a natural-
-language summary, and data-driven suggestions** into one response. It supersedes
-`/api/brief/daily` (which remains for backward compatibility with the events-only
-MVP); new clients should use `/api/brief`.
-
-**Design guarantees**
-
-- **Always valid JSON, always 200 on success.** Every section is best-effort: a
-  missing provider, missing location, or an upstream error/timeout degrades *that
-  section* to an empty list / `null` — the endpoint never returns a partial body
-  or a 5xx because a third party is slow or down. Only auth (401) and a malformed
-  `date` (400) are non-200.
-- **Concurrent.** Independent sections (calendar, weather, tasks, email,
-  reminders) are fetched in parallel on a thread pool; travel runs once the
-  calendar result is in. A per-section wall-clock budget
-  (`BRIEF_SECTION_TIMEOUT_SECONDS`, default 6s) drops any section slower than the
-  budget rather than letting it block the whole brief.
-- **Cache discipline.** `weather` and `travel` reuse the per-user/day cache
-  (`BRIEF_CACHE_TTL_SECONDS`, default 900s). `calendar`, `tasks`, and unread
-  `importantEmails` are **never cached** — always fetched fresh.
-- **Read-only email.** The email section never sends, drafts, labels, or modifies
-  mail. It only summarises mail already synced into the knowledge base.
-- **Never hallucinates.** The greeting, summary, and suggestions are composed
-  deterministically from the data actually present — no LLM, no invented counts,
-  meetings, or travel times.
-
-**Response envelope** (keys always present, in this order):
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `date` | string | Target day, `YYYY-MM-DD`. |
-| `greeting` | string | Time-of-day + name + a data-driven context line (busy day / next meeting in N min / free afternoon). |
-| `weather` | object \| null | Current conditions (today only). |
-| `travel` | object \| null | Leave-by plan for the next located event (today only). |
-| `calendar` | array | Today's events, enriched + chronologically sorted (see below). |
-| `tasks` | array | To-do items across Google Tasks + Microsoft To Do, **overdue-first**. |
-| `reminders` | array | Time-bound commitments (missed / today / upcoming). |
-| `importantEmails` | array | Read-only digest of important recent mail, grouped. |
-| `summary` | string | One–two plain-English sentences describing the day. |
-| `suggestions` | array of string | Actionable, each backed by real data. |
-| `topSuggestion` | object \| null | The single AI-ranked suggestion from the Generic Suggestion Engine (Epic E4, §25) — additive; `null` when no rule fires. Distinct from `suggestions` above (E3's own deterministic one-liners). |
-
-**Calendar item fields:** `id`, `title`, `start_time`, `end_time`, `all_day`
-(bool), `duration_minutes` (int \| null; null for all-day), `location`,
-`meeting_link` (first video link present, else null), `attendees` (array; empty
-when the provider didn't supply them — never fabricated), `priority`, `status`,
-`cancelled` (bool — cancelled events are flagged, not dropped), `recurring`
-(bool), `provider`.
-
-**Task item fields:** `id`, `title`, `due`, `status`, `completed` (bool),
-`overdue` (bool), `bucket` (`overdue`\|`today`\|`upcoming`\|`pending`\|`completed`),
-`provider`. Completed tasks are capped so the brief stays a brief.
-
-**Reminder item fields:** `label`, `due` (`YYYY-MM-DD`), `bucket`
-(`missed`\|`today`\|`upcoming`), `source`, `recurring` (bool),
-`knowledge_item_id`. Derived from extracted deadlines / action-item due dates
-(this product has no standalone reminder store — a "remind me" request is a short
-calendar event; see *Known limitations*).
-
-**Weather fields:** `location`, `temperature_c`, `feels_like_c`,
-`humidity_percent`, `condition`, `wind_kph`, `wind_direction`,
-`precipitation_chance_percent`, `uv_index`, `summary`. Fields the provider omits
-are `null`.
-
-**Travel fields:** `origin`, `destination`, `distance_km`, `duration_text`,
-`duration_seconds`, `traffic_aware`, `heavy_traffic`, `arrive_by`, `leave_by`,
-`buffer_minutes`, `weather`, `summary`, `suggestions`.
-
-**`importantEmails` grouping:** an array of
-`{group, label, count, emails[]}` for each non-empty group, in priority order:
-`meeting_invitations`, `approvals`, `invoices`, `high_priority`,
-`action_required`, `other_unread`. Only recent (7-day lookback), important mail
-appears — the whole inbox is never dumped — and each group is capped at 5. Each
-email: `{title, from, received_at, priority, unread, reason, knowledge_item_id}`.
 
 **Request**
 
@@ -3053,21 +2933,28 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief?date=202
 
 **Known limitations**
 
-- **Reminders** are derived from extracted deadlines and action-item due dates on
+- **`termReminders` does not replace `tasks` / `reminders`.**  
+  - `GET /api/brief/daily` → events-focused envelope + additive `termReminders` (school terms, Epic E8).  
+  - `GET /api/brief` → full envelope with separate `tasks` (Google Tasks / To Do) and `reminders` (deadlines/action items from synced knowledge).  
+  Clients must not treat `termReminders` as a substitute for `tasks` or `reminders`.
+- **Reminders** (on `/api/brief`) are derived from extracted deadlines and action-item due dates on
   synced knowledge (mail/notes/tasks); there is no standalone reminder entity in
-  the product. A user-created "remind me" is stored as a short calendar event and
-  therefore appears under `calendar`, not `reminders`.
+  the product. A user-created "remind me to …" with a new subject is stored as a short calendar event and
+  therefore appears under `calendar`, not `reminders`. A bare "set reminder for 5pm" after creating a **task** updates that task's due via chat (`task_reminder` in §7), not the brief envelope.
 - **Email** (`importantEmails`) reflects mail already synced into the knowledge
   base; it does not perform a live inbox fetch, so very-recently-arrived mail
   appears once the background sync has ingested it.
 - **Calendar** enrichment surfaces `attendees` / `meeting_link` / `priority` only
   when the underlying provider feed includes them; they are never fabricated.
 - **`travel` is null until an upcoming event has a location.** The brief never
-  invents a destination. Chat destination-aware travel (`place_confirm` →
-  optional `calendar_update_event`) is how a place gets onto the event; then
-  `_next_travel` plans leave-by / traffic and merges those tips into
-  `suggestions` (alongside weather lines such as rain / umbrella). See §7
-  *Destination-aware travel*.
+  invents a destination. Location is set by chat destination-aware travel
+  (`place_confirm` → optional `calendar_update_event`) **or** by post-write
+  enrichment after create/update of a place-like event
+  (`destination_travel.enrich_after_calendar_write`). Then `_next_travel` plans
+  leave-by / traffic and merges those tips into `suggestions`. See §7
+  *Destination-aware travel* and *Which Epic E3 APIs to test*.
+- **Test the full envelope with `GET /api/brief`.** Use `GET /api/brief/daily`
+  only when you specifically want the events-focused MVP shape (no `tasks`).
 - **Leave-by without a named place in chat** (`when should I leave for my next
   meeting?`) still uses `travel_plan_trip` and anchors to the next event that
   already has a location — same planner as the brief.

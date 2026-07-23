@@ -312,7 +312,12 @@ def calendar_context_from_state(state: dict | None) -> dict:
 
 
 def seed_from_calendar_context(collected: dict, calendar_context: dict, tool: str) -> dict:
-    """Pre-fill date/title from prior list when starting cancel/update."""
+    """Pre-fill date/title/event_id from conversation memory for cancel/update.
+
+    Only seeds ``event_id`` when the collected title is empty or a contextual
+    pronoun ("it", "that meeting") — never when the user named a different
+    event ("delete swimming"), so resolve_event's live search still wins.
+    """
     out = dict(collected or {})
     if tool not in ("calendar_cancel_event", "calendar_update_event",
                     "outlook_calendar_cancel_event", "outlook_calendar_update_event"):
@@ -323,6 +328,20 @@ def seed_from_calendar_context(collected: dict, calendar_context: dict, tool: st
         out["startDate"] = window["startDate"]
     if not out.get("range") and window.get("range"):
         out["range"] = window["range"]
+
+    if not out.get("event_id"):
+        from app.automation import event_resolution
+        ref = event_resolution.single_referenced_event(calendar_context or {})
+        title = (out.get("title") or "").strip()
+        if ref and event_resolution.references_context(title, title):
+            eid = ref.get("id") or ref.get("event_id")
+            if eid:
+                out["event_id"] = eid
+                out["calendar_id"] = (
+                    out.get("calendar_id") or ref.get("calendar_id") or "primary"
+                )
+                if not title and (ref.get("summary") or ref.get("title")):
+                    out["title"] = ref.get("summary") or ref.get("title")
     return out
 
 

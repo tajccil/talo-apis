@@ -57,8 +57,9 @@ class ValidationRule:
     check: Callable[[dict], str | None]
 
 
-_EVENT_TITLES = ("Client meeting", "Interview", "Project sync", "1:1", "Team standup", "Doctor appointment")
-_REMINDER_TITLES = ("Call the dentist", "Pay the invoice", "Submit the report", "Take a break")
+# No canned title chips in chat — users type the name (placeholders stay for docs).
+_EVENT_TITLES: tuple = ()
+_REMINDER_TITLES: tuple = ()
 
 
 def _is_blank(value) -> bool:
@@ -139,9 +140,13 @@ class _CalendarSchema(IntentSchema):
         return self.intent == "create_meeting"
 
     def _needs_first_attendee(self, collected: dict) -> bool:
+        if collected.get("attendees_skipped"):
+            return False
         return self._wants_attendees() and _is_blank(collected.get("attendees"))
 
     def _needs_more_attendees(self, collected: dict) -> bool:
+        if collected.get("attendees_skipped"):
+            return False
         return (
             self._wants_attendees()
             and not _is_blank(collected.get("attendees"))

@@ -35,19 +35,11 @@ _CONTENT_CUES = (
     "tell me about this", "analyse this", "analyze this",
 )
 
-# Deterministic follow-up suggestions per tool, used when the LLM assist is off.
-_TOOL_SUGGESTIONS = {
-    "weather_current": ["Show the multi-day forecast", "What should I wear today?"],
-    "weather_forecast": ["What's the weather right now?"],
-    "maps_search_places": ["Get directions there", "Show more options nearby"],
-    "maps_get_directions": ["Find places near the destination"],
-    "gmail_search_messages": ["Draft a reply", "Summarise these emails"],
-    "gmail_send_email": ["Check for a response later"],
-    "calendar_list_events": ["Create a new event", "Am I free tomorrow?"],
-    "calendar_create_event": ["Invite someone to it", "Add a Google Meet link"],
-    "tasks_list_tasks": ["Add a new task", "Mark one complete"],
-    "contacts_search_contacts": ["Email this contact"],
-}
+# Deterministic follow-up suggestions live in ``suggestion_catalog`` (Epic E4).
+# Re-export the catalog map so older tests importing ``_TOOL_SUGGESTIONS`` keep working.
+from app.automation.suggestion_catalog import (  # noqa: E402
+    _TOOL_SUGGESTIONS,
+)
 
 
 def load_recent_messages(user, conversation_id, limit=_HISTORY_LIMIT):
@@ -198,35 +190,46 @@ def attachment_query_target(message, user, conversation_id):
     return atts[0]
 
 
-def follow_up_suggestions(config, schema, history_text, message):
+def follow_up_suggestions(config, schema, history_text, message, *,
+                          user=None, preferred_provider=None):
     """Up to 4 short follow-up suggestions from conversation context.
 
-    Uses the Gemini assist when configured; otherwise a deterministic per-tool
-    map. Never raises — returns ``[]`` when it has nothing useful. Suggestions
-    that the backend cannot execute for this schema are dropped.
+    Prefer the deterministic executable catalog for the just-finished tool.
+    When LLM assist is on, its proposals are filtered through the same
+    executable / in-family / email-read-only gates — never shown raw.
+    Provider-aware: align twin tools to connected / preferred provider.
+    Never raises — returns ``[]`` when it has nothing useful.
     """
-    raw: list[str] = []
-    if llm_extractor.is_enabled(config):
-        suggestions = llm_extractor.suggest(config, history_text, message)
-        if suggestions:
-            raw = list(suggestions[:4])
-    if not raw and schema is not None:
-        raw = list(_TOOL_SUGGESTIONS.get(schema.tool, []))[:4]
-    return _executable_suggestions(schema, raw)
+    from app.automation.suggestion_catalog import (
+        align_tool_for_connections, catalog_for_tool, finalize_suggestions,
+    )
 
-
-def _executable_suggestions(schema, suggestions: list[str]) -> list[str]:
-    """Drop suggestion chips that the current schema cannot actually honour."""
-    if not suggestions:
-        return []
     tool = getattr(schema, "tool", None) if schema is not None else None
-    out = []
-    for s in suggestions:
-        low = (s or "").lower()
-        # Contact create no longer requires email — "add without email" is fine.
-        # But never suggest an email-required path we can't skip when phone-only
-        # create is already supported (legacy LLM wording).
-        if tool == "contacts_create_contact" and "must" in low and "email" in low:
-            continue
-        out.append(s)
-    return out[:4]
+    tool = align_tool_for_connections(
+        tool, user=user, preferred_provider=preferred_provider,
+    )
+    raw: list[str] = list(catalog_for_tool(
+        tool, user=user, preferred_provider=preferred_provider,
+    ))
+    if llm_extractor.is_enabled(config):
+        try:
+            llm_bits = llm_extractor.suggest(config, history_text, message) or []
+        except Exception:  # noqa: BLE001
+            llm_bits = []
+        raw.extend(llm_bits)
+    return finalize_suggestions(
+        raw, context_tool=tool, limit=4,
+        user=user, preferred_provider=preferred_provider,
+    )
+
+
+def _executable_suggestions(schema, suggestions: list[str], *,
+                            user=None, preferred_provider=None) -> list[str]:
+    """Drop suggestion chips that the backend cannot honour for this schema."""
+    from app.automation.suggestion_catalog import finalize_suggestions
+
+    tool = getattr(schema, "tool", None) if schema is not None else None
+    return finalize_suggestions(
+        suggestions, context_tool=tool, limit=4,
+        user=user, preferred_provider=preferred_provider,
+    )

@@ -210,3 +210,65 @@ def normalize_event(raw: dict) -> dict | None:
             "provider": "google",
         },
     }
+
+
+def normalize_contact(raw: dict) -> dict | None:
+    """People API person → knowledge item; persists every ``phoneNumbers`` value."""
+    import logging
+
+    if not isinstance(raw, dict):
+        return None
+    source_id = raw.get("resourceName") or raw.get("id")
+    if not source_id:
+        return None
+    names = raw.get("names") or []
+    n0 = names[0] if names else {}
+    name = (
+        n0.get("displayName")
+        or _join(n0.get("givenName"), n0.get("familyName"))
+        or "(no name)"
+    )
+    emails = [
+        (e.get("value") or "").strip().lower()
+        for e in (raw.get("emailAddresses") or [])
+        if (e.get("value") or "").strip()
+    ]
+    phones: list[str] = []
+    seen: set[str] = set()
+    for p in raw.get("phoneNumbers") or []:
+        value = (p.get("value") or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            phones.append(value)
+    orgs = raw.get("organizations") or []
+    company = (orgs[0].get("name") if orgs else "") or ""
+    title = (orgs[0].get("title") if orgs else "") or ""
+    primary_email = emails[0] if emails else ""
+    logging.getLogger(__name__).info(
+        "contacts.normalize.google id=%s phones=%d saved=%s",
+        source_id, len(phones), phones[:5],
+    )
+    self_id = {"name": name, "email": primary_email}
+    if phones:
+        self_id["phone"] = phones[0]
+    return {
+        "source_id": source_id,
+        "etag": raw.get("etag"),
+        "item_type": "contact",
+        "item_timestamp": None,
+        "title": name,
+        "text": _join(name, company, title, *phones),
+        "raw": {
+            "self": self_id,
+            "name": name,
+            "given_name": n0.get("givenName"),
+            "surname": n0.get("familyName"),
+            "emails": emails,
+            "phone": phones[0] if phones else None,
+            "phones": phones,
+            "mobile_phone": phones[0] if phones else None,
+            "company": company,
+            "title": title,
+            "provider": "google",
+        },
+    }

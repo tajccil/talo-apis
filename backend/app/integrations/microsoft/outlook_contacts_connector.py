@@ -6,29 +6,50 @@ therefore goes through preview + explicit approval like every other write.
 """
 from __future__ import annotations
 
+import logging
+
 from app.integrations.core.base_connector import READ, WRITE
 from app.integrations.core.permission_policy import IntegrationError
 from app.integrations.microsoft.graph_client import clamp_top
 from app.integrations.microsoft.outlook_calendar_connector import MicrosoftConnector
 
+log = logging.getLogger(__name__)
+
 _SELECT = ("id,displayName,givenName,surname,nickName,emailAddresses,"
            "mobilePhone,businessPhones,homePhones,companyName")
 
 
-def _pick_phone(contact: dict) -> str | None:
-    """Primary phone, most-preferred first: mobile, then work, then home."""
+def _all_phones(contact: dict) -> list[str]:
+    """Every phone from mobile / business / home fields (deduped, order preserved)."""
+    out: list[str] = []
+    seen: set[str] = set()
     mobile = (contact.get("mobilePhone") or "").strip()
     if mobile:
-        return mobile
+        seen.add(mobile)
+        out.append(mobile)
     for key in ("businessPhones", "homePhones"):
         for v in contact.get(key) or []:
-            if (v or "").strip():
-                return v.strip()
-    return None
+            value = (v or "").strip()
+            if value and value not in seen:
+                seen.add(value)
+                out.append(value)
+    return out
+
+
+def _pick_phone(contact: dict) -> str | None:
+    """Primary phone, most-preferred first: mobile, then work, then home."""
+    phones = _all_phones(contact)
+    return phones[0] if phones else None
 
 
 def _normalize(contact: dict) -> dict:
     emails = [e.get("address") for e in (contact.get("emailAddresses") or []) if e.get("address")]
+    phones = _all_phones(contact)
+    if phones:
+        log.info(
+            "contacts.format.outlook id=%s phones=%d values=%s",
+            contact.get("id"), len(phones), phones[:5],
+        )
     return {
         "id": contact.get("id"),
         "name": contact.get("displayName"),
@@ -38,6 +59,7 @@ def _normalize(contact: dict) -> dict:
         "emails": emails,
         "mobile_phone": contact.get("mobilePhone"),
         "phone": _pick_phone(contact),
+        "phones": phones,
         "company": contact.get("companyName"),
         "provider": "microsoft",
     }
@@ -83,7 +105,8 @@ class OutlookContactsConnector(MicrosoftConnector):
             "initial_path": "/me/contacts/delta",
             "select": [
                 "id", "displayName", "givenName", "surname",
-                "emailAddresses", "mobilePhone", "companyName", "jobTitle",
+                "emailAddresses", "mobilePhone", "businessPhones", "homePhones",
+                "companyName", "jobTitle",
             ],
             "normalize": "sync_normalize_contact",
             "requires_scope": ["Contacts.Read"],
@@ -146,8 +169,9 @@ class OutlookContactsConnector(MicrosoftConnector):
         body: dict = {"givenName": given or None, "surname": surname or None}
         if email:
             body["emailAddresses"] = [{"address": email, "name": (f"{given} {surname}".strip() or email)}]
-        if params.get("mobile_phone"):
-            body["mobilePhone"] = params["mobile_phone"]
+        phone = (params.get("mobile_phone") or params.get("phone") or "").strip()
+        if phone:
+            body["mobilePhone"] = phone
         created = self._graph().post("/me/contacts", json=body)
         result = _normalize(created)
         result["_audit"] = {"status": "created", "contact_id": result["id"]}
@@ -171,8 +195,9 @@ class OutlookContactsConnector(MicrosoftConnector):
             body["surname"] = params.get("surname") or ""
         if params.get("email"):
             body["emailAddresses"] = [{"address": params["email"]}]
-        if params.get("mobile_phone"):
-            body["mobilePhone"] = params["mobile_phone"]
+        phone = params.get("mobile_phone") if params.get("mobile_phone") is not None else params.get("phone")
+        if phone:
+            body["mobilePhone"] = phone
         if not body:
             raise IntegrationError("Nothing to update.")
         updated = self._graph().patch(f"/me/contacts/{contact_id}", json=body)

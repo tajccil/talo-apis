@@ -3,14 +3,31 @@ are writes that require preview + approval.
 """
 from __future__ import annotations
 
+import logging
+
 from app.integrations.core.base_connector import READ, WRITE, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
+
+log = logging.getLogger(__name__)
 
 PERSON_FIELDS = "names,nicknames,emailAddresses,phoneNumbers,organizations"
 
 # The primary phone to surface, most-preferred type first (People API `type` is a
 # free-form label: "mobile"/"home"/"work"/"main"; iOS-synced contacts use "iPhone").
 _PHONE_TYPE_ORDER = ("mobile", "cell", "iphone", "main", "work", "home")
+
+
+def _phone_values(phones: list[dict]) -> list[str]:
+    """Every non-empty phone value from a People API ``phoneNumbers`` list."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in phones or []:
+        value = (p.get("value") or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
 
 
 def _pick_phone(phones: list[dict]) -> str | None:
@@ -24,7 +41,17 @@ def _pick_phone(phones: list[dict]) -> str | None:
     for t in _PHONE_TYPE_ORDER:
         if by_type.get(t):
             return by_type[t]
-    return next((p.get("value") for p in (phones or []) if p.get("value")), None)
+    values = _phone_values(phones)
+    return values[0] if values else None
+
+
+def _param_phone(params: dict) -> str | None:
+    """Accept ``phone`` or ``mobile_phone`` (automation writes use the latter)."""
+    if params.get("phone") is not None:
+        return params.get("phone")
+    if params.get("mobile_phone") is not None:
+        return params.get("mobile_phone")
+    return None
 
 
 class ContactsConnector(GoogleConnector):
@@ -52,11 +79,56 @@ class ContactsConnector(GoogleConnector):
          "params": {"resource_name": "people/..."}},
     ]
 
+    # Background knowledge sync — People API has no Graph-style delta; we page
+    # connections once per tick (content_hash dedup keeps it idempotent).
+    SYNC_SOURCES = [
+        {
+            "resource": "contacts",
+            "item_type": "contact",
+            "cursor_type": "custom",
+            "normalize": "sync_normalize_contact",
+            "requires_scope": ["contacts.readonly", "contacts"],
+        },
+    ]
+
+    def sync_normalize_contact(self, raw: dict) -> dict | None:
+        from app.integrations.google import sync_normalizers
+        return sync_normalizers.normalize_contact(raw)
+
+    def sync_fetch_page(self, cfg: dict, cursor):
+        """Return (people, next_page_token, cursor_kind, done) for knowledge sync."""
+        svc = self._service()
+        kwargs = {
+            "resourceName": "people/me",
+            "personFields": PERSON_FIELDS,
+            "pageSize": 50,
+        }
+        if cursor:
+            kwargs["pageToken"] = cursor
+        resp = svc.people().connections().list(**kwargs).execute()
+        people = resp.get("connections") or []
+        for person in people:
+            phones = _phone_values(person.get("phoneNumbers") or [])
+            log.info(
+                "contacts.sync.google received resource=%s phones=%d values=%s",
+                person.get("resourceName"), len(phones), phones[:5],
+            )
+        next_token = resp.get("nextPageToken")
+        done = not next_token
+        return people, next_token, "next", done
+
     def _format(self, person: dict) -> dict:
         names = person.get("names", [])
         nicks = person.get("nicknames", [])
         emails = person.get("emailAddresses", [])
+        phone_list = _phone_values(person.get("phoneNumbers", []))
+        primary = _pick_phone(person.get("phoneNumbers", []))
         n0 = names[0] if names else {}
+        if phone_list:
+            log.info(
+                "contacts.format.google resource=%s phones=%s",
+                person.get("resourceName"), phone_list[:5],
+            )
         return {
             "resource_name": person.get("resourceName"),
             "display_name": n0.get("displayName"),
@@ -65,7 +137,8 @@ class ContactsConnector(GoogleConnector):
             "nickname": nicks[0].get("value") if nicks else None,
             "email": emails[0].get("value") if emails else None,
             "emails": [e.get("value") for e in emails if e.get("value")],
-            "phone": _pick_phone(person.get("phoneNumbers", [])),
+            "phone": primary,
+            "phones": phone_list,
         }
 
     # --- reads ---
@@ -93,13 +166,19 @@ class ContactsConnector(GoogleConnector):
             "given_name": params.get("given_name"),
             "family_name": params.get("family_name"),
             "email": params.get("email"),
-            "phone": params.get("phone"),
+            "phone": _param_phone(params),
         }
 
     def preview_update_contact(self, params: dict) -> dict:
         if not params.get("resource_name"):
             raise IntegrationError("'resource_name' is required.")
-        return {"summary": "Update contact", **{k: params.get(k) for k in ("resource_name", "given_name", "email", "phone")}}
+        return {
+            "summary": "Update contact",
+            "resource_name": params.get("resource_name"),
+            "given_name": params.get("given_name"),
+            "email": params.get("email"),
+            "phone": _param_phone(params),
+        }
 
     def preview_delete_contact(self, params: dict) -> dict:
         if not params.get("resource_name"):
@@ -114,8 +193,9 @@ class ContactsConnector(GoogleConnector):
         }
         if params.get("email"):
             body["emailAddresses"] = [{"value": params["email"]}]
-        if params.get("phone"):
-            body["phoneNumbers"] = [{"value": params["phone"]}]
+        phone = _param_phone(params)
+        if phone:
+            body["phoneNumbers"] = [{"value": phone}]
         person = self._service().people().createContact(body=body).execute()
         return {"status": "created", **self._format(person)}
 
@@ -131,8 +211,9 @@ class ContactsConnector(GoogleConnector):
         if params.get("email") is not None:
             body["emailAddresses"] = [{"value": params["email"]}]
             fields.append("emailAddresses")
-        if params.get("phone") is not None:
-            body["phoneNumbers"] = [{"value": params["phone"]}]
+        phone = _param_phone(params)
+        if phone is not None:
+            body["phoneNumbers"] = [{"value": phone}]
             fields.append("phoneNumbers")
         if not fields:
             raise IntegrationError("Nothing to update.")

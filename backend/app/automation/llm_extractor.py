@@ -305,14 +305,19 @@ def extract_fields(config, intent: str, fields: list[dict], collected: dict,
 
 _SUGGEST_SYSTEM = (
     "You help a user in an ongoing chat with an automation assistant (calendar, "
-    "email, tasks, contacts, maps, weather, file uploads). Given the conversation "
-    "so far and the user's latest message, propose up to 4 short, useful follow-up "
-    "actions the user might want next.\n"
+    "email read-only, tasks, contacts, maps, weather, file uploads). Given the "
+    "conversation so far and the user's latest message, propose up to 4 short, "
+    "useful follow-up actions the user might want next.\n"
     "Rules:\n"
     '- Respond with JSON ONLY, shaped exactly as: {"suggestions": ["...", "..."]}.\n'
-    "- Each suggestion is a short imperative phrase (max ~8 words), in natural "
-    'British English (e.g. "Organise a follow-up", "Add it to my calendar").\n'
-    "- Base them on the conversation; never suggest something already just done.\n"
+    "- Each suggestion is a short imperative phrase of 2 to 5 words "
+    '(e.g. "Show unread emails", "Create a new event").\n'
+    "- Stay in the SAME domain as the last action (calendar → calendar only, "
+    "email → email only, contacts → contacts only, tasks → tasks only).\n"
+    "- EMAIL IS READ-ONLY. Never suggest compose, send, reply, reply all, forward, "
+    "archive, delete email, save draft, schedule send, mark unread, or move to folder.\n"
+    "- Only suggest actions the assistant can actually run.\n"
+    "- Never suggest something already just done.\n"
     '- Return {"suggestions": []} when you have nothing useful to offer.'
 )
 
@@ -455,7 +460,10 @@ _FOLLOWUP_SYSTEM = (
     "(A plain 'no' answering 'anyone else?' is confirmation with confirm=false, NOT "
     "cancellation.)\n"
     "- \"new_intent\": the reply is a DIFFERENT request, unrelated to the pending question "
-    "(e.g. asked for an email address, user asks 'what's on my calendar today?').\n"
+    "(e.g. asked for an email address, user asks 'what's on my calendar today?'). ALSO use "
+    "new_intent when the user asks something outside this assistant's capabilities "
+    "(general knowledge, definitions like 'what is a traffic alert?', jokes) — never treat "
+    "those as slot answers.\n"
     "- \"unclear\": none of the above.\n"
     "Set fields you don't use to null."
 )

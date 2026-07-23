@@ -41,6 +41,10 @@ class MeetUpcomingRule(SuggestionRule):
                 return self.candidate(
                     user, title="Meeting starting soon",
                     short_message=f"\"{title}\" starts in {int(minutes_away)} minutes — join when ready.",
-                    priority=8, metadata={"event_id": event.get("id"), "meeting_link": event.get("meeting_link")},
+                    priority=8,
+                    metadata={
+                        "event_id": event.get("id"),
+                        "meeting_link": event.get("meeting_link"),
+                    },
                 )
         return None
