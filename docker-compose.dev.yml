@@ -1,0 +1,113 @@
+# TALO API **dev** stack for /home/taj/workspace/talo/talo-apis
+# Does NOT use live ports (:5000 :8081 :27019 :6380 :6333).
+# Never run this against /mnt/storage4tb/data/code/talo-apis.
+#
+# Start (isolated compose project name):
+#   cd /home/taj/workspace/talo/talo-apis
+#   docker compose -p talo-apis-taj-dev -f docker-compose.dev.yml up -d --build
+#
+# Stop (this project only — does not affect live talo-apis):
+#   docker compose -p talo-apis-taj-dev -f docker-compose.dev.yml down
+#
+# Health: http://127.0.0.1:5002/api/health
+
+services:
+  db:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27020:27017"
+    volumes:
+      - mongodata_dev:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://db:27017/automation_hub
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6380/0
+      FRONTEND_URL: http://localhost:8083
+    ports:
+      - "5002:5000"
+    volumes:
+      - ./backend/uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --port 6380
+    ports:
+      - "6381:6380"
+
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery worker -Q llm,default,sync --concurrency=${MAX_CONCURRENT_LLM:-5} --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://db:27017/automation_hub
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6380/0
+    volumes:
+      - ./backend/uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  beat:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app.celery beat --loglevel=info
+    env_file:
+      - ./backend/.env
+    environment:
+      MONGODB_URI: mongodb://db:27017/automation_hub
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6380/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  qdrant:
+    image: qdrant/qdrant:v1.18.0
+    restart: unless-stopped
+    ports:
+      - "6334:6333"
+    volumes:
+      - qdrant_data_dev:/qdrant/storage
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "8083:80"
+    depends_on:
+      - backend
+
+volumes:
+  mongodata_dev:
+  qdrant_data_dev:
