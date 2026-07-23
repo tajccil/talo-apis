@@ -74,25 +74,71 @@ def test_microsoft_callback_validates_state_and_stores_connected_account(
 ):
     _configure_ms(app)
     user = make_user()
-    state = ms_auth.create_state({"flow": "connect", "user_id": str(user.id), "cv": "verifier"})
+    state = ms_auth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "outlook_calendar",
+        "cv": "verifier",
+    })
 
     monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: {
         "access_token": "ms-access", "refresh_token": "ms-refresh-secret",
-        "expires_in": 3600, "scope": "openid https://graph.microsoft.com/Calendars.Read",
+        "expires_in": 3600,
+        "scope": "openid https://graph.microsoft.com/Calendars.ReadWrite offline_access",
         "id_token": "header.payload.sig",
     })
     monkeypatch.setattr(ms_auth, "account_identity", lambda tokens: ("ms-oid-1", "user@outlook.com"))
 
     r = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
     assert r.status_code == 302
-    assert "connected=microsoft" in r.headers["Location"]
+    assert "connected=outlook_calendar" in r.headers["Location"]
 
     account = ConnectedAccount.objects(user_id=str(user.id), provider="microsoft").first()
     assert account is not None
-    assert "https://graph.microsoft.com/Calendars.Read" in account.granted_scopes
+    assert "https://graph.microsoft.com/Calendars.ReadWrite" in account.granted_scopes
     # Refresh token is stored encrypted, recoverable only with the Fernet key.
     assert "ms-refresh-secret" not in (account.encrypted_refresh_token or "")
     assert crypto.decrypt(account.encrypted_refresh_token) == "ms-refresh-secret"
+
+
+def test_microsoft_teams_callback_fails_when_chat_scopes_missing(
+    client, app, make_user, monkeypatch
+):
+    """Microsoft may redeem the code without granting admin-only Teams scopes.
+
+    Native then used to show 'Not linked yet' because connected=microsoft was
+    returned while listConnections still had microsoft_teams.connected=false.
+    """
+    _configure_ms(app)
+    user = make_user()
+    return_to = "talofrontend://auth/callback"
+    state = ms_auth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "microsoft_teams",
+        "cv": "verifier",
+        "return_to": return_to,
+    })
+
+    # Token looks successful but only carries calendar scopes (no Chat.Read).
+    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: {
+        "access_token": "ms-access", "refresh_token": "ms-refresh-secret",
+        "expires_in": 3600,
+        "scope": "openid https://graph.microsoft.com/Calendars.ReadWrite offline_access",
+        "id_token": "header.payload.sig",
+    })
+    monkeypatch.setattr(ms_auth, "account_identity", lambda tokens: ("ms-oid-1", "user@outlook.com"))
+
+    r = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    location = r.headers["Location"]
+    assert location.startswith(return_to)
+    assert "connect_error=teams_admin_consent_required" in location
+    assert "connected=" not in location
+
+    account = ConnectedAccount.objects(user_id=str(user.id), provider="microsoft").first()
+    assert account is not None  # other MS scopes may still be stored
+    assert "https://graph.microsoft.com/Chat.Read" not in (account.granted_scopes or [])
 
 
 def test_list_events_returns_read_only_metadata(app, make_user, monkeypatch):

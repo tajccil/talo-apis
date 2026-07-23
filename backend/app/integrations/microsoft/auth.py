@@ -97,6 +97,7 @@ def build_authorization_url(
     connect_scopes: list[str] | None = None,
     return_to: str | None = None,
     redirect_uri: str | None = None,
+    service: str | None = None,
 ) -> tuple[str, str]:
     """Return (authorization_url, state) for a sign-in or connect flow (PKCE S256).
 
@@ -105,6 +106,10 @@ def build_authorization_url(
     service's scopes (``connect_scopes``) plus ``openid`` so the callback can
     identify the account -- Microsoft merges them into the one grant by
     incremental consent, so connecting Mail after Calendar keeps both.
+
+    ``service`` is the scope_registry key (e.g. ``microsoft_teams``) so the
+    callback can redirect with ``connected=<service>`` and verify the token
+    actually includes that service's required scopes.
     """
     if flow == FLOW_CONNECT and not user_id:
         raise ValueError("A connect flow requires the user_id to attach the account to.")
@@ -121,6 +126,7 @@ def build_authorization_url(
     state = create_state({
         "flow": flow,
         "user_id": user_id,
+        "service": service,
         "scopes": scopes,
         "cv": verifier,
         "return_to": return_to,

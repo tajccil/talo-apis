@@ -83,6 +83,7 @@ def connect(service: str):
             flow=msauth.FLOW_CONNECT,
             user_id=str(g.current_user.id),
             connect_scopes=svc.scopes,
+            service=service,
             return_to=resolve_return_to(return_to),
             redirect_uri=backend_redirect_uri(
                 "/api/microsoft/oauth/callback",

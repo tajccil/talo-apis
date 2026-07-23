@@ -477,6 +477,7 @@ def login_microsoft():
     url, _ = msauth.build_authorization_url(
         flow=msauth.FLOW_CONNECT,
         user_id=str(g.current_user.id),
+        service="outlook_calendar",
         return_to=resolve_return_to(return_to),
         redirect_uri=_microsoft_redirect_uri(),
     )
@@ -620,15 +621,43 @@ def microsoft_oauth_callback():
         return _frontend_redirect("/", base=_web_return_base(state), connect_error="session_mismatch")
 
     account_id, email = msauth.account_identity(tokens)
-    token_manager.save_connection(
+    granted = msauth.granted_scope_list(tokens)
+    account = token_manager.save_connection(
         user=user,
         provider="microsoft",
         provider_account_id=account_id or email or "microsoft",
         refresh_token=tokens.get("refresh_token"),
-        scopes=msauth.granted_scope_list(tokens),
+        scopes=granted,
         access_token=tokens.get("access_token"),
         expires_in=tokens.get("expires_in"),
     )
+
+    # Microsoft often returns a 200 token response even when admin-only Graph
+    # scopes (Teams Chat.*, Channel.*) were stripped. Without this check the
+    # client sees connected=… then listConnections still reports not linked.
+    from app.integrations.core import scope_registry
+
+    service = state.get("service") or "outlook_calendar"
+    required = scope_registry.required_scopes_for(service)
+    if required and not account.has_scopes(required):
+        log.warning(
+            "microsoft connect: service=%s missing required scopes=%s granted=%s",
+            service,
+            required,
+            account.granted_scopes,
+        )
+        return_to = state.get("return_to")
+        # Teams Graph permissions need Global Admin consent (and a work account).
+        error = (
+            "teams_admin_consent_required"
+            if service == "microsoft_teams"
+            else "scopes_not_granted"
+        )
+        if is_mobile_return(return_to) and _origin_allowed(return_to):
+            return redirect_to_client(return_to, connect_error=error, service=service)
+        return _frontend_redirect(
+            "/dashboard", base=_web_return_base(state), connect_error=error, service=service
+        )
 
     # Kick off an initial knowledge backfill for the newly-connected service(s).
     # Best-effort and feature-gated — never block or fail the OAuth redirect.
@@ -641,8 +670,8 @@ def microsoft_oauth_callback():
 
     return_to = state.get("return_to")
     if is_mobile_return(return_to) and _origin_allowed(return_to):
-        return redirect_to_client(return_to, connected="microsoft")
-    return _frontend_redirect("/dashboard", base=_web_return_base(state), connected="microsoft")
+        return redirect_to_client(return_to, connected=service)
+    return _frontend_redirect("/dashboard", base=_web_return_base(state), connected=service)
 
 
 def _handle_signin(tokens: dict, granted: list[str], state: dict | None = None):
