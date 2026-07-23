@@ -50,6 +50,55 @@ FLOW_CONNECT = "connect"
 # later consent -- see build_authorization_url.
 SIGNIN_SCOPES = ["openid", "email", "profile"]
 
+# Personal Microsoft accounts — do not set OAuth ``domain_hint`` for these.
+_CONSUMER_EMAIL_DOMAINS = frozenset({
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "passport.com",
+})
+
+
+def normalize_email(raw: str | None) -> str:
+    return (raw or "").strip().lower()
+
+
+def domain_hint_for_email(login_hint: str | None) -> str | None:
+    """Return Entra ``domain_hint`` for work/school emails (not personal MSA)."""
+    if not login_hint or "@" not in login_hint:
+        return None
+    domain = login_hint.rsplit("@", 1)[-1].strip().lower()
+    if not domain or domain in _CONSUMER_EMAIL_DOMAINS:
+        return None
+    return domain
+
+
+def connect_identity_mismatch(
+    user,
+    *,
+    account_id: str | None,
+    email: str | None,
+) -> str | None:
+    """Return ``microsoft_account_mismatch`` when connect identity ≠ Talo MS user.
+
+    Only enforced when the user already signed in with Microsoft (has
+    ``microsoft_subject_id``). Google/password users may Link Outlook to a
+    different mailbox on first connect.
+    """
+    ms_sub = getattr(user, "microsoft_subject_id", None)
+    if not ms_sub:
+        return None
+    if account_id and account_id != ms_sub:
+        return "microsoft_account_mismatch"
+
+    user_email = normalize_email(getattr(user, "email", None))
+    claim_email = normalize_email(email)
+    if user_email and claim_email and user_email != claim_email:
+        return "microsoft_account_mismatch"
+
+    return None
+
 REQUIRED_CONFIG = (
     "MICROSOFT_OAUTH_CLIENT_ID",
     "MICROSOFT_OAUTH_CLIENT_SECRET",
@@ -150,6 +199,9 @@ def build_authorization_url(
     }
     if login_hint:
         params["login_hint"] = login_hint
+        domain_hint = domain_hint_for_email(login_hint)
+        if domain_hint:
+            params["domain_hint"] = domain_hint
     if prompt:
         params["prompt"] = prompt
     return f"{_AUTH_URI_TMPL.format(tenant=_tenant())}?{urlencode(params)}", state

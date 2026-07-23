@@ -118,6 +118,7 @@ def test_connecting_outlook_goes_to_microsoft_not_google(client, app, make_user,
     query = parse_qs(urlparse(url).query)
     assert query["login_hint"] == [user.email]
     assert query["prompt"] == ["select_account"]
+    assert query["domain_hint"] == ["example.com"]
 
 
 def test_connecting_gmail_still_goes_to_google(client, app, make_user, auth_headers):

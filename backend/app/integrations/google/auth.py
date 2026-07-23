@@ -52,6 +52,36 @@ def hosted_domain_for_hint(login_hint: str | None) -> str | None:
         return None
     return domain
 
+
+def normalize_email(raw: str | None) -> str:
+    return (raw or "").strip().lower()
+
+
+def connect_identity_mismatch(user, claims: dict | None) -> str | None:
+    """Return an error slug when connect claims are not the Talo Google account.
+
+    Only enforced when the user already signed in with Google (has
+    ``google_subject_id``). Checks ``sub``, normalized email, and Workspace
+    ``hd`` claim when present.
+    """
+    if not claims or not getattr(user, "google_subject_id", None):
+        return None
+    connected_sub = claims.get("sub")
+    if connected_sub and connected_sub != user.google_subject_id:
+        return "google_account_mismatch"
+
+    user_email = normalize_email(getattr(user, "email", None))
+    claim_email = normalize_email(claims.get("email"))
+    if user_email and claim_email and user_email != claim_email:
+        return "google_account_mismatch"
+
+    expected_hd = hosted_domain_for_hint(user_email)
+    claim_hd = (claims.get("hd") or "").strip().lower() or None
+    if expected_hd and claim_hd and claim_hd != expected_hd:
+        return "google_account_mismatch"
+
+    return None
+
 REQUIRED_OAUTH_CONFIG = (
     "GOOGLE_OAUTH_CLIENT_ID",
     "GOOGLE_OAUTH_CLIENT_SECRET",
@@ -141,6 +171,26 @@ def exchange_code(code: str, code_verifier: str, redirect_uri: str | None = None
             "grant_type": "authorization_code",
             # Google requires the exact redirect_uri used to obtain the code.
             "redirect_uri": redirect_uri or current_app.config["GOOGLE_OAUTH_REDIRECT_URI"],
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def exchange_server_auth_code(server_auth_code: str) -> dict:
+    """Exchange a Play Services / Google Sign-In ``serverAuthCode`` for tokens.
+
+    Native offlineAccess codes are redeemed with the Web client id/secret and
+    no redirect_uri (unlike the browser Authorization Code + PKCE flow).
+    """
+    resp = requests.post(
+        TOKEN_URI,
+        data={
+            "client_id": current_app.config["GOOGLE_OAUTH_CLIENT_ID"],
+            "client_secret": current_app.config["GOOGLE_OAUTH_CLIENT_SECRET"],
+            "code": server_auth_code,
+            "grant_type": "authorization_code",
         },
         timeout=20,
     )

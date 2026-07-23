@@ -95,12 +95,18 @@ def connect(service: str):
         )
         query = parse_qs(urlparse(url).query)
         current_app.logger.info(
-            "microsoft connect auth url has login_hint=%s prompt=%s service=%s",
+            "microsoft connect auth url has login_hint=%s prompt=%s domain_hint=%s service=%s",
             (query.get("login_hint") or [None])[0],
             (query.get("prompt") or [None])[0],
+            (query.get("domain_hint") or [None])[0],
             service,
         )
-        return jsonify({"requires_oauth": True, "authorization_url": url})
+        return jsonify({
+            "requires_oauth": True,
+            "authorization_url": url,
+            "provider": svc.provider,
+            "scopes": list(svc.scopes),
+        })
 
     missing = gauth.missing_oauth_config()
     if missing:
@@ -126,7 +132,125 @@ def connect(service: str):
         (query.get("hd") or [None])[0],
         service,
     )
-    return jsonify({"requires_oauth": True, "authorization_url": url})
+    return jsonify({
+        "requires_oauth": True,
+        "authorization_url": url,
+        "provider": svc.provider,
+        "scopes": list(svc.scopes),
+        "native_connect_supported": True,
+    })
+
+
+@connections_bp.post("/<service>/connect/native")
+@login_required
+@limiter.limit(_oauth_limit)
+def connect_native(service: str):
+    """Merge Google scopes from a Play Services ``serverAuthCode`` (no Custom Tab).
+
+    Same account surface as native Google Sign-In — avoids Chrome picking a
+    different Gmail session than the Talo JWT.
+    """
+    svc = scope_registry.get_service(service)
+    if svc is None:
+        return jsonify({"error": "unknown_service"}), 404
+    if svc.provider != scope_registry.GOOGLE or not svc.requires_oauth:
+        return jsonify({
+            "error": "native_connect_unsupported",
+            "message": "Native connect is only supported for Google OAuth services.",
+        }), 400
+
+    missing = gauth.missing_oauth_config()
+    if missing:
+        return _oauth_config_error("Google", missing)
+
+    body = request.get_json(silent=True) or {}
+    server_auth_code = body.get("server_auth_code")
+    id_token = body.get("id_token")
+    if not server_auth_code or not isinstance(server_auth_code, str):
+        return jsonify({
+            "error": "invalid_request",
+            "message": "server_auth_code is required.",
+        }), 400
+
+    claims = None
+    if id_token and isinstance(id_token, str):
+        try:
+            claims = gauth.verify_id_token(id_token)
+        except Exception:
+            return jsonify({
+                "error": "invalid_id_token",
+                "message": "Google id_token verification failed.",
+            }), 401
+        mismatch = gauth.connect_identity_mismatch(g.current_user, claims)
+        if mismatch:
+            return jsonify({
+                "error": mismatch,
+                "message": "Pick the same Google account you use to sign in to Talo.",
+            }), 409
+
+    try:
+        tokens = gauth.exchange_server_auth_code(server_auth_code)
+    except Exception:
+        current_app.logger.warning(
+            "google native connect: server_auth_code exchange failed",
+            exc_info=True,
+        )
+        return jsonify({
+            "error": "token_exchange_failed",
+            "message": "Could not exchange the Google authorization code.",
+        }), 400
+
+    if not claims and tokens.get("id_token"):
+        try:
+            claims = gauth.verify_id_token(tokens["id_token"])
+        except Exception:
+            claims = None
+        mismatch = gauth.connect_identity_mismatch(g.current_user, claims)
+        if mismatch:
+            return jsonify({
+                "error": mismatch,
+                "message": "Pick the same Google account you use to sign in to Talo.",
+            }), 409
+
+    granted = gauth.granted_scope_list(tokens)
+    # Ensure the service scopes we asked for are recorded even if Google omits
+    # some from the token response scope string (still in the grant).
+    granted = sorted(set(granted) | set(svc.scopes))
+    sub = (claims or {}).get("sub") or g.current_user.google_subject_id
+    if not sub:
+        return jsonify({
+            "error": "invalid_id_token",
+            "message": "Could not determine the Google account subject.",
+        }), 400
+
+    from app.integrations.core import token_manager
+
+    token_manager.save_connection(
+        user=g.current_user,
+        provider_account_id=sub,
+        refresh_token=tokens.get("refresh_token"),
+        scopes=granted,
+        access_token=tokens.get("access_token"),
+        expires_in=tokens.get("expires_in"),
+    )
+
+    try:
+        from app.tasks import sync_queue
+
+        sync_queue.enqueue_initial_sync(g.current_user)
+    except Exception:  # noqa: BLE001
+        current_app.logger.warning(
+            "google native connect: initial knowledge sync enqueue failed",
+            exc_info=True,
+        )
+
+    connector = registry.get_connector(service, g.current_user)
+    return jsonify({
+        "requires_oauth": False,
+        "connected": True,
+        "service": service,
+        "status": connector.connection_status() if connector else None,
+    })
 
 
 @connections_bp.post("/<service>/disconnect")

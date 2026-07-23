@@ -49,6 +49,9 @@ def test_connect_returns_authorization_url(client, app, make_user, auth_headers)
     assert "consent" in query["prompt"][0]
     # Workspace-style emails get hd= so Chrome's @gmail session is de-prioritized.
     assert query["hd"] == ["example.com"]
+    assert data["native_connect_supported"] is True
+    assert data["provider"] == "google"
+    assert set(data["scopes"]) == set(scope_registry.scopes_for("calendar"))
 
 
 def test_connect_gmail_user_skips_hd(client, app, make_user, auth_headers):

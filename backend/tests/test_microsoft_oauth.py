@@ -55,6 +55,7 @@ def test_microsoft_login_redirects_with_pkce_and_state(client, app, make_user, a
     assert "Calendars.Read" in query["scope"]
     assert query["login_hint"] == user.email
     assert query["prompt"] == "select_account"
+    assert query["domain_hint"] == "example.com"
 
 
 def test_microsoft_login_reports_missing_config(client, app, make_user, auth_headers):
@@ -101,6 +102,37 @@ def test_microsoft_callback_validates_state_and_stores_connected_account(
     # Refresh token is stored encrypted, recoverable only with the Fernet key.
     assert "ms-refresh-secret" not in (account.encrypted_refresh_token or "")
     assert crypto.decrypt(account.encrypted_refresh_token) == "ms-refresh-secret"
+
+
+def test_microsoft_callback_rejects_account_mismatch(
+    client, app, make_user, monkeypatch
+):
+    _configure_ms(app)
+    user = make_user(email="taj@cortexcraft.com")
+    user.microsoft_subject_id = "ms-oid-correct"
+    user.save()
+    state = ms_auth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "outlook_calendar",
+        "cv": "verifier",
+        "return_to": "talofrontend://auth/callback",
+    })
+    monkeypatch.setattr(ms_auth, "exchange_code", lambda code, cv, scopes=None, redirect_uri=None: {
+        "access_token": "ms-access",
+        "refresh_token": "ms-refresh-secret",
+        "expires_in": 3600,
+        "scope": "openid https://graph.microsoft.com/Calendars.ReadWrite offline_access",
+        "id_token": "header.payload.sig",
+    })
+    monkeypatch.setattr(
+        ms_auth, "account_identity", lambda tokens: ("ms-oid-wrong", "other@outlook.com")
+    )
+
+    r = client.get(f"/api/microsoft/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    assert "connect_error=microsoft_account_mismatch" in r.headers["Location"]
+    assert ConnectedAccount.objects(user_id=str(user.id), provider="microsoft").first() is None
 
 
 def test_microsoft_teams_callback_fails_when_chat_scopes_missing(

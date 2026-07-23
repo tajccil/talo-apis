@@ -622,6 +622,26 @@ def microsoft_oauth_callback():
         return _frontend_redirect("/", base=_web_return_base(state), connect_error="session_mismatch")
 
     account_id, email = msauth.account_identity(tokens)
+    mismatch = msauth.connect_identity_mismatch(user, account_id=account_id, email=email)
+    if mismatch:
+        log.warning(
+            "microsoft connect: account mismatch user_ms_sub=%s connected_oid=%s "
+            "user_email=%s connected_email=%s",
+            getattr(user, "microsoft_subject_id", None),
+            account_id,
+            user.email,
+            email,
+        )
+        return_to = state.get("return_to")
+        if is_mobile_return(return_to) and _origin_allowed(return_to):
+            return redirect_to_client(return_to, connect_error=mismatch, service=state.get("service"))
+        return _frontend_redirect(
+            "/dashboard",
+            base=_web_return_base(state),
+            connect_error=mismatch,
+            service=state.get("service"),
+        )
+
     granted = msauth.granted_scope_list(tokens)
     account = token_manager.save_connection(
         user=user,
@@ -736,29 +756,27 @@ def _handle_connect(state: dict, tokens: dict, granted: list[str]):
     # Prefer the Google account that matches Talo sign-in. Chrome Custom Tabs
     # often complete consent as a different Chrome-session account; reject that
     # so we never store the wrong grant under this user.
-    connected_sub = None
+    claims = None
     if tokens.get("id_token"):
         try:
-            connected_sub = gauth.verify_id_token(tokens["id_token"]).get("sub")
+            claims = gauth.verify_id_token(tokens["id_token"])
         except Exception:
-            connected_sub = None
-    if (
-        user.google_subject_id
-        and connected_sub
-        and connected_sub != user.google_subject_id
-    ):
+            claims = None
+    mismatch = gauth.connect_identity_mismatch(user, claims)
+    if mismatch:
         log.warning(
             "google connect: account mismatch user_sub=%s connected_sub=%s user_email=%s",
             user.google_subject_id,
-            connected_sub,
+            (claims or {}).get("sub"),
             user.email,
         )
         if mobile_return:
-            return redirect_to_client(mobile_return, connect_error="google_account_mismatch")
+            return redirect_to_client(mobile_return, connect_error=mismatch)
         return _frontend_redirect(
-            "/dashboard", base=web_base, connect_error="google_account_mismatch"
+            "/dashboard", base=web_base, connect_error=mismatch
         )
 
+    connected_sub = (claims or {}).get("sub")
     sub = connected_sub or user.google_subject_id
 
     token_manager.save_connection(

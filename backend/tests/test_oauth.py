@@ -588,3 +588,120 @@ def test_connect_rejects_session_mismatch(client, app, make_user, auth_headers, 
     )
     assert "connect_error=session_mismatch" in r.headers["Location"]
     assert ConnectedAccount.objects(user_id=str(owner.id)).first() is None
+
+
+def test_connect_rejects_google_account_mismatch_on_sub(
+    client, app, make_user, monkeypatch
+):
+    user = make_user(email="taj@example.com", sub="sub-talo")
+    scopes = scope_registry.scopes_for("calendar")
+    state = gauth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "calendar",
+        "cv": "v",
+        "return_to": "talofrontend://auth/callback",
+    })
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at",
+        "refresh_token": "rt",
+        "expires_in": 3600,
+        "scope": " ".join(scopes),
+        "id_token": "idtok",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-other-gmail",
+        "email": "other@gmail.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert r.status_code == 302
+    assert "connect_error=google_account_mismatch" in r.headers["Location"]
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
+
+
+def test_connect_rejects_google_account_mismatch_on_email(
+    client, app, make_user, monkeypatch
+):
+    user = make_user(email="taj@cortexcraft.com", sub="sub-talo")
+    scopes = scope_registry.scopes_for("calendar")
+    state = gauth.create_state({
+        "flow": "connect",
+        "user_id": str(user.id),
+        "service": "calendar",
+        "cv": "v",
+        "return_to": "talofrontend://auth/callback",
+    })
+    monkeypatch.setattr(gauth, "exchange_code", lambda code, cv, redirect_uri=None: {
+        "access_token": "at",
+        "refresh_token": "rt",
+        "expires_in": 3600,
+        "scope": " ".join(scopes),
+        "id_token": "idtok",
+    })
+    # Same sub but wrong email / hd (defensive).
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-talo",
+        "email": "shaik@gmail.com",
+        "hd": "gmail.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.get(f"/api/google/oauth/callback?code=abc&state={state}")
+    assert "connect_error=google_account_mismatch" in r.headers["Location"]
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
+
+
+def test_native_connect_exchanges_server_auth_code(
+    client, app, make_user, auth_headers, monkeypatch
+):
+    user = make_user(email="taj@cortexcraft.com", sub="sub-talo")
+    scopes = scope_registry.scopes_for("calendar")
+
+    monkeypatch.setattr(gauth, "exchange_server_auth_code", lambda code: {
+        "access_token": "at",
+        "refresh_token": "rt-native",
+        "expires_in": 3600,
+        "scope": " ".join(scopes),
+        "id_token": "idtok",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-talo",
+        "email": "taj@cortexcraft.com",
+        "hd": "cortexcraft.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.post(
+        "/api/connections/calendar/connect/native",
+        headers=auth_headers(user),
+        json={"server_auth_code": "server-code", "id_token": "idtok"},
+    )
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["connected"] is True
+    assert body["service"] == "calendar"
+    account = ConnectedAccount.objects(user_id=str(user.id)).first()
+    assert account is not None
+    assert set(scopes).issubset(set(account.granted_scopes))
+
+
+def test_native_connect_rejects_account_mismatch(
+    client, app, make_user, auth_headers, monkeypatch
+):
+    user = make_user(email="taj@cortexcraft.com", sub="sub-talo")
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-gmail",
+        "email": "other@gmail.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.post(
+        "/api/connections/calendar/connect/native",
+        headers=auth_headers(user),
+        json={"server_auth_code": "server-code", "id_token": "idtok"},
+    )
+    assert r.status_code == 409
+    assert r.get_json()["error"] == "google_account_mismatch"
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
