@@ -62,10 +62,22 @@ def link_knowledge_item(item: KnowledgeItem) -> None:
             _link_person(user, kid, p, REL_ATTENDEE, ORIGIN_CALENDAR, occurred)
     elif item.item_type == "contact":
         # A contact IS a person — seed the canonical Person authoritatively.
-        self_id = raw.get("self") or {}
+        self_id = dict(raw.get("self") or {})
+        # Prefer structured phones from sync; fall back to mobile_phone / phone.
+        phones = list(raw.get("phones") or [])
+        phone = (
+            self_id.get("phone")
+            or raw.get("phone")
+            or raw.get("mobile_phone")
+            or (phones[0] if phones else None)
+        )
+        if phone and not self_id.get("phone"):
+            self_id["phone"] = phone
         _link_person(
             user, kid, self_id, REL_MENTIONED, ORIGIN_CONTACT, occurred,
             source_contact_id=item.source_id,
+            company=raw.get("company"),
+            extra_phones=phones,
         )
 
     # Weak path: LLM-extracted mentions (names/emails/projects/orgs).
@@ -86,22 +98,40 @@ def _as_participant(mention: str) -> dict | None:
     return {"name": mention, "email": ""}
 
 
-def _link_person(user, kid, participant, relation, origin, occurred, source_contact_id=None) -> None:
+def _link_person(user, kid, participant, relation, origin, occurred,
+                 source_contact_id=None, company=None, extra_phones=None) -> None:
     if not isinstance(participant, dict):
         return
     name = (participant.get("name") or "").strip()
     email = (participant.get("email") or "").strip()
+    phone = (participant.get("phone") or "").strip() or None
     if not name and not email:
         return
     if name.lower() in _GENERIC and not email:
         return
     try:
+        # source_provider follows the contact's origin when seeding from sync;
+        # email/calendar mentions stay generic (resolver ignores unknown).
+        provider = "microsoft" if origin == ORIGIN_CONTACT and source_contact_id else None
+        if origin == ORIGIN_CONTACT:
+            # Google resourceNames look like people/...; Outlook ids do not.
+            if source_contact_id and str(source_contact_id).startswith("people/"):
+                provider = "google"
+            else:
+                provider = "microsoft"
         person, confidence = resolver.resolve_person(
-            user, name=name or None, email=email or None, origin=origin,
-            source_provider="microsoft", source_contact_id=source_contact_id,
+            user, name=name or None, email=email or None, phone=phone,
+            origin=origin, source_provider=provider, source_contact_id=source_contact_id,
         )
         if person is None:
             return
+        if company:
+            from app.services.entity_resolution_service import _augment
+            _augment(person, company=company)
+        for extra in extra_phones or []:
+            if extra and str(extra).strip():
+                from app.services.entity_resolution_service import _augment
+                _augment(person, phone=str(extra).strip())
         _upsert_edge(str(user.id), kid, ENT_PERSON, str(person.id), relation,
                      occurred, confidence, mention_text=(name or email))
     except Exception as exc:  # noqa: BLE001

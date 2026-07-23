@@ -92,8 +92,8 @@ def test_list_contacts_real_only_with_phones(app, make_user, connect_account, mo
 
     # Phone display: value when present, "Not available" when absent.
     assert "Email: rizwanashu625@gmail.com" in r["message"]
-    assert "Mobile: +91 9876543210" in r["message"]
-    assert "Mobile: Not available" in r["message"]  # Harish G
+    assert "Phone: +91 9876543210" in r["message"]
+    assert "Phone: Not available" in r["message"]  # Harish G
     # Structured contract carries phone (null when unknown).
     harish = next(c for c in r["result"]["contacts"] if c["name"] == "Harish G")
     assert harish["phone"] is None
@@ -144,7 +144,7 @@ def test_search_by_name_ranks_exact_first(app, make_user, connect_account, monke
     names = [c["name"] for c in r["result"]["contacts"]]
     assert names[0] == "Rizwan"          # exact display-name ranks above partial
     assert "Sheik Rizwan" in names       # partial still returned
-    assert "Mobile: +91 9876543210" in r["message"]
+    assert "Phone: +91 9876543210" in r["message"]
 
 
 def test_search_by_phone_normalized(app, make_user, connect_account, monkeypatch):

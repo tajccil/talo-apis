@@ -62,9 +62,32 @@ def view_suggestion(suggestion_id):
 @suggestions_bp.post("/<suggestion_id>/accept")
 @login_required
 def accept_suggestion(suggestion_id):
-    """Accept a suggestion (the user chose to act on it)."""
+    """Accept a suggestion and run its intended READ action when available.
+
+    Lifecycle status becomes ``accepted`` (then ``completed`` when execution
+    succeeds). Execution reuses collect / tool_registry — never a new router.
+    Response keeps the public suggestion fields and adds optional ``execution``.
+    """
+    from app.automation import suggestion_execution
+
     suggestion, error = svc.accept(g.current_user, suggestion_id)
-    return _transition_response(suggestion, error)
+    if error == "not_found":
+        return _err("not_found", "Suggestion not found.", 404)
+    if error:
+        return _err("invalid_transition", error, 409)
+
+    execution = suggestion_execution.run_action(
+        g.current_user, current_app.config, suggestion,
+    )
+    if suggestion_execution.should_complete(execution):
+        completed, complete_error = svc.complete(g.current_user, suggestion_id)
+        if completed is not None and not complete_error:
+            suggestion = completed
+        # If complete fails (shouldn't from accepted), still return accepted + execution.
+
+    body = suggestion.to_public_dict()
+    body["execution"] = execution
+    return jsonify(body), 200
 
 
 @suggestions_bp.post("/<suggestion_id>/complete")

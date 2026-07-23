@@ -6,7 +6,7 @@ that makes the assistant reason like an LLM while leaving the existing planner,
 state machine, slot collection and workflow engine untouched: it only classifies
 and normalises; it never routes or executes.
 
-Two concerns live here, both used by the single shared conversation engine
+Three concerns live here, both used by the single shared conversation engine
 (``collect_service``) so every tool benefits equally (no per-tool follow-up
 handling):
 
@@ -21,6 +21,11 @@ handling):
    Jagan"), a selection ("the second one"), a confirmation, a cancellation, or a
    new request? This is what stops a correction being searched/stored literally,
    and it applies to *every* slot, not just attendees.
+
+3. **Conversation decision** (:func:`classify_turn`) — named turn kinds
+   (CONTINUE / ANSWER_PENDING / MODIFY_ACTIVE / NEW_REQUEST / CANCEL /
+   GENERAL_QUERY / OUT_OF_SCOPE) composed from the helpers above, so every
+   message is re-evaluated before routing without replacing the router.
 
 Design contract (mirrors ``llm_extractor``): LLM-first, deterministic fallback.
 When Gemini is configured the LLM does the reasoning; otherwise (or on any LLM
@@ -268,6 +273,53 @@ _ORDINALS = {
     "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
 }
 
+# Mid-collection replies that are clearly NOT answers to the pending slot —
+# general-knowledge / chitchat. Used so collection never traps the user on
+# "what time?" when they asked "what is cricket?". Productivity-adjacent
+# wording is excluded so "what's on my calendar" still routes to tools.
+_UNRELATED_CHAT_RE = re.compile(
+    r"^\s*(?:"
+    r"what\s+does\s+\w[\w\s-]{0,40}\s+mean\b|"
+    r"what(?:'s|\s+is|\s+are)\s+(?!my\b|the\s+time\b|the\s+date\b|the\s+title\b|"
+    r"the\s+name\b|on\b|in\b)"
+    r".{0,80}$|"
+    r"who(?:'s|\s+is|\s+are)\s+(?!coming\b|invited\b|free\b|available\b).{0,80}$|"
+    r"(?:please\s+)?(?:tell|say)\s+(?:me\s+)?a\s+joke\b|"
+    r"tell\s+me\s+(?:about\s+)?(?!my\b).{0,60}$|"
+    r"explain\s+(?:what|how|why|this|quantum)\b"
+    r")",
+    re.I,
+)
+_PRODUCTIVITY_CUE = re.compile(
+    r"\b(?:calendar|email|e-?mail|inbox|meeting|event|appointment|task|remind|"
+    r"contact|schedule|travel|directions?|weather|maps?)\b",
+    re.I,
+)
+# Fresh tool-shaped asks mid-collection ("Show today's emails") — not a slot fill.
+_FRESH_TOOL_REQUEST_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:show|list|search|find|check|open|read|get)\b.{0,60}\b"
+    r"(?:e-?mails?|mails?|inbox|calendar|tasks?|contacts?)\b|"
+    r"(?:create|add|schedule|book|cancel|delete|edit|update)\b.{0,40}\b"
+    r"(?:event|meeting|task|contact|appointment)\b"
+    r")",
+    re.I,
+)
+
+
+def looks_like_unrelated_chat(message: str) -> bool:
+    """True when a mid-collection reply is out-of-domain chitchat/knowledge.
+
+    Deliberately narrow: uncertain fillers ("hmm not sure") stay as slot
+    attempts so we re-ask; supported tool asks are left to ``_detect_tool``.
+    """
+    text = (message or "").strip()
+    if not text or len(text) > 160:
+        return False
+    if _PRODUCTIVITY_CUE.search(text):
+        return False
+    return bool(_UNRELATED_CHAT_RE.search(text))
+
 
 def _strip_correction(text: str) -> str:
     """Remove the correction framing, leaving just the corrected content."""
@@ -311,6 +363,14 @@ def _deterministic_followup(message: str, candidates: list | None) -> dict:
     if _CORRECTION_CUE.search(text):
         return {"kind": CORRECTION, "value": _strip_correction(text), "index": None, "confirm": None}
 
+    # Out-of-domain chitchat / knowledge — not an answer to the pending slot.
+    if looks_like_unrelated_chat(text):
+        return {"kind": NEW_INTENT, "value": None, "index": None, "confirm": None}
+
+    # A clear new tool request ("Show today's emails") while a slot is pending.
+    if _FRESH_TOOL_REQUEST_RE.search(text):
+        return {"kind": NEW_INTENT, "value": None, "index": None, "confirm": None}
+
     # Otherwise: a plain answer supplying the asked-for value.
     return {"kind": SLOT_VALUE, "value": text, "index": None, "confirm": None}
 
@@ -343,3 +403,119 @@ def interpret_followup(config, message: str, *, intent: str, collected: dict | N
             verdict["index"] = det.get("index")
         return verdict
     return _deterministic_followup(message, candidates)
+
+
+# ===========================================================================
+# 3. Conversation decision layer (turn kind before routing)
+# ===========================================================================
+
+# Named decisions for every chat turn. ``classify_turn`` only classifies — it
+# never picks a tool, mutates state, or executes. ``collect_service`` remains the
+# executor and maps each decision onto existing handlers.
+CONTINUE = "continue"
+ANSWER_PENDING = "answer_pending"
+MODIFY_ACTIVE = "modify_active"
+NEW_REQUEST = "new_request"
+CANCEL = "cancel"
+GENERAL_QUERY = "general_query"
+OUT_OF_SCOPE = "out_of_scope"
+
+# Confirm-shaped replies to a structured pending prompt (yes / no / digit / email).
+_CONFIRM_SHAPE_RE = re.compile(
+    r"^\s*(?:yes|yep|yeah|yup|sure|ok|okay|no|nah|nope|please|"
+    r"\d{1,2}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$",
+    re.I,
+)
+# Follow-up modifications of an already-active event ("invite X", "move it").
+_MODIFY_ACTIVE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:add|invite|include|remove|drop)\b.{0,40}|"
+    r"(?:move|reschedule|rename|change|update|extend|shorten)\b.{0,60}|"
+    r"(?:make\s+it|set\s+it\s+to|change\s+(?:the\s+)?(?:title|time|location))\b"
+    r")",
+    re.I,
+)
+
+
+def _decision(decision: str, *, verdict: dict | None = None,
+              inquiry: str | None = None) -> dict:
+    return {"decision": decision, "verdict": verdict, "inquiry": inquiry}
+
+
+def classify_turn(
+    config,
+    message: str,
+    *,
+    mid_collection: bool = False,
+    pending_prompt: str | None = None,
+    intent: str | None = None,
+    collected: dict | None = None,
+    asked: list | None = None,
+    candidates: list | None = None,
+    history: str | None = None,
+    now: datetime | None = None,
+    has_active_entity: bool = False,
+) -> dict:
+    """Classify what the latest message means before any tool routing.
+
+    Returns ``{"decision", "verdict", "inquiry"}``. Does not route tools or
+    mutate conversation state. Order (first match wins):
+
+    1. CANCEL — explicit abort while a workflow/prompt is open
+    2. ANSWER_PENDING — structured confirm/pick for a pending prompt
+    3. Mid-collection ``interpret_followup`` → CONTINUE / MODIFY_ACTIVE /
+       ANSWER_PENDING / CANCEL / NEW_REQUEST / OUT_OF_SCOPE
+    4. MODIFY_ACTIVE — follow-up edit of an active entity (fresh turn)
+    5. GENERAL_QUERY — connection/capability inquiry
+    6. NEW_REQUEST — everything else (caller still runs ``_detect_tool``)
+    """
+    text = (message or "").strip()
+    in_flight = bool(mid_collection or pending_prompt)
+
+    if in_flight and confirmation.is_cancellation(text):
+        return _decision(CANCEL)
+
+    if pending_prompt:
+        # Structured micro-prompt (conflict / attendee / provider / …). Confirm-
+        # shaped replies and non-offtopic text stay on that prompt; a clear new
+        # tool ask or unrelated chitchat escapes.
+        if _CONFIRM_SHAPE_RE.match(text) or slot_filler.is_affirmation(text) \
+                or slot_filler.is_decline(text):
+            return _decision(ANSWER_PENDING)
+        if looks_like_unrelated_chat(text):
+            return _decision(OUT_OF_SCOPE)
+        if _FRESH_TOOL_REQUEST_RE.search(text):
+            return _decision(NEW_REQUEST)
+        # Default: let the existing resume handler interpret the reply.
+        return _decision(ANSWER_PENDING)
+
+    if mid_collection:
+        verdict = interpret_followup(
+            config, text, intent=intent or "", collected=collected or {},
+            asked=asked or [], candidates=candidates, history=history, now=now,
+        )
+        kind = verdict.get("kind")
+        if kind == CANCELLATION:
+            return _decision(CANCEL, verdict=verdict)
+        if kind == CORRECTION:
+            return _decision(MODIFY_ACTIVE, verdict=verdict)
+        if kind in (CONFIRMATION, SELECTION):
+            return _decision(ANSWER_PENDING, verdict=verdict)
+        if kind == NEW_INTENT:
+            if looks_like_unrelated_chat(text):
+                return _decision(OUT_OF_SCOPE, verdict=verdict)
+            return _decision(NEW_REQUEST, verdict=verdict)
+        if kind == SLOT_VALUE:
+            return _decision(CONTINUE, verdict=verdict)
+        # UNCLEAR — keep collecting (re-ask) rather than offtopic.
+        return _decision(CONTINUE, verdict=verdict)
+
+    if has_active_entity and _MODIFY_ACTIVE_RE.search(text) \
+            and not confirmation.is_cancellation(text):
+        return _decision(MODIFY_ACTIVE)
+
+    inquiry = classify_inquiry(config, text, history=history)
+    if inquiry in ("connection", "capability"):
+        return _decision(GENERAL_QUERY, inquiry=inquiry)
+
+    return _decision(NEW_REQUEST)

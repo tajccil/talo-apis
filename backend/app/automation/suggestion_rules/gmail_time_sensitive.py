@@ -25,6 +25,10 @@ class GmailTimeSensitiveRule(SuggestionRule):
         plural = "" if total == 1 else "s"
         return self.candidate(
             user, title="Important email waiting",
-            short_message=f"You have {total} time-sensitive email{plural} awaiting a reply.",
-            priority=5, metadata={"groups": [g.get("group") for g in urgent]},
+            short_message=f"You have {total} time-sensitive email{plural} to review.",
+            priority=5,
+            metadata={
+                "groups": [g.get("group") for g in urgent],
+                "phrase": "Show unread emails",
+            },
         )

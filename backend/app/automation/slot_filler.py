@@ -295,6 +295,11 @@ def parse_duration(text: str) -> int | None:
         return 30
     if re.search(r"\ban?\s+hour\b", s) and not re.search(r"\d", s):
         return 60
+    # "for two hours" / "for three hours" — common spoken answers mid-collection.
+    _WORD_HOURS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+    m_word = re.search(r"\b(one|two|three|four|five|six)\s+hours?\b", s)
+    if m_word:
+        return _WORD_HOURS[m_word.group(1)] * 60
     total = 0
     found = False
     for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b", s):
@@ -410,6 +415,8 @@ def is_email(value: str) -> bool:
 _DECLINE = re.compile(
     r"^(?:no|nope|nah|none|no\s?one|nobody|nothing|no more|not really|"
     r"no thanks?|no thank you|skip(?: it)?|done|finished?|"
+    r"don'?t\s+invite(?:\s+anyone)?|do\s+not\s+invite|skip\s+attendees?|"
+    r"no\s+attendees?|without\s+(?:attendees?|guests?|invitees?)|"
     r"that'?s (?:all|it|everyone|enough)|that is all|just me|only me|"
     r"go ahead|proceed|book it|create it|all set)"
     r"(?:\s+else)?[\s.!,]*$",
@@ -942,6 +949,15 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
                 out["startTime"] = window[0]
             if not collected.get("endTime"):
                 out["endTime"] = window[1]
+        else:
+            # Answering "what time should it start?" with bare "11" / "11:30" /
+            # "11 tomorrow" — only when that field was asked (never in free text).
+            bare = contextual_bare_time(message, asked)
+            if bare:
+                if not have_start:
+                    out["startTime"] = bare
+                elif not collected.get("endTime"):
+                    out["endTime"] = bare
 
     # Duration.
     minutes = parse_duration(message)
@@ -1232,6 +1248,39 @@ def _daytime_hour(h: int) -> int:
     if h == 12:
         return 12
     return h + 12 if 1 <= h <= 6 else h
+
+
+# A whole-reply (or time-first) answer to "what time?" — "11", "11:30",
+# "around 11", "11 tomorrow", "11 for two hours". am/pm forms stay with
+# find_times; ranges stay with hour_range. Gated on `asked` so free-text
+# never misreads "11 people" as a clock time.
+_BARE_TIME_ANSWER_RE = re.compile(
+    r"^\s*(?:at\s+|around\s+|about\s+)?"
+    r"(\d{1,2})(?::([0-5]\d))?"
+    r"(?!\s*(?:a\.?m\.?|p\.?m\.?))"
+    r"(?:\s+(?:tomorrow|today|tonight))?"
+    r"(?:\s+for\s+.+)?"
+    r"\s*$",
+    re.I,
+)
+
+
+def contextual_bare_time(message: str, asked: list[str] | None) -> str | None:
+    """HH:MM from a bare hour when the pending question is a time field."""
+    asked = asked or []
+    if "startTime" not in asked and "endTime" not in asked:
+        return None
+    m = _BARE_TIME_ANSWER_RE.match(message or "")
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    if hour > 23:
+        return None
+    if hour == 0:
+        pass  # midnight
+    elif hour <= 12:
+        hour = _daytime_hour(hour)
+    return f"{hour:02d}:{minute:02d}"
 
 
 def between_window(message: str) -> tuple[str, str] | None:

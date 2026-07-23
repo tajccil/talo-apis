@@ -70,7 +70,23 @@ _CONTACT_LOOKUP_RE = re.compile(
     r"\s+(?:phone|mobile|cell|number|mail\s*id|email\s+address)\b"
     rf"|\b(?!(?:{_NOT_A_PERSON})\b)[A-Za-z][A-Za-z.'\-]*\b"
     r"\s+(?:e-?mail|mail)\b(?!\s+(?:from|about|regarding|that|which|i\b|you\b|to\b))"
-    r"|\b(?:look\s*up|find|search(?:\s+for)?|dial|call|text)\b[^\d@]*\d[\d\s\-().]{5,}",
+    r"|\b(?:look\s*up|find|search(?:\s+for)?|dial|call|text)\b[^\d@]*\d[\d\s\-().]{5,}"
+    # Reverse phone lookup / identify-this-number (with or without digits yet).
+    r"|\bwhose\s+(?:number|contact|phone|mobile)(?:\s+is\s+this)?\b"
+    r"|\bwho(?:se)?\s+owns\b.{0,40}\b(?:number|phone|this)?\b"
+    r"|\bwho\s+owns\s+\+?\d"
+    r"|\bidentify\s+this\s+(?:number|phone|contact)\b"
+    r"|\btell\s+me\s+whose\s+contact\b"
+    r"|\b(?:find|search)\s+(?:contact|number)\b"
+    r"|\bsearch\s+number\b",
+    re.I,
+)
+_BARE_PHONE_RE = re.compile(r"^\s*\+?\d[\d\s\-().]{5,}\d\s*[.!?]*\s*$")
+_REVERSE_PHONE_ASK_RE = re.compile(
+    r"\bwhose\s+(?:number|contact|phone|mobile)(?:\s+is\s+(?:this|that))?\b"
+    r"|\bwho(?:se)?\s+owns\s+this\s+(?:number|phone|contact)?\b"
+    r"|\bidentify\s+this\s+(?:number|phone|contact)\b"
+    r"|\bwhose\s+contact\s+is\s+this\b",
     re.I,
 )
 # Editing a person's stored detail. Requires a field word so "add a task" never
@@ -125,6 +141,10 @@ def is_contacts(message: str) -> bool:
     low = message or ""
     if is_tasks(low):
         return False
+    if _BARE_PHONE_RE.match(low):
+        return True
+    if _REVERSE_PHONE_ASK_RE.search(low):
+        return True
     return bool(_CONTACT_NOUN_RE.search(low) or _CONTACT_LOOKUP_RE.search(low)
                 or _CONTACT_EDIT_RE.search(low) or _CONTACT_FIELD_LIST_RE.search(low))
 

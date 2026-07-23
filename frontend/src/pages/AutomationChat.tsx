@@ -16,14 +16,14 @@ import {
 const EXAMPLES = [
   "What do I have on my calendar today?",
   "Add a calendar event for tomorrow at 4 pm.",
-  "Send an email to the team about the launch.",
   "Find my unread emails.",
+  "What's Rizwan's number?",
   "What's the weather in Bengaluru?",
 ];
 
 const GREETING =
   "Hi! Tell me what you'd like to automate — like \"what do I have today\", " +
-  "\"add a calendar event\", or \"send an email\". I'll ask for anything missing, then run it " +
+  "\"add a calendar event\", or \"show unread emails\". I'll ask for anything missing, then run it " +
   "and show you what happened. Keep typing to refine the same request.";
 
 // Remember the automation conversation across reloads/restarts so uploaded files
@@ -644,6 +644,7 @@ export default function AutomationChat() {
   // persist on the server independently of the in-memory transcript).
   useEffect(() => {
     let stored: string | null = null;
+    let cancelled = false;
     try {
       stored = localStorage.getItem(CONV_KEY);
     } catch {
@@ -654,12 +655,32 @@ export default function AutomationChat() {
     api
       .get<{ messages: StoredMessage[] }>(`/api/chat/conversations/${stored}/messages`)
       .then((data) => {
-        const restored = (data.messages || []).map(fromStored);
-        setMessages(restored);
-        // See loadConversation — a pending "collecting" question (last message)
-        // must resume, not silently reset, across a refresh.
-        const last = restored[restored.length - 1];
-        setFlow(last && last.role === "assistant" && last.kind === "collecting" ? last.flow : null);
+        if (cancelled) return;
+        // Never clobber an in-flight turn: StrictMode remount + a late GET can
+        // wipe the live streamed assistant bubble (the classic "refresh to see
+        // it" bug). Only restore when the UI is idle and not behind the live transcript.
+        setBusy((isBusy) => {
+          if (isBusy) {
+            console.info("[Frontend] Skipping stale message restore while busy");
+            return isBusy;
+          }
+          const restored = (data.messages || []).map(fromStored);
+          setMessages((prev) => {
+            if (prev.length > restored.length) {
+              console.info("[Frontend] Keeping live transcript over stale restore", {
+                live: prev.length, restored: restored.length,
+              });
+              return prev;
+            }
+            console.info("[Frontend] Conversation refreshed from database", {
+              count: restored.length,
+            });
+            return restored;
+          });
+          const last = restored[restored.length - 1];
+          setFlow(last && last.role === "assistant" && last.kind === "collecting" ? last.flow : null);
+          return isBusy;
+        });
       })
       .catch((err: any) => {
         // The conversation no longer exists (e.g. it was deleted) — drop the stale id.
@@ -674,10 +695,15 @@ export default function AutomationChat() {
       });
     api
       .get<{ attachments: Attachment[] }>(`/api/chat/conversations/${stored}/attachments`)
-      .then((data) => setAttachments(data.attachments || []))
+      .then((data) => {
+        if (!cancelled) setAttachments(data.attachments || []);
+      })
       .catch(() => {
         /* best-effort: the messages fetch above already handles a deleted conversation */
       });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   function newChat() {
@@ -909,16 +935,22 @@ export default function AutomationChat() {
     }
 
     let streamingIndex = -1;
+    let donePayload: CollectResponse | null = null;
+    let savedId: string | null = null;
+    console.info("[Message] Stream opened", { conversation_id: body.conversation_id });
     for await (const { event, data } of parseSSE(res.body)) {
       if (event === "meta") {
         if (data.reply_mode === "stream") {
           setMessages((prev) => {
-            streamingIndex = prev.length;
-            return [...prev, { role: "assistant", kind: "text", text: "" }];
+            const next = [...prev, { role: "assistant" as const, kind: "text" as const, text: "" }];
+            streamingIndex = next.length - 1;
+            return next;
           });
+          console.info("[Frontend] Assistant stream bubble created");
         }
       } else if (event === "chunk") {
         const idx = streamingIndex;
+        if (idx < 0) continue;
         setMessages((prev) =>
           prev.map((m, i) =>
             i === idx && m.role === "assistant" && m.kind === "text"
@@ -927,27 +959,36 @@ export default function AutomationChat() {
           ),
         );
       } else if (event === "done") {
-        // Two independent questions, previously conflated into one `streamed`
-        // flag (a real bug): whether the backend already persisted this turn
-        // server-side (true whenever a `conversation_id` was given, regardless
-        // of whether any prose was actually chunked — see `_persist_assistant_turn`),
-        // and whether a bubble already exists in the UI to patch rather than
-        // push (true only when a "chunk" event actually arrived — a structured,
-        // non-prose reply like a live tool-routed read, "collecting", or
-        // clarify_provider never streams chunks, so no bubble was ever created
-        // for it here even though the backend fully resolved and stored it).
-        // Conflating them made every structured reply on an existing
-        // conversation silently vanish: `alreadyPersisted` was true (cid was
-        // set) so the caller assumed a chunk-grown bubble already existed and
-        // only tried to patch the (unrelated, previous-turn) last bubble.
-        return { data: data as CollectResponse, hasBubble: streamingIndex >= 0, persisted: !!body.conversation_id };
+        // Keep reading through `saved` so we know DB write finished before
+        // applying the result. hasBubble vs persisted stay independent:
+        // structured replies may be persisted with no stream bubble.
+        donePayload = data as CollectResponse;
+        console.info("[Assistant] Response received (done)", {
+          reply: donePayload.reply,
+          hasMessage: !!donePayload.message,
+          matched: donePayload.matched,
+        });
+      } else if (event === "saved") {
+        savedId = data.assistant_message_id || null;
+        console.info("[Database] Assistant message saved", { id: savedId });
+        console.info("[Notification] Frontend notified (saved)");
       } else if (event === "error") {
         throw Object.assign(new Error(data.message || "Something went wrong generating a reply."), {
           status: 500,
           payload: data,
         });
       }
-      // "saved" event carries persisted message ids — informational only, nothing to render.
+    }
+    if (donePayload) {
+      console.info("[Frontend] Conversation refreshed from stream done", {
+        hasBubble: streamingIndex >= 0,
+        persisted: !!body.conversation_id || !!savedId,
+      });
+      return {
+        data: donePayload,
+        hasBubble: streamingIndex >= 0,
+        persisted: !!body.conversation_id || !!savedId,
+      };
     }
     throw Object.assign(new Error("The connection ended unexpectedly."), { status: 0, payload: {} });
   }
@@ -1083,33 +1124,84 @@ export default function AutomationChat() {
       // dead-ending. Replies with no state (greetings/offtopic) still reset.
       setFlow((data as CollectResponse).state ? data : null);
       activeResultRef.current = null;
-      // A streamed prose reply already grew its own bubble chunk-by-chunk
-      // (see streamCollect) — pushing another one here would duplicate it.
-      // The retrieved-context chip data only arrives with the final `done`
-      // event though, so patch it onto that already-rendered bubble (always
-      // the last message — nothing else pushes while a turn is in flight).
+      // A streamed prose reply already grew a placeholder bubble (see
+      // streamCollect). Always sync the FINAL text from `done` onto that
+      // bubble — chunks alone are not enough: a StrictMode remount / stale
+      // message restore can wipe the placeholder, and contact replies also
+      // need the structured card. Returning without applying data.message
+      // left the live UI empty while Mongo already had the assistant row.
       if (hasBubble) {
-        // The chip data (retrieved-context references + follow-up suggestions)
-        // only arrives with the final `done` event, so patch it onto the bubble
-        // the `chunk` events already grew (always the last message).
-        if (data.retrieved_context?.length || data.suggestions?.length) {
-          setMessages((prev) => {
-            const lastIdx = prev.length - 1;
-            const last = prev[lastIdx];
-            if (last && last.role === "assistant" && last.kind === "text") {
-              return prev.map((m, i) =>
-                i === lastIdx
-                  ? {
-                      ...last,
-                      retrievedContext: data.retrieved_context?.length ? data.retrieved_context : last.retrievedContext,
-                      suggestions: data.suggestions?.length ? data.suggestions : last.suggestions,
-                    }
-                  : m,
-              );
-            }
-            return prev;
-          });
-        }
+        const contactResult = isContactList((data as CollectResponse).result)
+          ? (data as CollectResponse).result
+          : undefined;
+        const finalText =
+          data.message
+          || (contactResult ? contactsHeadlineFrom(contactResult) : "")
+          || "";
+        console.info("[Frontend] Syncing streamed assistant bubble from done", {
+          hasMessage: !!finalText,
+          contactList: !!contactResult,
+          suggestions: data.suggestions?.length || 0,
+        });
+        setMessages((prev) => {
+          const lastIdx = prev.length - 1;
+          const last = prev[lastIdx];
+          if (last && last.role === "assistant" && (last.kind === "text" || last.kind === "result")) {
+            const priorText = last.text || "";
+            const priorSuggestions = last.suggestions;
+            const priorContext = last.kind === "text" ? last.retrievedContext : undefined;
+            return prev.map((m, i) => {
+              if (i !== lastIdx) return m;
+              if (contactResult) {
+                return {
+                  role: "assistant" as const,
+                  kind: "result" as const,
+                  text: finalText || priorText,
+                  result: contactResult,
+                  suggestions: data.suggestions?.length ? data.suggestions : priorSuggestions,
+                };
+              }
+              return {
+                role: "assistant" as const,
+                kind: "text" as const,
+                // Prefer the authoritative done.message when the bubble is
+                // empty/short (wiped race) or when done carries the full text.
+                text: finalText && (!priorText || finalText.length >= priorText.length)
+                  ? finalText
+                  : (priorText || finalText),
+                retrievedContext: data.retrieved_context?.length
+                  ? data.retrieved_context
+                  : priorContext,
+                suggestions: data.suggestions?.length ? data.suggestions : priorSuggestions,
+              };
+            });
+          }
+          // Placeholder missing (stale restore wiped it) — push from done.
+          if (finalText || contactResult) {
+            console.info("[Frontend] Streamed bubble missing; pushing from done.message");
+            return [
+              ...prev,
+              contactResult
+                ? {
+                    role: "assistant" as const,
+                    kind: "result" as const,
+                    text: finalText,
+                    result: contactResult,
+                    suggestions: data.suggestions?.length ? data.suggestions : undefined,
+                  }
+                : {
+                    role: "assistant" as const,
+                    kind: "text" as const,
+                    text: finalText,
+                    retrievedContext: data.retrieved_context?.length
+                      ? data.retrieved_context
+                      : undefined,
+                    suggestions: data.suggestions?.length ? data.suggestions : undefined,
+                  },
+            ];
+          }
+          return prev;
+        });
         return;
       }
       // The backend already owns the wording here — including reading an
@@ -1318,6 +1410,7 @@ export default function AutomationChat() {
     setInput("");
     setAttachments([]); // clear the composer row now that it's part of the sent bubble
     setBusy(true);
+    console.info("[Message] User message received", { text: text.slice(0, 80) });
 
     const attachmentIds = sentAttachments.map((a) => a.attachment_id);
 
@@ -1331,6 +1424,7 @@ export default function AutomationChat() {
     try {
       cid = await ensureConversation();
       persistMessage(cid, "user", { kind: "text", text, attachment_ids: attachmentIds.length ? attachmentIds : undefined });
+      console.info("[Database] User message saved", { conversation_id: cid });
     } catch {
       /* best-effort: chat still works without persistence */
     }

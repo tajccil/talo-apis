@@ -1168,6 +1168,37 @@ Pass `state` back on every confirm turn (`pending_destination` under
 
 **Automated:** `pytest tests/test_destination_travel.py tests/test_travel_planner.py`.
 
+**Post-write enrichment (Epic E3).** After a successful calendar **create** or
+**update** (including conflict resolution that changes the start time),
+`/collect` and `/approve` run `destination_travel.enrich_after_calendar_write`:
+
+1. Detect destination from event `location` or place-like `title` (e.g. "Meghana Hotel", "Dinner at Indiranagar"). Any Places-resolvable place — hotels, restaurants, offices, stations, airports, malls, hospitals, colleges, tourist spots — not airports only.
+2. Places resolve (exact / fuzzy). **One high-confidence match** → continue automatically. **Multiple matches** → `place_selection` (ask the user); calendar write already succeeded.
+3. Persist normalized location on the calendar event **and** `EventTravel` metadata (travel plan keyed by `event_id`).
+4. Compute travel via `plan_travel` (origin, destination, distance, duration, traffic, leave-by, ETA, destination weather + warnings).
+5. Warm the brief travel cache so the next brief load is fast.
+
+Non-place titles ("Daily Standup", "1:1") are skipped when there is no location.
+
+`GET /api/brief` reads stored travel (and destination weather as a weather fallback when live-location weather is unavailable).
+
+#### Which Epic E3 APIs to test
+
+| What you want to verify | API | Expected |
+|---|---|---|
+| Full Daily Brief with `travel`, `weather`, `suggestions`, `calendar`, `tasks` | **`GET /api/brief`** | `travel` object (not `null`) after a located upcoming event exists |
+| Lighter events-focused brief | **`GET /api/brief/daily`** | `travel` + `suggestions` when next event has a location; **no** `tasks` field |
+| Create/update event (triggers enrichment) | **`POST /api/automation/collect`** | Create "Meghana Hotel at 6pm" → executed reply may include `travel` + suggestions; ambiguous Places → `place_selection` |
+| Approve path (if client still uses it) | **`POST /api/automation/approve`** | Same enrichment on calendar create/update tools |
+
+**Primary brief test:** `GET /api/brief` (not `/api/brief/daily` alone if you need `tasks` / `reminders` / `importantEmails`).
+
+Flow to validate Meghana Hotel 3pm → 6pm:
+
+1. Create the event via chat ("Meghana Hotel tomorrow at 3") → enrichment resolves Places (or asks which one).
+2. Resolve conflict ("Make it for 6") → update runs enrichment again with the new start.
+3. Call **`GET /api/brief`** — confirm `travel` is populated (`destination`, `distance_km`, `duration_text`, `leave_by`, `suggestions`, nested `weather`) and `arrive_by` / `leave_by` match the **6pm** start.
+
 1. **Tasks** — `"add a new task"`, `"create task"`, `"make a task"` → always
    Tasks (`tasks_create_task` / Microsoft To Do twin). Never Contacts.
 2. **Contacts** — contact / address-book / `"<name>'s number|email"`.
@@ -2916,11 +2947,14 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:5000/api/brief?date=202
 - **Calendar** enrichment surfaces `attendees` / `meeting_link` / `priority` only
   when the underlying provider feed includes them; they are never fabricated.
 - **`travel` is null until an upcoming event has a location.** The brief never
-  invents a destination. Chat destination-aware travel (`place_confirm` →
-  optional `calendar_update_event`) is how a place gets onto the event; then
-  `_next_travel` plans leave-by / traffic and merges those tips into
-  `suggestions` (alongside weather lines such as rain / umbrella). See §7
-  *Destination-aware travel*.
+  invents a destination. Location is set by chat destination-aware travel
+  (`place_confirm` → optional `calendar_update_event`) **or** by post-write
+  enrichment after create/update of a place-like event
+  (`destination_travel.enrich_after_calendar_write`). Then `_next_travel` plans
+  leave-by / traffic and merges those tips into `suggestions`. See §7
+  *Destination-aware travel* and *Which Epic E3 APIs to test*.
+- **Test the full envelope with `GET /api/brief`.** Use `GET /api/brief/daily`
+  only when you specifically want the events-focused MVP shape (no `tasks`).
 - **Leave-by without a named place in chat** (`when should I leave for my next
   meeting?`) still uses `travel_plan_trip` and anchors to the next event that
   already has a location — same planner as the brief.

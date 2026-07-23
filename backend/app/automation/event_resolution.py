@@ -54,6 +54,21 @@ _MEMORY_SLOTS = (
 )
 _SEARCH_RESULTS_KEY = "last_search_results"
 
+# Positional pick over last_search_results — mirrors email_flow._selected_index
+# (kept local to avoid a cross-import cycle).
+_ORDINAL_INDEX = {
+    "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2,
+    "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
+}
+_BARE_ORDINAL_PICK_RE = re.compile(
+    r"^\s*(?:the\s+)?"
+    r"(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|"
+    r"last|oldest|latest|newest|top|"
+    r"(?:number\s+|#\s*)?\d{1,2}(?:st|nd|rd|th)?)"
+    r"(?:\s+one)?\s*[.!?]*\s*$",
+    re.I,
+)
+
 # A purely contextual reference — "it", "that meeting", "this one", "my previous
 # event", "the calendar we created" — carries no identifier of its own, so it
 # must be resolved from conversation memory. Every alternative is anchored to a
@@ -185,6 +200,54 @@ def single_referenced_event(calendar_context: dict) -> dict | None:
     if isinstance(legacy, list) and len(legacy) == 1:
         return legacy[0]
     return None
+
+
+def _ordinal_index(low: str, count: int) -> int | None:
+    """0-based index from 'the second one' / '2nd' / 'last', or None."""
+    if count <= 0:
+        return None
+    if re.search(r"\b(last|oldest|earliest|bottom)\b", low):
+        return count - 1
+    if re.search(r"\b(latest|newest|first|most recent|top)\b", low):
+        return 0
+    for word, idx in _ORDINAL_INDEX.items():
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            return idx if idx < count else None
+    m = re.search(r"\b(?:number\s+|#\s*)?(\d{1,2})(?:st|nd|rd|th)?\b", low)
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < count:
+            return idx
+    return None
+
+
+def select_ordinal_from_search(message: str, calendar_context: dict | None) -> dict | None:
+    """Pick one event from ``last_search_results`` by ordinal ("the second one").
+
+    Remembers it as ``last_selected_event`` when found. Returns the event or
+    ``None`` when there is no list / no ordinal / out of range.
+    """
+    ctx = calendar_context if isinstance(calendar_context, dict) else {}
+    results = ctx.get(_SEARCH_RESULTS_KEY)
+    if not isinstance(results, list) or len(results) < 1:
+        legacy = ctx.get("lastEvents")
+        results = legacy if isinstance(legacy, list) else []
+    if not results:
+        return None
+    low = (message or "").lower().strip()
+    idx = _ordinal_index(low, len(results))
+    if idx is None:
+        return None
+    picked = results[idx]
+    if not isinstance(picked, dict):
+        return None
+    remember_event(ctx, "last_selected_event", picked)
+    return picked
+
+
+def is_bare_ordinal_pick(message: str) -> bool:
+    """True when the whole message is only an ordinal pick ("the second one")."""
+    return bool(_BARE_ORDINAL_PICK_RE.match((message or "").strip()))
 
 
 def references_context(message: str, title: str | None) -> bool:

@@ -31,6 +31,9 @@ _LIVE_SEARCH_MAX = 5
 # Same threshold entity_resolution_service uses for name-fuzzy matching, so
 # "how close is close enough" stays consistent across the codebase.
 _FUZZY_THRESHOLD = 0.87
+# Attendee suggestions: only auto-phrase "Did you mean X?" at this score.
+_HIGH_CONFIDENCE = 0.90
+_MAX_ATTENDEE_CANDIDATES = 5
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # Automated / machine senders that must never be offered as an attendee or
@@ -45,7 +48,18 @@ _AUTOMATED_LOCAL_RE = re.compile(
     r"daemon|no-?reply)(?:$|[.\-_+])",
     re.I,
 )
-_AUTOMATED_DOMAIN_SUBSTR = ("resource.calendar.google.com",)
+_AUTOMATED_DOMAIN_SUBSTR = (
+    "resource.calendar.google.com",
+    "group.calendar.google.com",
+    "googlegroups.com",
+    "groups.google.com",
+)
+# Marketing / list / system senders and calendar group addresses.
+_LIST_OR_MARKETING_RE = re.compile(
+    r"(?:^|[.\-_+])(?:unsubscribe|newsletter|marketing|promo|promotions?|"
+    r"updates?|digest|listserv|mailman)(?:$|[.\-_+])",
+    re.I,
+)
 
 
 def _is_automated_address(email: str) -> bool:
@@ -55,7 +69,9 @@ def _is_automated_address(email: str) -> bool:
     if "@" not in email:
         return False
     local, domain = email.split("@", 1)
-    if _AUTOMATED_LOCAL_RE.search(local):
+    if _AUTOMATED_LOCAL_RE.search(local) or _AUTOMATED_LOCAL_RE.search(email):
+        return True
+    if _LIST_OR_MARKETING_RE.search(email) or _LIST_OR_MARKETING_RE.search(local):
         return True
     return any(d in domain for d in _AUTOMATED_DOMAIN_SUBSTR)
 
@@ -67,8 +83,33 @@ def _drop_automated(rows: list[dict]) -> list[dict]:
     for r in rows:
         emails = [e for e in (r.get("emails") or []) if e and not _is_automated_address(e)]
         if emails:
-            out.append({"name": r.get("name"), "emails": emails})
+            out.append({**r, "emails": emails})
     return out
+
+
+def _similarity(a: str, b: str) -> float:
+    """Levenshtein-ish ratio via SequenceMatcher (stdlib stand-in for RapidFuzz)."""
+    a_n, b_n = _norm(a), _norm(b)
+    if not a_n or not b_n:
+        return 0.0
+    if a_n == b_n:
+        return 1.0
+    return SequenceMatcher(None, a_n, b_n).ratio()
+
+
+def _best_score(hint: str, name: str | None, emails: list[str]) -> float:
+    """Best similarity of hint vs display name, name tokens, or email local-part."""
+    scores = [_similarity(hint, name or "")]
+    for tok in _name_tokens(name or ""):
+        scores.append(_similarity(hint, tok))
+    for email in emails or []:
+        scores.append(_similarity(hint, _local_part(email)))
+        scores.append(_similarity(hint, email))
+    # Substring boosts for partial names ("Shruthi" in "Shruthi Maleyuru").
+    nh, nn = _norm(hint), _norm(name or "")
+    if nh and nn and (nh in nn or nn in nh):
+        scores.append(0.93)
+    return max(scores) if scores else 0.0
 
 
 def _norm(text: str) -> str:
@@ -206,53 +247,103 @@ _ORIGIN_RANK = {"contact": 0, "calendar": 1, "email": 2, "mention": 3}
 
 
 def _person_db_ranked(user, hint: str) -> list[dict]:
-    """Person-DB matches as ``[{"name","emails"}]`` ordered by origin then
-    confidence, so a synced saved contact outranks a past attendee outranks a
-    mail correspondent. Falls back to :func:`find_matching_senders` (the shared,
-    mockable entry point) if the origin-aware query can't run."""
+    """Person-DB matches as ``[{"name","emails","score"}]`` ordered by
+    similarity, then origin, then confidence."""
     try:
         from app.models.person import STATUS_ACTIVE, Person
-        norm_hint = _norm(hint)
         matched = []
         for p in Person.objects(user_id=str(user.id), status=STATUS_ACTIVE):
             names = [p.display_name] + list(p.names or [])
-            if p.emails and _matches_hint(norm_hint, names, p.emails):
-                rank = _ORIGIN_RANK.get(p.origin, 3)
-                matched.append((rank, -(p.confidence or 0.0), p.display_name, list(p.emails)))
-        matched.sort(key=lambda t: (t[0], t[1]))
-        return [{"name": nm, "emails": em} for _, _, nm, em in matched]
+            emails = list(p.emails or [])
+            if not emails or not _matches_hint(_norm(hint), names, emails):
+                continue
+            score = max(
+                (_best_score(hint, n, emails) for n in names if n),
+                default=0.0,
+            )
+            if any(_norm(n) == _norm(hint) for n in names if n):
+                score = 1.0
+            rank = _ORIGIN_RANK.get(p.origin, 3)
+            # confidence stands in for interaction frequency when no counter exists.
+            matched.append((
+                -score, rank, -(p.confidence or 0.0),
+                p.display_name, emails, score,
+            ))
+        matched.sort()
+        return [
+            {"name": nm, "emails": em, "score": sc}
+            for _, _, _, nm, em, sc in matched
+        ]
     except Exception:  # noqa: BLE001 — no DB / unexpected shape: use the base scan
-        return find_matching_senders(user, hint)
+        rows = find_matching_senders(user, hint)
+        for r in rows:
+            r["score"] = _best_score(hint, r.get("name"), r.get("emails") or [])
+        rows.sort(key=lambda r: -r.get("score", 0))
+        return rows
 
 
 def _resolve_attendee_candidates(user, hint: str) -> list[dict]:
     """Ranked, filtered resolution for attendee/contact lookup (see
-    :func:`resolve_person_candidates`). A bare email hint resolves to itself."""
+    :func:`resolve_person_candidates`). A bare email hint resolves to itself.
+
+    Order: Google/Outlook Contacts → Person DB → Gmail (from/to/participants)
+    → Outlook mail. Results ranked by similarity + contact priority + confidence,
+    capped at ``_MAX_ATTENDEE_CANDIDATES``, automated/list/marketing addresses
+    dropped.
+    """
     if _EMAIL_RE.match(hint):
-        return [{"name": hint, "emails": [hint.lower()]}]
+        return [{"name": hint, "emails": [hint.lower()], "score": 1.0}]
 
     norm_hint = _norm(hint)
     contacts = _drop_automated(_search_contacts(user, hint))
-    # Exact display-name match (whole name equals the hint) ranks first; a
-    # just-created Google Contact is found here immediately (live People API).
+    for c in contacts:
+        c["score"] = _best_score(hint, c.get("name"), c.get("emails") or [])
+        c["_origin_rank"] = 0  # live address book
     exact = [c for c in contacts if _norm(c.get("name")) == norm_hint]
+    for c in exact:
+        c["score"] = max(c.get("score") or 0, 0.99)
     partial = [c for c in contacts if c not in exact]
 
-    ordered = exact + partial
-    ordered += _drop_automated(_person_db_ranked(user, hint))
-    ordered += _drop_automated(_live_search_gmail(user, hint))
-    ordered += _drop_automated(_live_search_outlook_mail(user, hint))
+    ranked: list[dict] = []
+    for row in exact + partial:
+        ranked.append(row)
+    for row in _drop_automated(_person_db_ranked(user, hint)):
+        row = dict(row)
+        row.setdefault("_origin_rank", 1)
+        ranked.append(row)
+    for row in _drop_automated(_live_search_gmail(user, hint)):
+        row = dict(row)
+        row["score"] = _best_score(hint, row.get("name"), row.get("emails") or [])
+        row["_origin_rank"] = 2
+        ranked.append(row)
+    for row in _drop_automated(_live_search_outlook_mail(user, hint)):
+        row = dict(row)
+        row["score"] = _best_score(hint, row.get("name"), row.get("emails") or [])
+        row["_origin_rank"] = 2
+        ranked.append(row)
 
-    # Dedupe by lowercased address, keeping the highest-ranked occurrence and
-    # each person's remaining unseen addresses.
+    ranked.sort(
+        key=lambda r: (
+            -(r.get("score") or 0),
+            r.get("_origin_rank", 3),
+        ),
+    )
+
+    # Dedupe by lowercased address, keeping the highest-ranked occurrence.
     seen: set[str] = set()
     out: list[dict] = []
-    for row in ordered:
+    for row in ranked:
         fresh = [e for e in (row.get("emails") or []) if e.lower() not in seen]
         if not fresh:
             continue
         seen.update(e.lower() for e in fresh)
-        out.append({"name": row.get("name") or fresh[0], "emails": fresh})
+        out.append({
+            "name": row.get("name") or fresh[0],
+            "emails": fresh,
+            "score": float(row.get("score") or 0),
+        })
+        if len(out) >= _MAX_ATTENDEE_CANDIDATES:
+            break
     return out
 
 
@@ -333,27 +424,61 @@ def _parse_gmail_from(raw: str | None) -> tuple[str, str] | None:
 
 
 def _live_search_gmail(user, hint: str) -> list[dict]:
-    """A live ``from:"<hint>"`` search -- Gmail's own ``from:`` operator is
-    sender-scoped (matches display name or address), so a hit here is
-    already a genuine sender match, no further filtering needed."""
+    """Live Gmail search across senders, recipients, and display-name hits.
+
+    Uses ``from:`` / ``to:`` / free-text so thread participants and people the
+    user emailed are found, not only inbound From: headers.
+    """
     if not pp.has_service(user, "gmail"):
         return []
     try:
         from app.integrations.google.gmail_connector import GmailConnector
-        result = GmailConnector(user).execute_read_action(
-            "search_messages", {"query": f'from:"{hint}"', "max_results": _LIVE_SEARCH_MAX},
+        connector = GmailConnector(user)
+        queries = (
+            f'from:"{hint}"',
+            f'to:"{hint}"',
+            f'"{hint}"',
         )
+        seen: dict[str, str] = {}
+        for q in queries:
+            try:
+                result = connector.execute_read_action(
+                    "search_messages", {"query": q, "max_results": _LIVE_SEARCH_MAX},
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            for m in (result or {}).get("messages") or []:
+                for raw in (
+                    m.get("from"),
+                    m.get("to"),
+                    m.get("cc"),
+                    *(m.get("participants") or []),
+                ):
+                    if isinstance(raw, list):
+                        values = raw
+                    else:
+                        values = [raw] if raw else []
+                    for item in values:
+                        if isinstance(item, dict):
+                            pair = _parse_gmail_from(
+                                item.get("email") or item.get("address")
+                                or f"{item.get('name') or ''} <{item.get('email') or ''}>"
+                            )
+                        else:
+                            pair = _parse_gmail_from(item if isinstance(item, str) else None)
+                        if not pair:
+                            continue
+                        name, email = pair
+                        if _is_automated_address(email):
+                            continue
+                        # Keep only addresses that actually match the hint.
+                        if not _matches_hint(_norm(hint), [name], [email]):
+                            continue
+                        seen.setdefault(email, name)
+        return [{"name": name, "emails": [email]} for email, name in seen.items()]
     except Exception as exc:  # noqa: BLE001 -- a live fallback is best-effort
         log.warning("sender_resolution: live Gmail search failed for %r: %s", hint, exc)
         return []
-
-    seen: dict[str, str] = {}
-    for m in (result or {}).get("messages") or []:
-        pair = _parse_gmail_from(m.get("from"))
-        if pair:
-            name, email = pair
-            seen.setdefault(email, name)
-    return [{"name": name, "emails": [email]} for email, name in seen.items()]
 
 
 def _live_search_outlook_mail(user, hint: str) -> list[dict]:

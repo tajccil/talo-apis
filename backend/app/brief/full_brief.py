@@ -191,6 +191,10 @@ def get_full_brief(user, date=None, tz_name: str | None = None,
             section_timeout, can_parallel,
         )
         travel = r2.get("travel")
+        # Epic E3: if live-location weather is missing, surface destination weather
+        # from the travel plan so /api/brief is not weather=null after enrichment.
+        if weather is None and travel:
+            weather = brief_service._weather_from_travel(travel)
 
     greeting = build_brief_greeting(getattr(user, "display_name", None), calendar, now=now_local)
     summary = summary_section.build_summary(

@@ -51,6 +51,9 @@ class CalendarScheduleRule(SuggestionRule):
                     title="Back-to-back meetings",
                     short_message=f"You have back-to-back meetings: \"{title_a}\" and \"{title_b}\".",
                     priority=6,
-                    metadata={"event_ids": [a.get("id"), b.get("id")]},
+                    metadata={
+                        "event_ids": [a.get("id"), b.get("id")],
+                        "phrase": "What do I have on my calendar today?",
+                    },
                 )
         return None

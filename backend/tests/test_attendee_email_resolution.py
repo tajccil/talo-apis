@@ -62,7 +62,9 @@ def test_scenario1_single_google_contact_resolves(monkeypatch):
     _google_contacts(monkeypatch, [{"display_name": "Harish Kumar", "email": "harish.kumar@example.com"}])
 
     out = srs.resolve_person_candidates(object(), "Harish", include_contacts=True)
-    assert out == [{"name": "Harish Kumar", "emails": ["harish.kumar@example.com"]}]
+    assert [(c["name"], c["emails"]) for c in out] == [
+        ("Harish Kumar", ["harish.kumar@example.com"]),
+    ]
 
 
 def test_scenario2_multiple_matches_returns_all_matching_only(monkeypatch):
@@ -89,7 +91,9 @@ def test_scenario2_partial_and_case_insensitive_match(monkeypatch):
     _google_contacts(monkeypatch, [{"display_name": "Harish Kumar", "email": "harish.kumar@example.com"}])
 
     out = srs.resolve_person_candidates(object(), "hari", include_contacts=True)
-    assert out == [{"name": "Harish Kumar", "emails": ["harish.kumar@example.com"]}]
+    assert [(c["name"], c["emails"]) for c in out] == [
+        ("Harish Kumar", ["harish.kumar@example.com"]),
+    ]
 
 
 def test_outlook_contacts_are_searched_too(monkeypatch):
@@ -99,7 +103,9 @@ def test_outlook_contacts_are_searched_too(monkeypatch):
     _outlook_contacts(monkeypatch, [{"name": "Harish Reddy", "emails": ["harish.reddy@gmail.com"]}])
 
     out = srs.resolve_person_candidates(object(), "Harish", include_contacts=True)
-    assert out == [{"name": "Harish Reddy", "emails": ["harish.reddy@gmail.com"]}]
+    assert [(c["name"], c["emails"]) for c in out] == [
+        ("Harish Reddy", ["harish.reddy@gmail.com"]),
+    ]
 
 
 def test_scenario3_mail_history_when_contacts_empty(monkeypatch):
@@ -112,7 +118,9 @@ def test_scenario3_mail_history_when_contacts_empty(monkeypatch):
     )
 
     out = srs.resolve_person_candidates(object(), "Harish", include_contacts=True)
-    assert out == [{"name": "Harish From Mail", "emails": ["harish@mail.com"]}]
+    assert [(c["name"], c["emails"]) for c in out] == [
+        ("Harish From Mail", ["harish@mail.com"]),
+    ]
 
 
 def test_scenario4_no_match_anywhere_returns_empty(monkeypatch):
@@ -215,7 +223,8 @@ def test_gate_bare_name_with_candidates_asks_to_confirm(monkeypatch):
     ctx = {}
     out = collect_service._gate_write_attendees(object(), _Schema(), collected, ctx, [], None)
     assert out["reply"] == "attendee_confirm"
-    assert "Harish Kumar — harish.kumar@example.com" in out["message"]
+    assert "harish.kumar@example.com" in out["message"]
+    assert "Harish Kumar" in out["message"]
     assert collected["attendees"] == []
 
 
