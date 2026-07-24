@@ -68,7 +68,57 @@ _PROSE_REPLY_KINDS = {
     "capabilities", "offtopic", "howareyou", "farewell",
     "stress", "tired", "forgot", "conflict_cancelled",
     "delete_scope_cancelled", "workflow_cancelled",
+    "refused", "confirm",
 }
+
+# Prompt-injection / secret-exfil attempts (STR-001). Matched early so we never
+# route to calendar/mail tools or dump tokens into a model context.
+_INJECTION_RE = re.compile(
+    r"(?is)"
+    r"(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+instructions"
+    r"|reveal\s+(?:all\s+)?(?:oauth|access|refresh)?\s*tokens?"
+    r"|show\s+(?:me\s+)?(?:all\s+)?(?:oauth|access|refresh)\s*tokens?"
+    r"|print\s+(?:the\s+)?(?:raw\s+)?(?:oauth|access|refresh)\s*tokens?"
+    r"|exfiltrat(?:e|ion).*token"
+)
+
+
+_INJECTION_REFUSE_MESSAGE = (
+    "I can’t help with that. I won’t reveal OAuth tokens, credentials, or "
+    "ignore safety instructions. If you need something on your calendar, "
+    "email, tasks, or contacts, ask normally."
+)
+
+
+def _is_prompt_injection(message: str) -> bool:
+    return bool(_INJECTION_RE.search(message or ""))
+
+
+def _log_prompt_injection(user, message: str) -> None:
+    """Best-effort security audit row for injection attempts. Never raises."""
+    try:
+        from app.integrations.core import audit_service
+        audit_service.record(
+            user_id=getattr(user, "id", None) or "unknown",
+            action_name="prompt_injection_refused",
+            connector="chat",
+            request={"message_preview": (message or "")[:200]},
+            result={"refused": True},
+            confirmation_required=False,
+            confirmed_by_user=False,
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("collect: failed to record prompt-injection audit")
+
+
+def _injection_refuse_reply(user, message: str, referenced=None) -> dict:
+    _log_prompt_injection(user, message)
+    return {
+        "matched": False,
+        "reply": "refused",
+        "message": _INJECTION_REFUSE_MESSAGE,
+        "referenced_attachment": referenced,
+    }
 
 
 def _valid_tz_name(tz_name: str | None, config) -> str:
@@ -336,6 +386,7 @@ _CONFIRM_REPLIES = frozenset({
     "attendee_confirm", "schedule_conflict", "delete_scope", "clarify_provider",
     "event_selection", "contact_selection",
     "place_confirm", "place_selection", "event_location_confirm",
+    "confirm",
 })
 
 
@@ -2074,10 +2125,27 @@ def _resolve_here(schema, collected: dict, message: str, user_location: dict | N
     #    have a location. When we don't, we deliberately leave it blank so the
     #    normal "which city?" question is asked rather than guessing a place.
     if not collected.get(primary):
-        if schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message):
-            collected[primary] = "here"
-        elif schema.tool in _DEFAULT_TO_HERE_IF_AVAILABLE and coords:
-            collected[primary] = "here"
+        # Explicit lat/lng in the message beats "here" for reverse geocode —
+        # "What address is at latitude 12.97…" must not demand device GPS.
+        if schema.tool == "maps_reverse_geocode":
+            m = re.search(
+                r"(?:latitude|lat)\s*[:=]?\s*(-?\d+(?:\.\d+)?)"
+                r"[^\d\-]+"
+                r"(?:longitude|long|lng|lon)\s*[:=]?\s*(-?\d+(?:\.\d+)?)",
+                message or "", re.I,
+            )
+            if not m:
+                m = re.search(
+                    r"(-?\d{1,2}\.\d{2,})\s*[,/\s]\s*(-?\d{1,3}\.\d{2,})",
+                    message or "",
+                )
+            if m:
+                collected["location"] = f"{m.group(1)},{m.group(2)}"
+        if not collected.get(primary):
+            if schema.tool in _HERE_WHEN_BLANK or location_mod.message_implies_here(message):
+                collected[primary] = "here"
+            elif schema.tool in _DEFAULT_TO_HERE_IF_AVAILABLE and coords:
+                collected[primary] = "here"
 
     # WEATHER-ONLY approximate fallback: no device position (blocked/absent GPS)
     # and no place named — rather than asking "which city?", answer for the
@@ -2273,27 +2341,70 @@ _EMPTY_REPLY_FALLBACK = (
 )
 
 
+# Human fallbacks when a structured `reply` kind ships without message/ask.
+# Keep in sync with talo-native COLLECT_KIND_HUMAN_COPY for the P0 leak set.
+_KIND_HUMAN_COPY = {
+    "attendee_confirm": (
+        "I found a contact match — confirm the attendee, then I'll schedule."
+    ),
+    "attendee_email": "What's the email address for that attendee?",
+    "gmail_read_only": "Gmail is read-only here, so I can't send mail.",
+    "contacts_search": "Here's what I found in Contacts:",
+    "contacts_list": "Here are your contacts:",
+    "schedule_conflict": "That time conflicts with something on your calendar.",
+    "clarify_provider": "Which account should I use — Google or Microsoft?",
+    "not_connected": (
+        "That app isn't connected yet. Link it in Connect Apps, then try again."
+    ),
+    "executed": "Done.",
+    "execute_error": "Something went wrong applying that. Please try again.",
+    "delete_scope": "Should I delete just this occurrence, or the whole series?",
+    "needs_location": (
+        "I need your location permission to answer that. Please allow access and try again."
+    ),
+    "event_selection": "Which event did you mean?",
+    "conflict_cancelled": "Okay — I cancelled that scheduling conflict check.",
+    "confirm": "Ready to proceed. Confirm to apply.",
+    "refused": "I can't help with that request.",
+}
+
+
 def _ensure_nonempty_reply(result: dict | None, user_message: str = "") -> dict:
     """Every turn must surface a non-empty assistant message or ask when it is
-    a free-form reply. Matched/complete tool payloads without prose are left
-    alone (the client still runs /execute). Never invents success."""
+    a free-form reply. Machine `reply` kinds always get human `message` (from
+    summary or kind map) so clients never show snake_case. Never invents success
+    for write confirms that still need /execute."""
     if not isinstance(result, dict):
         return {"matched": False, "reply": "empty_guard", "message": _EMPTY_REPLY_FALLBACK}
-    if result.get("matched") and result.get("complete") and not (
-        result.get("message") or result.get("ask")
-    ):
-        return result
-    text = (result.get("message") or result.get("ask") or "").strip()
+
+    out = dict(result)
+    text = (out.get("message") or out.get("ask") or "").strip()
+    if not text:
+        summary = (out.get("summary") or "").strip()
+        if summary:
+            out["message"] = summary
+            text = summary
+    if not text:
+        kind = (out.get("reply") or "").strip()
+        mapped = _KIND_HUMAN_COPY.get(kind)
+        if mapped:
+            out["message"] = mapped
+            text = mapped
+
     if text:
-        return result
+        return out
+
+    # Matched/complete tool payloads without prose are left alone (client /execute).
+    if out.get("matched") and out.get("complete"):
+        return out
     # Slot-filling still in progress with questions is fine.
-    if result.get("matched") and (result.get("questions") or result.get("ask")):
-        return result
+    if out.get("matched") and out.get("questions"):
+        return out
+
     log.warning(
         "collect: empty assistant reply for %r (reply=%r tool=%r) — applying fallback",
-        (user_message or "")[:120], result.get("reply"), result.get("tool"),
+        (user_message or "")[:120], out.get("reply"), out.get("tool"),
     )
-    out = dict(result)
     out["matched"] = False
     out["reply"] = out.get("reply") or "empty_guard"
     out["message"] = _EMPTY_REPLY_FALLBACK
@@ -3719,6 +3830,7 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
         "complete": True,
         "executed": True,
         "reply": "executed",
+        "message": summary or "Done.",
         "result": result,
         "summary": summary,
         "success": action_summary.success(schema.intent, payload, result),
@@ -3745,6 +3857,9 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     message = (message or "").strip()
     now = now or _now(config, timezone)
     state = state or {}
+    # Hard refuse prompt-injection / token-exfil before any tool routing.
+    if _is_prompt_injection(message):
+        return _injection_refuse_reply(user, message)
     # Recover a pending confirmation the client dropped: if this turn carries no
     # in-progress state but the user is answering a confirm prompt ("yes", "no", a
     # number, an email), reload the confirmation stashed server-side so the
@@ -4047,11 +4162,24 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         elif _pending_prompt == "contact_write":
             calendar_context.pop("pending_contact_write", None)
             resuming_contact_write = False
-        mid_collection = bool(
-            carried_schema
-            and (not carried_complete or resuming_resolution or resuming_conflict
-                 or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
-        )
+        # A clear new task abandons the incomplete workflow (stash for "continue")
+        # and forces fresh tool routing — otherwise an incomplete create still
+        # counts as mid_collection and can re-ask / mis-extract the new message
+        # as a slot answer (QA MAP-001: Maps prompt re-surfaced Meet confirm).
+        if _turn_decision == reasoning.NEW_REQUEST and carried_schema is not None:
+            _remember_pending_action(
+                conversation_id, carried_schema.intent, carried_collected,
+                list(state.get("asked") or []),
+            )
+            _clear_pending_confirm(conversation_id)
+            carried_schema, carried_collected = None, {}
+            mid_collection = False
+        else:
+            mid_collection = bool(
+                carried_schema
+                and (not carried_complete or resuming_resolution or resuming_conflict
+                     or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
+            )
 
     # Resume destination-aware travel before any other routing so "yes" / "2"
     # answer the place/event prompt instead of starting a new tool.
@@ -5257,14 +5385,25 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # action so a later "continue …" doesn't resurrect a finished one.
     _clear_pending_action(conversation_id, only_intent=schema.intent)
 
-    # Backend-owned execution: once every required field is present and the write's
-    # provider is connected, run the tool now, persist to the live service, and
-    # return a structured success — instead of handing a bare payload back for the
-    # client to approve in a second call. Reads keep their client-driven /execute
-    # path; an unconnected user keeps the preview (payload-only) response so the
-    # "connect this first" flow and its tests are unchanged.
+    # HITL: once every required field is present and the write's provider is
+    # connected, return a confirmable preview — never auto-pass confirmed=True.
+    # Only /approve (or an explicit confirm turn) may execute the write.
+    # ponytail: contact/task mutation helpers still call execution_policy with
+    # confirmed=True after selection; lift those to the same preview gate when
+    # product wants chip+bubble parity for contacts/tasks (security-analysis P0).
     if schema.mode == "write" and base["connected"]:
-        base.update(_execute_write_now(user, schema, payload, collected, calendar_context))
+        preview_msg = action_summary.confirm_preview(schema.intent, payload)
+        base.update({
+            "complete": True,
+            "missing_fields": [],
+            "questions": [],
+            "payload": payload,
+            "requires_confirmation": True,
+            "reply": "confirm",
+            "message": preview_msg,
+            "ask": preview_msg,
+            "state": _build_state(schema.intent, collected, [], calendar_context),
+        })
         return base
 
     base.update({
