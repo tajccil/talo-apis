@@ -234,13 +234,23 @@ def run_maestro_case(
     remote_shot_base = f"/tmp/talo_qa_{safe}"
     prompt_b64 = __import__("base64").b64encode(prompt.encode("utf-8")).decode("ascii")
     case_sh = APIS / "scripts" / "qa_phone_case.sh"
+    case_py = APIS / "scripts" / "qa_phone_case.py"
     subprocess.run(
-        ["scp", "-i", key, "-o", "BatchMode=yes", str(case_sh), f"{laptop}:/tmp/qa_phone_case.sh"],
+        [
+            "scp",
+            "-i",
+            key,
+            "-o",
+            "BatchMode=yes",
+            str(case_sh),
+            str(case_py),
+            f"{laptop}:/tmp/",
+        ],
         check=True,
         capture_output=True,
     )
     remote_script = (
-        f"chmod +x /tmp/qa_phone_case.sh && "
+        f"chmod +x /tmp/qa_phone_case.sh /tmp/qa_phone_case.py && "
         f"/tmp/qa_phone_case.sh {safe} {prompt_b64} {remote_shot_base}"
     )
     proc = run_remote(laptop, key, remote_script, timeout=300)
