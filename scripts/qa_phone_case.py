@@ -19,6 +19,10 @@ import time
 
 ADB = os.path.expanduser("~/Android/Sdk/platform-tools/adb")
 PLACEHOLDERS = {"", "Ask TALO", "Ask Talo", "Message"}
+# Send chrome is a small FAB-ish control; root dump bounds are ~full screen.
+_SEND_MAX_EDGE = 400
+_SEND_MIN_EDGE = 24
+_SEND_MIN_TOP = 400
 
 
 def adb(*args: str, check: bool = False) -> subprocess.CompletedProcess:
@@ -42,59 +46,74 @@ def tap(x: int, y: int) -> None:
     adb("shell", "input", "tap", str(x), str(y))
 
 
+def _node_attrs(xml: str, content_desc: str) -> str | None:
+    """Opening tag for a node with the given content-desc (attr order-agnostic)."""
+    m = re.search(
+        rf'<node\b[^>]*\bcontent-desc="{re.escape(content_desc)}"[^>]*>',
+        xml,
+    )
+    return m.group(0) if m else None
+
+
+def _bounds_from_tag(tag: str) -> tuple[int, int, int, int] | None:
+    m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+    if not m:
+        return None
+    return tuple(map(int, m.groups()))  # type: ignore[return-value]
+
+
+def plausible_send_bounds(bounds: tuple[int, int, int, int]) -> bool:
+    l, t, r, b = bounds
+    w, h = r - l, b - t
+    if w < _SEND_MIN_EDGE or h < _SEND_MIN_EDGE:
+        return False
+    if w > _SEND_MAX_EDGE or h > _SEND_MAX_EDGE:
+        return False
+    if t < _SEND_MIN_TOP:
+        return False
+    return True
+
+
 def content_desc_bounds(xml: str, desc: str) -> tuple[int, int, int, int] | None:
-    pat = rf'content-desc="{re.escape(desc)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
-    m = re.search(pat, xml)
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    pat2 = rf'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*content-desc="{re.escape(desc)}"'
-    m = re.search(pat2, xml)
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    return None
+    tag = _node_attrs(xml, desc)
+    return _bounds_from_tag(tag) if tag else None
 
 
 def send_bounds_enabled(xml: str) -> tuple[int, int, int, int] | None:
-    pat = (
-        r'content-desc="Send message"[^>]*enabled="true"[^>]*'
-        r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
-    )
-    m = re.search(pat, xml)
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    # enabled may appear after bounds
-    pat2 = (
-        r'content-desc="Send message"[^>]*'
-        r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*enabled="true"'
-    )
-    m = re.search(pat2, xml)
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    return None
+    tag = _node_attrs(xml, "Send message")
+    if not tag or 'enabled="true"' not in tag:
+        return None
+    b = _bounds_from_tag(tag)
+    if not b or not plausible_send_bounds(b):
+        return None
+    return b
 
 
 def edit_bounds(xml: str) -> tuple[int, int, int, int] | None:
     m = re.search(
-        r'class="android\.widget\.EditText"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+        r'<node\b[^>]*\bclass="android\.widget\.EditText"[^>]*>',
         xml,
     )
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    m = re.search(
-        r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*class="android\.widget\.EditText"',
-        xml,
+    return _bounds_from_tag(m.group(0)) if m else None
+
+
+def _unescape_xml_text(s: str) -> str:
+    return (
+        s.replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", '"')
     )
-    if m:
-        return tuple(map(int, m.groups()))  # type: ignore[return-value]
-    return None
 
 
 def composer_text(xml: str) -> str:
-    m = re.search(r'text="([^"]*)"[^>]*class="android\.widget\.EditText"', xml)
-    if m:
-        return m.group(1)
-    m = re.search(r'class="android\.widget\.EditText"[^>]*text="([^"]*)"', xml)
-    return m.group(1) if m else ""
+    m = re.search(r'<node\b[^>]*\bclass="android\.widget\.EditText"[^>]*>', xml)
+    if not m:
+        return ""
+    tm = re.search(r'text="([^"]*)"', m.group(0))
+    return _unescape_xml_text(tm.group(1)) if tm else ""
 
 
 def composer_empty(xml: str) -> bool:
@@ -142,15 +161,11 @@ def type_prompt(prompt: str) -> None:
 
 
 def tap_send(xml: str) -> bool:
+    """Tap enabled Send only. Never KEYCODE_ENTER (multiline inserts newline)."""
     b = send_bounds_enabled(xml)
     if not b:
         return False
     x, y = center(b)
-    # Refuse accidental root-sized taps
-    if x < 200 or y < 400:
-        return False
-    tap(x, y)
-    time.sleep(0.12)
     tap(x, y)
     time.sleep(0.12)
     tap(x, y)
@@ -187,18 +202,19 @@ def main() -> int:
     clear_composer()
     time.sleep(0.25)
     type_prompt(prompt)
+    # Keyboard open shifts Send — always re-dump before first tap (never reuse pre-type bounds).
     time.sleep(1.2)
 
     sent = 0
-    for attempt in range(1, 19):
-        xml = dump_ui()
+    for _attempt in range(1, 19):
+        xml = dump_ui()  # fresh dump after keyboard / prior nudge
         if tap_send(xml):
             time.sleep(0.7)
             after = dump_ui()
             if composer_empty(after):
                 sent = 1
                 break
-            # retry one more tap on fresh coords
+            # retry one more tap on fresh coords (still no Enter)
             tap_send(after)
             time.sleep(0.5)
             after = dump_ui()
@@ -206,7 +222,7 @@ def main() -> int:
                 sent = 1
                 break
         else:
-            # Nudge RN controlled input so Send enables
+            # Nudge RN controlled input so Send enables (DEL only — not ENTER)
             adb("shell", "input", "text", "a")
             adb("shell", "input", "keyevent", "67")
         time.sleep(0.35)
