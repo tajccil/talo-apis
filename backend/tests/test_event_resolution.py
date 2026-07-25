@@ -66,6 +66,105 @@ def test_two_referenced_events_is_not_a_single_reference():
     assert er.single_referenced_event(ctx) is None
 
 
+# --- Claire / Q3: active-event recency (reminder follow-up targeting) --------
+
+_CLAIRE = {
+    "id": "evt-claire",
+    "summary": "Catch Up With Claire",
+    "calendar_id": "primary",
+    "start": {"dateTime": "2026-07-20T15:00:00"},
+}
+_Q3 = {
+    "id": "evt-q3",
+    "summary": "Finish Q3 Presentation",
+    "calendar_id": "primary",
+    "start": {"dateTime": "2026-07-28T10:00:00"},
+}
+
+
+def test_recent_event_followup_binds_to_newest_create():
+    """1. Recent event follow-up — 'remind me the day before' → Q3, not Claire."""
+    ctx = {}
+    er.remember_event(ctx, "last_created_event", _CLAIRE)
+    er.remember_event(ctx, "last_selected_event", _CLAIRE)  # older interaction
+    er.remember_event(ctx, "last_created_event", _Q3)       # most recent create
+    assert er.single_referenced_event(ctx)["id"] == "evt-q3"
+    assert ctx.get("last_selected_event") is None  # stale Claire slot cleared
+    out = er.resolve_event(
+        None, action="update", collected={}, now=NOW,
+        calendar_context=ctx, message="remind me the day before",
+        search_events=_no_search,
+    )
+    assert out["status"] == er.RESOLVED
+    assert out["event"]["event_id"] == "evt-q3"
+
+
+def test_older_event_still_in_history_does_not_steal_followup():
+    """2. Older event still in history — Claire remains visible but inactive."""
+    ctx = {
+        # Pre-active_event stale state: Claire in a higher-priority slot than Q3.
+        "last_updated_event": dict(_CLAIRE),
+        "last_created_event": dict(_Q3),
+        "last_search_results": [dict(_CLAIRE), dict(_Q3)],
+    }
+    # Without active_event, disagreeing slots must NOT guess Claire.
+    assert er.single_referenced_event(ctx) is None
+    # After the newest create is remembered properly, Q3 becomes active.
+    er.remember_event(ctx, "last_created_event", _Q3)
+    assert er.single_referenced_event(ctx)["id"] == "evt-q3"
+    # Claire can still sit in non-resolution history (deleted / search list).
+    ctx["last_deleted_event"] = dict(_CLAIRE)
+    assert er.single_referenced_event(ctx)["id"] == "evt-q3"
+
+
+def test_explicit_event_name_overrides_active_event():
+    """3. Explicit override — naming Claire must not short-circuit to active Q3."""
+    ctx = {}
+    er.remember_event(ctx, "last_created_event", _Q3)
+    assert er.single_referenced_event(ctx)["id"] == "evt-q3"
+
+    searched = []
+
+    def _search(_u, collected, _n):
+        searched.append(collected.get("title"))
+        return [dict(_CLAIRE)]
+
+    out = er.resolve_event(
+        None, action="update",
+        collected={"title": "Catch Up With Claire"},
+        now=NOW, calendar_context=ctx,
+        message="remind me the day before Catch Up With Claire",
+        search_events=_search,
+    )
+    assert searched == ["Catch Up With Claire"]
+    assert out["status"] == er.RESOLVED
+    assert out["event"]["event_id"] == "evt-claire"
+
+
+def test_ambiguous_reference_does_not_guess_event():
+    """4. Ambiguous reference — multiple candidates → no auto-pick."""
+    ctx = {}
+    er.remember_search_results(ctx, [dict(_CLAIRE), dict(_Q3)])
+    assert er.single_referenced_event(ctx) is None
+
+    # Stale disagreeing slots (no active_event) must also refuse to guess.
+    stale = {
+        "last_updated_event": dict(_CLAIRE),
+        "last_created_event": dict(_Q3),
+    }
+    assert er.single_referenced_event(stale) is None
+
+    out = er.resolve_event(
+        None, action="update", collected={"title": "meeting"}, now=NOW,
+        calendar_context=ctx,
+        message="update the meeting",
+        search_events=lambda *_a, **_k: [dict(_CLAIRE), dict(_Q3)],
+    )
+    assert out["status"] == er.SELECTION
+    ids = {e["event_id"] for e in out["selection"]["events"]}
+    assert ids == {"evt-claire", "evt-q3"}
+
+
 # --- STEP 2: search -> the three outcomes ----------------------------------
 
 def test_single_match_resolves_and_is_remembered():

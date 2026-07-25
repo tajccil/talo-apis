@@ -42,16 +42,19 @@ RESOLVED = "resolved"
 SELECTION = "selection"
 NONE = "none"
 
-# calendar_context keys that hold a *single* remembered event, in the order we
-# trust them when the user refers to an event without naming one ("move it").
-# Most-recent interaction wins: an explicit tap, then the last thing we changed,
-# then the last thing we made, then the last thing the user looked at.
+# calendar_context keys that hold a *single* remembered event. Legacy fallback
+# order when ``active_event`` is absent: an explicit tap, then the last thing we
+# changed, then the last thing we made, then the last thing the user looked at.
+# New writes go through :func:`remember_event`, which keeps ``active_event`` as
+# the single most-recently-touched event and clears sibling slots that point at
+# a different id — so "create Claire → create Q3 → remind me" binds to Q3.
 _MEMORY_SLOTS = (
     "last_selected_event",
     "last_updated_event",
     "last_created_event",
     "last_viewed_event",
 )
+_ACTIVE_EVENT_KEY = "active_event"
 _SEARCH_RESULTS_KEY = "last_search_results"
 
 # Positional pick over last_search_results — mirrors email_flow._selected_index
@@ -140,12 +143,29 @@ def _slim_event(event: dict | None) -> dict | None:
 def remember_event(calendar_context: dict, slot: str, event: dict | None) -> dict:
     """Record ``event`` in a single-event memory slot (e.g. ``last_created_event``).
 
+    When ``slot`` is a resolution slot, also promotes the event to
+    ``active_event`` and drops sibling resolution slots that still point at a
+    *different* event — otherwise an older ``last_selected_event`` /
+    ``last_updated_event`` would keep winning over a newer create.
+
     Returns the (mutated) context so callers can chain. A ``None``/id-less event
     is ignored rather than clobbering a good memory with an empty one.
     """
     slim = _slim_event(event)
     if slim is not None:
         calendar_context[slot] = slim
+        if slot in _MEMORY_SLOTS:
+            calendar_context[_ACTIVE_EVENT_KEY] = slim
+            eid = slim.get("id") or slim.get("event_id")
+            for other in _MEMORY_SLOTS:
+                if other == slot:
+                    continue
+                prev = calendar_context.get(other)
+                if not isinstance(prev, dict):
+                    continue
+                pid = prev.get("id") or prev.get("event_id")
+                if pid and pid != eid:
+                    calendar_context.pop(other, None)
     return calendar_context
 
 
@@ -172,6 +192,9 @@ def forget_event(calendar_context: dict, event_id: str | None) -> dict:
         ev = calendar_context.get(slot)
         if isinstance(ev, dict) and (ev.get("id") or ev.get("event_id")) == event_id:
             calendar_context.pop(slot, None)
+    active = calendar_context.get(_ACTIVE_EVENT_KEY)
+    if isinstance(active, dict) and (active.get("id") or active.get("event_id")) == event_id:
+        calendar_context.pop(_ACTIVE_EVENT_KEY, None)
     results = calendar_context.get(_SEARCH_RESULTS_KEY)
     if isinstance(results, list):
         calendar_context[_SEARCH_RESULTS_KEY] = [
@@ -183,15 +206,31 @@ def forget_event(calendar_context: dict, event_id: str | None) -> dict:
 def single_referenced_event(calendar_context: dict) -> dict | None:
     """The one event the conversation currently refers to, or ``None``.
 
-    Checks the single-event slots in trust order, then falls back to a search
-    that left exactly one result. Returns ``None`` when nothing — or more than
-    one thing — is referenced, so the caller knows it must search/disambiguate.
+    Prefers ``active_event`` (most recently touched). Falls back to single-event
+    slots in trust order, then a search that left exactly one result. Returns
+    ``None`` when nothing — or more than one thing — is referenced, so the
+    caller knows it must search/disambiguate.
     """
     context = calendar_context or {}
+    active = context.get(_ACTIVE_EVENT_KEY)
+    if isinstance(active, dict) and (active.get("id") or active.get("event_id")):
+        return active
+    # Stale multi-slot memory (pre-active_event): if slots disagree on which
+    # event is current, do not guess — force search/clarify.
+    distinct = []
+    seen: set = set()
     for slot in _MEMORY_SLOTS:
         event = context.get(slot)
-        if isinstance(event, dict) and (event.get("id") or event.get("event_id")):
-            return event
+        if not isinstance(event, dict):
+            continue
+        eid = event.get("id") or event.get("event_id")
+        if eid and eid not in seen:
+            seen.add(eid)
+            distinct.append(event)
+    if len(distinct) == 1:
+        return distinct[0]
+    if len(distinct) > 1:
+        return None
     results = context.get(_SEARCH_RESULTS_KEY)
     if isinstance(results, list) and len(results) == 1:
         return results[0]
