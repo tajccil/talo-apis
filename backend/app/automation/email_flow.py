@@ -311,6 +311,18 @@ def search(user, query: str, max_results: int = 10) -> dict | None:
         return None
 
 
+def count(user, query: str) -> int | None:
+    """True match count for ``query`` (the API's own estimate, not a capped
+    listing page — see gmail_connector.read_count_messages). None on any
+    failure; the caller falls back to the page length."""
+    try:
+        result = _connector(user).execute_read_action("count_messages", {"query": query})
+        return result.get("count") if isinstance(result, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("email_flow: count failed: %s", exc)
+        return None
+
+
 def _read_attachment_texts(user, message_id: str, attachments: list[dict], config) -> list[str]:
     """Best-effort content summary for up to _MAX_ATTACHMENTS_READ attachments
     -- a failure reading any single one is skipped, never aborts the others."""

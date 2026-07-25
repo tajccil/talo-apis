@@ -518,6 +518,27 @@ _BROAD_LISTING_RE = re.compile(
 )
 
 
+_UNREAD_CUE_RE = re.compile(
+    r"\b(?:unread|unseen)\b|\bnot\s+(?:yet\s+)?(?:read|seen)\b"
+    r"|\bhaven'?t\s+(?:yet\s+)?read\b|\bhave\s+not\s+(?:yet\s+)?read\b",
+    re.I,
+)
+_MAIL_NOUN_RE = re.compile(r"\b(?:(?:e-?)?mails?|messages?|inbox|gmail)\b", re.I)
+
+
+def is_broad_unread_listing(message: str) -> bool:
+    """True for a bare unread-mail listing ("what are my unread mails?") — an
+    unread cue plus a mail noun with no filter a plain unread list can't honour
+    (sender/date/folder/attachment/action category — the same
+    :func:`has_filters_beyond_unread` signals the tool router keys off). Count
+    phrasings ("how many unread") never reach the caller's check: they route to
+    the dedicated count tool first (see intent_router.py)."""
+    low = (message or "").lower()
+    if not (_UNREAD_CUE_RE.search(low) and _MAIL_NOUN_RE.search(low)):
+        return False
+    return not has_filters_beyond_unread(message)
+
+
 def is_broad_mail_listing(message: str) -> bool:
     """True for an unscoped "what's in my inbox"/"show me my mail" style
     request -- as opposed to a narrower search (a named sender, unread,

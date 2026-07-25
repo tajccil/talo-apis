@@ -2495,7 +2495,8 @@ def _is_inline_mail_read(message: str) -> bool:
     text = domain_router._without_email_addresses(message or "")
     if gmail_query.has_filters_beyond_unread(text):
         return False
-    return bool(_INLINE_MAIL_READ_RE.search(text) or gmail_query.is_broad_mail_listing(text))
+    return bool(_INLINE_MAIL_READ_RE.search(text) or gmail_query.is_broad_mail_listing(text)
+                or gmail_query.is_broad_unread_listing(text))
 
 
 def _looks_like_email_query(message: str) -> bool:
@@ -2523,6 +2524,11 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
     if result is None:
         return None
     messages = result.get("messages") or []
+    # True unread total: the listing page caps at max_results, so len() alone
+    # would report "you have 10 unread" for a mailbox with 15. Only worth the
+    # extra call when the page is full (otherwise len() is already exact).
+    total = (email_flow.count(user, query)
+             if "is:unread" in query and len(messages) >= 10 else None)
     if not messages:
         env = {"matched": False, "reply": "email_result",
                "message": read_response.empty_state_email(message),
@@ -2531,9 +2537,10 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
         _remember_email_context(conversation_id, email_flow.email_context_results(messages))
         env = {
             "matched": False, "reply": "email_result",
-            "message": read_response.summarize_email(config, message, messages),
+            "message": read_response.summarize_email(config, message, messages, total=total),
             "result": {"messages": messages, "query": query,
-                       "count": result.get("count", len(messages)), "display": "mail_list"},
+                       "count": total if total is not None else result.get("count", len(messages)),
+                       "display": "mail_list"},
             "referenced_attachment": referenced,
         }
     if on_chunk is not None:
@@ -3496,7 +3503,11 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     if tool in (
         "gmail_search_messages", "outlook_mail_search_messages",
         "gmail_list_unread", "outlook_mail_list_unread",
-    ) and _is_inline_mail_read(message):
+    ) and _is_inline_mail_read(message) and not (
+        # Gmail-only inline answer would silently drop the other mailbox when
+        # BOTH providers are connected — let the both-providers merge answer.
+        pp.has_service(user, "gmail") and pp.has_service(user, "outlook_mail")
+    ):
         env = _email_read_answer(user, config, message, now, conversation_id, referenced, on_chunk)
         if env is not None:
             return env

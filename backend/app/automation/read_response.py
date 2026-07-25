@@ -27,6 +27,32 @@ _FAILED_RE = re.compile(
 )
 _INVOICE_RE = re.compile(r"\b(invoice|receipt|payment|billing|statement)\b", re.I)
 
+# Automated-mail sources grouped to one line in the unread summary instead of
+# a bullet each. Order matters: a "notifications-noreply@linkedin.com" sender
+# must land in the LinkedIn bucket, not the generic no-reply one.
+_AUTOMATED_GROUPS: list[tuple[str, re.Pattern]] = [
+    ("LinkedIn notification", re.compile(r"\blinkedin\b", re.I)),
+    ("DMARC report", re.compile(r"\bdmarc\b", re.I)),
+    ("newsletter", re.compile(r"\bnewsletters?\b|\bdigest\b|\bunsubscribe\b", re.I)),
+    ("automated notification", re.compile(
+        r"\bno[-_.]?reply\b|\bdo[-_.]?not[-_.]?reply\b|\bdonotreply\b"
+        r"|\bnotifications?@|\bmailer@|\balerts?@|\bupdates?@|\bmarketing@"
+        r"|\bnewsletter@|\bpromotions?\b", re.I)),
+]
+
+# Explicit ask for the itemised list ("list my unread emails", "show all of
+# them") — skips the summary-first grouping and returns one bullet per email.
+_FULL_LIST_RE = re.compile(
+    r"\blist\b|\bfull list\b|\ball of them\b|\bshow (?:me )?all\b|\beach\b|\bevery\b",
+    re.I,
+)
+
+_UNREAD_Q_RE = re.compile(
+    r"\bunread\b|\bunseen\b|\bnot\s+(?:yet\s+)?(?:read|seen)\b"
+    r"|\bhaven'?t\s+(?:yet\s+)?read\b|\bhave\s+not\s+(?:yet\s+)?read\b",
+    re.I,
+)
+
 _EMAIL_SYSTEM = (
     "You summarise a user's emails conversationally, like a helpful assistant. "
     "Answer the user's actual question in the FIRST sentence (how many / from whom). "
@@ -74,10 +100,94 @@ def _deterministic_email_summary(messages: list[dict]) -> str:
     return f"{lead}\n\n" + "\n".join(lines) + tail
 
 
-def summarize_email(config, question: str, messages: list[dict]) -> str:
+def classify_automated(m: dict) -> str | None:
+    """The automated-mail group label for a message, or None when it looks
+    personal/direct (a real correspondent)."""
+    text = _msg_text(m)
+    for label, rx in _AUTOMATED_GROUPS:
+        if rx.search(text):
+            return label
+    return None
+
+
+def wants_full_list(question: str) -> bool:
+    """True when the user explicitly asked for the itemised list."""
+    return bool(_FULL_LIST_RE.search(question or ""))
+
+
+def _needs_attention(m: dict) -> bool:
+    """Actionable even when the sender is automated (OTP, bounce, invoice)."""
+    text = _msg_text(m)
+    return bool(_SECURITY_RE.search(text) or _FAILED_RE.search(text) or _INVOICE_RE.search(text))
+
+
+_UNREAD_SYSTEM = (
+    "You summarise a user's UNREAD emails, summary-first, like a helpful assistant. "
+    "First sentence: the total unread count. Then bullet ONLY the emails that look "
+    "like they need the user's attention (a real person writing to them, a security/"
+    "verification code, a failed delivery, an invoice) as '• Sender — Subject'. Fold "
+    "the automated rest (LinkedIn, DMARC reports, newsletters, no-reply notifications) "
+    "into ONE short line with counts per source (e.g. '5 from LinkedIn, 3 DMARC "
+    "reports') — do NOT bullet them individually. If nothing needs attention, say so "
+    "plainly. End by offering the full list. Use ONLY the emails provided — never "
+    "invent senders, subjects, or counts. Be concise; no preamble."
+)
+
+
+def _deterministic_unread_summary(messages: list[dict], total: int) -> str:
+    attention: list[dict] = []
+    groups: dict[str, int] = {}
+    for m in messages:
+        label = classify_automated(m)
+        if label is None or _needs_attention(m):
+            attention.append(m)
+        else:
+            groups[label] = groups.get(label, 0) + 1
+    parts = [f"You have {total} unread email{'s' if total != 1 else ''}."]
+    if attention:
+        bullets = "\n".join(
+            f"• {m.get('from') or m.get('sender') or 'Unknown'} — "
+            f"{(m.get('subject') or '(no subject)').strip()}"
+            for m in attention[:8]
+        )
+        parts.append("Worth a look:\n" + bullets)
+    if groups:
+        grouped = ", ".join(f"{c} {label}{'s' if c != 1 else ''}" for label, c in groups.items())
+        if attention:
+            parts.append(f"The rest is automated mail you can likely skip: {grouped}.")
+        else:
+            parts.append("Nothing here looks like it needs action — it's all "
+                         f"automated mail: {grouped}.")
+    parts.append("Want the full list?")
+    return "\n\n".join(parts)
+
+
+def summarize_unread_email(config, question: str, messages: list[dict],
+                           total: int | None = None) -> str:
+    """Summary-first unread reply: total count first, actionable emails
+    bulleted, automated mail grouped to one line with counts, full list only
+    on explicit request (LLM, else deterministic)."""
+    if not messages:
+        return empty_state_email(question or "unread")
+    n = max(total or 0, len(messages))
+    compact = [
+        {"from": m.get("from") or m.get("sender"), "subject": m.get("subject"),
+         "date": m.get("date")}
+        for m in messages
+    ]
+    prompt = (f"User asked: {question!r}\nTotal unread count: {n}\n\n"
+              f"Emails (JSON):\n{json.dumps(compact, ensure_ascii=False)}")
+    return (llm_extractor.summarize(config, _UNREAD_SYSTEM, prompt)
+            or _deterministic_unread_summary(messages, n))
+
+
+def summarize_email(config, question: str, messages: list[dict],
+                    total: int | None = None) -> str:
     """Answer-first NL summary of an email result set (LLM, else deterministic)."""
     if not messages:
         return empty_state_email(question)
+    if _UNREAD_Q_RE.search(question or "") and not wants_full_list(question):
+        return summarize_unread_email(config, question, messages, total)
     compact = [
         {"from": m.get("from") or m.get("sender"), "subject": m.get("subject"),
          "date": m.get("date"),
