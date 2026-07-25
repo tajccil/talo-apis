@@ -1,0 +1,136 @@
+"""Summary-first unread-email responses: "what are my unread mails?" answers
+with the total count, actionable mail bulleted, automated mail (LinkedIn,
+DMARC, newsletters, no-reply) grouped to one line with counts, and the full
+itemised list only on explicit request. Empty mailbox says so; all-automated
+says nothing needs action.
+"""
+from datetime import datetime
+
+from app.automation import collect_service, gmail_query, read_response
+from app.integrations.core import scope_registry
+from app.integrations.google.gmail_connector import GmailConnector
+from app.models.conversation import Conversation
+
+NOW = datetime(2026, 7, 19, 9, 0)
+CFG: dict = {}  # LLM disabled -> deterministic summary path
+
+PERSONAL = {"from": "Prakash Mamidi <prakashmamidi@cortexcraft.com>",
+            "subject": "HR Portal BRD review needed", "date": "2026-07-19"}
+LINKEDIN_1 = {"from": "LinkedIn <notifications-noreply@linkedin.com>",
+              "subject": "You appeared in 9 searches", "date": "2026-07-19"}
+LINKEDIN_2 = {"from": "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>",
+              "subject": "New jobs for you", "date": "2026-07-18"}
+DMARC = {"from": "dmarcreport@microsoft.com",
+         "subject": "Dmarc Aggregate Report Domain: cortexcraft.com", "date": "2026-07-18"}
+NEWSLETTER = {"from": "TLDR <dan@tldrnewsletter.com>",
+              "subject": "TLDR Newsletter: AI roundup", "date": "2026-07-18"}
+OTP = {"from": "Microsoft account team <no-reply@accountprotection.microsoft.com>",
+       "subject": "Your single-use verification code", "date": "2026-07-19"}
+
+MIXED = [PERSONAL, LINKEDIN_1, LINKEDIN_2, DMARC, NEWSLETTER]
+ALL_AUTOMATED = [LINKEDIN_1, LINKEDIN_2, DMARC, NEWSLETTER]
+
+
+# --- deterministic summary shape ---------------------------------------------
+
+def test_mixed_unread_gets_summary_not_raw_list():
+    msg = read_response.summarize_email(CFG, "what are my unread mails?", MIXED)
+    assert msg.startswith("You have 5 unread emails.")
+    # Actionable (personal) mail is bulleted; automated mail is NOT.
+    assert "• Prakash Mamidi" in msg
+    assert "• LinkedIn" not in msg and "You appeared in 9 searches" not in msg
+    # Automated mail is grouped with counts, and the full list is offered.
+    assert "2 LinkedIn notifications" in msg
+    assert "1 DMARC report" in msg
+    assert "1 newsletter" in msg
+    assert "full list" in msg.lower()
+
+
+def test_all_automated_says_nothing_needs_action():
+    msg = read_response.summarize_email(CFG, "any unread emails?", ALL_AUTOMATED)
+    assert msg.startswith("You have 4 unread emails.")
+    assert "needs action" in msg
+    assert "•" not in msg  # nothing itemised
+    assert "2 LinkedIn notifications" in msg and "1 DMARC report" in msg
+
+
+def test_explicit_list_request_gets_itemised_list():
+    msg = read_response.summarize_email(CFG, "list my unread emails", MIXED)
+    # Every message bulleted, including the automated ones — no grouping.
+    for m in MIXED:
+        assert m["subject"] in msg
+    assert "LinkedIn notification" not in msg
+
+
+def test_empty_unread_says_caught_up():
+    msg = read_response.summarize_email(CFG, "what are my unread mails?", [])
+    assert "unread" in msg.lower() and "caught up" in msg.lower()
+
+
+def test_true_total_wins_over_page_length():
+    msg = read_response.summarize_email(CFG, "unread emails?", MIXED, total=15)
+    assert msg.startswith("You have 15 unread emails.")
+
+
+def test_otp_from_automated_sender_still_highlighted():
+    msg = read_response.summarize_email(CFG, "unread mails", [LINKEDIN_1, OTP])
+    assert "• Microsoft account team" in msg
+    assert "1 LinkedIn notification" in msg
+
+
+# --- routing: broad unread listings answer inline ----------------------------
+
+def test_broad_unread_listing_detection():
+    for q in ("Can you tell me what are my unread mails?", "what are my unread emails",
+              "do I have any unread messages?", "unread emails",
+              "emails I haven't read yet"):
+        assert gmail_query.is_broad_unread_listing(q) is True, q
+    for q in ("unread emails from Taj", "unread from yesterday",
+              "unread invoices", "what are my mails", "anything new?"):
+        assert gmail_query.is_broad_unread_listing(q) is False, q
+
+
+def test_inline_mail_read_now_covers_unread():
+    assert collect_service._is_inline_mail_read("Can you tell me what are my unread mails?")
+    assert not collect_service._is_inline_mail_read("unread emails from Taj")
+
+
+# --- end-to-end: collect answers unread asks with the summary ----------------
+
+def _mock_gmail(monkeypatch, messages, total=None):
+    def fake_exec(self, action, params):
+        if action in ("search_messages", "list_unread"):
+            return {"query": params.get("query"), "count": len(messages),
+                    "messages": messages}
+        if action == "count_messages":
+            return {"query": params.get("query"), "count": total or len(messages)}
+        return {"messages": []}
+    monkeypatch.setattr(GmailConnector, "execute_read_action", fake_exec)
+
+
+def test_collect_answers_unread_ask_with_summary(app, make_user, connect_account, monkeypatch):
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    _mock_gmail(monkeypatch, MIXED)
+    conv = Conversation(user_id=str(user.id)).save()
+
+    r = collect_service.collect(user, app.config, "Can you tell me what are my unread mails?",
+                                state={}, conversation_id=str(conv.id), now=NOW)
+    assert r["reply"] == "email_result"          # answered inline, not a raw /execute payload
+    assert r["message"].startswith("You have 5 unread emails.")
+    assert "2 LinkedIn notifications" in r["message"]
+    # Hybrid: the structured list is kept so the client can still render cards.
+    assert r["result"]["display"] == "mail_list"
+    assert len(r["result"]["messages"]) == 5
+
+
+def test_collect_unread_empty_state(app, make_user, connect_account, monkeypatch):
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    _mock_gmail(monkeypatch, [])
+    conv = Conversation(user_id=str(user.id)).save()
+
+    r = collect_service.collect(user, app.config, "what are my unread emails?",
+                                state={}, conversation_id=str(conv.id), now=NOW)
+    assert r["reply"] == "email_result"
+    assert "caught up" in r["message"].lower()
