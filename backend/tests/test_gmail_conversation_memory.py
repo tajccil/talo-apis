@@ -41,7 +41,11 @@ def test_remember_and_recall_email_context_roundtrip(app, make_user):
 
     results = [{"message_id": "m1", "thread_id": "t1", "subject": "Invoice", "from": "a@b.com", "date": "Mon"}]
     collect_service._remember_email_context(str(conv.id), results)
-    assert collect_service._recall_email_context(str(conv.id)) == {"results": results}
+    recalled = collect_service._recall_email_context(str(conv.id))
+    # schema_version=2 blob keeps legacy ``results`` for older readers.
+    assert recalled["results"] == results
+    assert recalled.get("schema_version") == 2
+    assert recalled.get("active_result_set", {}).get("source") == "gmail"
 
 
 def test_remember_email_context_is_a_noop_with_no_results_or_conversation():

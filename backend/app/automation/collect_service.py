@@ -23,6 +23,7 @@ from app.automation import (
     chat_reply,
     confirmation,
     conflict_check,
+    context_routing_v2,
     conversation_context,
     daily_overview,
     destination_travel,
@@ -68,6 +69,10 @@ _PROSE_REPLY_KINDS = {
     "capabilities", "offtopic", "howareyou", "farewell",
     "stress", "tired", "forgot", "conflict_cancelled",
     "delete_scope_cancelled", "workflow_cancelled",
+    # Context-routing V2 short-circuits (active result-set analysis / correction).
+    "email_analysis", "calendar_analysis", "contacts_analysis",
+    "context_correction", "context_isolation", "email_selection",
+    "contact_selection",
 }
 
 
@@ -192,15 +197,31 @@ def _recall_email_context(conversation_id) -> dict | None:
         return None
 
 
-def _remember_email_context(conversation_id, results: list[dict]) -> None:
+def _remember_email_context(
+    conversation_id,
+    results: list[dict],
+    *,
+    query: str | None = None,
+    complete: bool = False,
+    page_token: str | None = None,
+) -> None:
     """Persist the compact result list a Gmail search/read just showed, so a
     later "open the latest one" / "summarise the attachment" resolves without
-    re-asking which email is meant. Best-effort; never raises."""
+    re-asking which email is meant. Writes a schema_version=2 blob that still
+    includes legacy ``results`` for older readers. Best-effort; never raises."""
     if not conversation_id or not results:
         return
     try:
+        prior = _recall_email_context(conversation_id)
+        blob = context_routing_v2.enrich_email_context(
+            results,
+            query=query,
+            complete=complete,
+            page_token=page_token,
+            prior=prior,
+        )
         Conversation.objects(id=conversation_id).update_one(
-            set__email_context={"results": results},
+            set__email_context=blob,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -2418,7 +2439,13 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
                "message": read_response.empty_state_email(message),
                "referenced_attachment": referenced}
     else:
-        _remember_email_context(conversation_id, email_flow.email_context_results(messages))
+        _remember_email_context(
+            conversation_id,
+            email_flow.email_context_results(messages),
+            query=query,
+            complete=not bool(result.get("nextPageToken") or result.get("page_token")),
+            page_token=result.get("nextPageToken") or result.get("page_token"),
+        )
         env = {
             "matched": False, "reply": "email_result",
             "message": read_response.summarize_email(config, message, messages),
@@ -3378,15 +3405,21 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         answer = reasoning.answer_connection_inquiry(user, config, message)
         return {"matched": False, "reply": "connection_status", "message": answer,
                 "referenced_attachment": referenced}
-    # Chat-inline Gmail/Outlook mailbox reads ("what mails do I have", "do I have
-    # any mail?", "show my inbox") — answer now with email_result rather than
-    # handing a bare search payload to /execute (which left empty bubbles when
-    # the client never ran execute). Narrower "read the top emails" / deep-read
-    # phrasings still use the schema+/execute path below.
-    if tool in (
-        "gmail_search_messages", "outlook_mail_search_messages",
-        "gmail_list_unread", "outlook_mail_list_unread",
-    ) and _is_inline_mail_read(message):
+    # Chat-inline Gmail/Outlook mailbox reads — answer now with email_result
+    # rather than handing a bare search payload to /execute (which left empty
+    # bubbles when the client never ran execute, and for unread dumped a raw
+    # subject list via sentenceFromResult).
+    #
+    # Unread list tools ALWAYS go inline: "what are my unread mails?" is the
+    # classic summary-first ask, but `_is_inline_mail_read` / is_broad_mail_listing
+    # deliberately exclude the word "unread", so without this branch those turns
+    # fell through to /execute. Explicit list/details wording is still honoured
+    # inside read_response.summarize_email. Narrower "read the top emails" /
+    # deep-read phrasings still use the schema+/execute path below.
+    if tool in ("gmail_list_unread", "outlook_mail_list_unread") or (
+        tool in ("gmail_search_messages", "outlook_mail_search_messages")
+        and _is_inline_mail_read(message)
+    ):
         env = _email_read_answer(user, config, message, now, conversation_id, referenced, on_chunk)
         if env is not None:
             return env
@@ -3827,7 +3860,30 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # but for email (which isn't stored locally, so it can't use the same
     # DB-backed `recent_attachments` lookup). Skipped when THIS message
     # attached its own new file (handled above) so a fresh upload always wins.
+    #
+    # Context-routing V2 runs FIRST: analytical list questions ("which ones
+    # should I read first?") must not collapse into a single-message deep-read
+    # of the newest email, and must not become a fresh Gmail/calendar search.
     if not attached_objs:
+        _v2_env = context_routing_v2.try_context_short_circuit(
+            message,
+            config=config,
+            email_context=_recall_email_context(conversation_id),
+            calendar_context=calendar_context,
+        )
+        if _v2_env is not None:
+            if on_chunk is not None:
+                _stream_words(_v2_env.get("message") or "", on_chunk)
+            if trace is not None:
+                td = _v2_env.get("tool_decision") or {}
+                trace.set(
+                    selected_intent=td.get("follow_up_kind"),
+                    selected_tool=td.get("selected_tool"),
+                    reply_kind=_v2_env.get("reply"),
+                    final_response=(_v2_env.get("message") or "")[:300],
+                )
+            return {**_v2_env, "referenced_attachment": referenced}
+
         prior_email = email_flow.resolve_referenced_email(
             message, _recall_email_context(conversation_id),
         )

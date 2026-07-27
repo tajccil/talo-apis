@@ -190,6 +190,12 @@ class Config:
     LLM_ASSIST_ENABLED = _bool("LLM_ASSIST_ENABLED", True)
     LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "UTC")
+    # Context-aware tool routing V2: reuse active result sets for analytical /
+    # selection / correction follow-ups instead of fresh searches. Deterministic
+    # short-circuits only (see app.automation.context_routing_v2). Kill-switch:
+    # set CONTEXT_AWARE_TOOL_ROUTING_V2=false. Default on; disable if a deploy
+    # needs instant rollback without a code revert.
+    CONTEXT_AWARE_TOOL_ROUTING_V2 = _bool("CONTEXT_AWARE_TOOL_ROUTING_V2", True)
     # A bare acknowledgment ("no", "ok", "never mind") with nothing pending gets
     # this closing line straight away, instead of running the free-form,
     # LLM-backed context_reply path for it (see smalltalk.py / collect_service.py).
@@ -387,6 +393,9 @@ class TestConfig(Config):
     # make live LLM network calls (results would be non-deterministic/flaky).
     LLM_ASSIST_ENABLED = False
     GEMINI_API_KEY = ""
+    # V2 context routing is deterministic (no LLM); keep on in tests so the
+    # regression matrix exercises the short-circuits by default.
+    CONTEXT_AWARE_TOOL_ROUTING_V2 = True
     # Never hit the live HIBP API from the test suite.
     PASSWORD_BREACH_CHECK_ENABLED = False
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
