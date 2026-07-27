@@ -307,23 +307,56 @@ def _carries_new_search_filter(message: str) -> bool:
 
 
 # Analytical intents over an already-retrieved result set (ranking, priority,
-# reply-likelihood, set summarisation). These must NEVER compile into a fresh
-# Gmail keyword search ("deal", "important", "them", …).
+# reply-likelihood, set summarisation, urgency, categorisation). These must
+# NEVER compile into a fresh Gmail keyword search ("deal", "important",
+# "matter", "them", …).
 _ANALYTICAL_FOLLOWUP_RE = re.compile(
     r"\b(?:which|what)\b.{0,80}\b(?:"
     r"first|priorit\w*|important|urgent|action(?:able)?|"
-    r"reply|response|attention|"
+    r"reply|response|attention|matter|"
     r"deal\s+with|handle\s+first|read\s+first|"
     r"can\s+wait|should\s+(?:i\s+)?(?:read|deal|handle|open|reply|priorit)"
     r")\b"
     r"|\b(?:priorit(?:ize|ise)|rank|triage)\b"
     r"|\b(?:summar(?:ize|ise))\s+"
-    r"(?:them|these|those|the\s+(?:list|emails?|mails?|ones|results|above))\b"
+    r"(?:them|these|those|briefly|the\s+(?:list|emails?|mails?|ones|results|above))\b"
+    r"|\b(?:a\s+)?(?:short|brief)\s+summary\b"
+    r"|\b(?:categor(?:y|i[sz]e)|group)\s+"
+    r"(?:them|these|those|the\s+(?:list|emails?|mails?|ones))\b"
+    r"|\bgroup\s+them\b"
+    r"|\bhow\s+urgent\b"
     r"|\bmost\s+important\b"
     r"|\bcan\s+wait\b"
     r"|\bdeal\s+with\s+first\b"
     r"|\bneed(?:s)?\s+(?:a\s+)?(?:reply|response)\b"
-    r"|\bneed(?:s)?\s+(?:my\s+)?(?:immediate\s+)?(?:attention|action)\b",
+    r"|\bneed(?:s)?\s+(?:my\s+)?(?:immediate\s+)?(?:attention|action)\b"
+    r"|\bmatter\s+today\b"
+    r"|\bemails?\s+that\s+matter\b",
+    re.I,
+)
+# "I meant the emails" / "use the list you showed" — restore active result set;
+# never compile "listed"/"showed" into a Gmail keyword search.
+_EMAIL_LIST_CORRECTION_RE = re.compile(
+    r"\b(?:i\s+)?meant\s+the\s+(?:e-?mails?|mails?|list|ones)\b"
+    r"|\b(?:use|from)\s+the\s+list\s+you\s+(?:showed|listed|gave)\b"
+    r"|\bthe\s+(?:e-?mails?|mails?|list)\s+you\s+(?:listed|showed|mentioned|gave)\b"
+    r"|\b(?:go\s+)?back\s+to\s+the\s+(?:e-?mails?|mails?|list)\b",
+    re.I,
+)
+# In-memory refine of the active list ("only human senders", "ignore CI").
+_EMAIL_CACHE_REFINEMENT_RE = re.compile(
+    r"\b(?:only|just)\s+show\b"
+    r"|\bhuman\s+senders?\b"
+    r"|\bignore\b.{0,50}\b(?:ci|notification|linkedin|automated|newsletter|alerts?)\b"
+    r"|\bnot\s+(?:the\s+)?(?:automated|notifications?|linkedin|ci)\b"
+    r"|\bonly\s+(?:the\s+)?(?:human|personal|work)\b"
+    r"|\bwithout\s+(?:the\s+)?(?:automated|notifications?|linkedin|ci)\b",
+    re.I,
+)
+_SHOW_MORE_EMAILS_RE = re.compile(
+    r"\bshow\s+(?:me\s+)?more(?:\s+(?:e-?mails?|mails?|results?))?\b"
+    r"|\b(?:next|more)\s+(?:page|batch)\b"
+    r"|\bload\s+more\b",
     re.I,
 )
 # "Open/read the second email" / "summarize it" is a single-item reference, not
@@ -344,14 +377,42 @@ _NEW_RETRIEVAL_RE = re.compile(
 )
 
 
+def _blocks_cache_followup(message: str) -> bool:
+    """Hard new-retrieval criteria — never treat as cache analysis/refine."""
+    from app.automation import gmail_query  # local: avoid import-order cycle
+
+    text = (message or "").strip()
+    if not text or _NEW_RETRIEVAL_RE.search(text):
+        return True
+    if gmail_query.extract_sender_hint(text) or gmail_query.extract_implicit_sender(text)[0]:
+        # "Open the one from Natalie" is a listed-item sender ref, not a new search.
+        if not _is_listed_item_sender_ref(text):
+            return True
+    if _ATTACHMENT_FILTER_RE.search(text):
+        return True
+    low = text.lower()
+    if re.search(
+        r"\b(?:starred|spam|junk|trash|deleted|drafts?|promotions?|in\s+sent|sent\s+emails?)\b",
+        low,
+    ):
+        return True
+    if re.search(
+        r"\bimportant\s+(?:e-?mails?|mails?|messages?)\b"
+        r"|\b(?:e-?mails?|mails?|messages?)\s+(?:that\s+are\s+|marked\s+)?important\b",
+        low,
+    ):
+        return True
+    return False
+
+
 def is_analytical_email_followup(message: str) -> bool:
     """True when the user is analysing an already-listed email set (priority,
-    reply-needed, summarise them, which can wait) — not requesting a new Gmail
-    search and not opening one remembered row.
+    reply-needed, summarise them, urgency, categorise, which can wait) — not
+    requesting a new Gmail search and not opening one remembered row.
 
-    Time words in analytical phrasing ("need action today") must NOT force a
-    fresh search — only hard retrieval criteria (sender, folder flag, attachment
-    filter, explicit search/find) do.
+    Time words in analytical phrasing ("need action today", "matter today")
+    must NOT force a fresh search — only hard retrieval criteria (sender,
+    folder flag, attachment filter, explicit search/find) do.
     """
     from app.automation import gmail_query  # local: avoid import-order cycle
 
@@ -360,29 +421,87 @@ def is_analytical_email_followup(message: str) -> bool:
         return False
     if _SINGLE_ITEM_REF_RE.search(text):
         return False
-    if _NEW_RETRIEVAL_RE.search(text):
-        return False
-    # Hard retrieval criteria → new search, not cache analysis.
-    if gmail_query.extract_sender_hint(text) or gmail_query.extract_implicit_sender(text)[0]:
-        return False
-    if _ATTACHMENT_FILTER_RE.search(text):
-        return False
-    low = text.lower()
-    if re.search(
-        r"\b(?:starred|spam|junk|trash|deleted|drafts?|promotions?|in\s+sent|sent\s+emails?)\b",
-        low,
-    ):
-        return False
-    # Bare Gmail-flag "important email(s)" is retrieval; opinion "most important" is not.
-    if re.search(
-        r"\bimportant\s+(?:e-?mails?|mails?|messages?)\b"
-        r"|\b(?:e-?mails?|mails?|messages?)\s+(?:that\s+are\s+|marked\s+)?important\b",
-        low,
-    ):
+    if _blocks_cache_followup(text):
         return False
     if gmail_query.is_attention_ask(text):
         return True
     return bool(_ANALYTICAL_FOLLOWUP_RE.search(text))
+
+
+def is_email_list_correction(message: str) -> bool:
+    """True when the user is correcting a misroute back to the listed emails."""
+    text = (message or "").strip()
+    if not text or _blocks_cache_followup(text):
+        return False
+    return bool(_EMAIL_LIST_CORRECTION_RE.search(text))
+
+
+def is_email_cache_refinement(message: str) -> bool:
+    """True when the user wants an in-memory filter of the active email list."""
+    text = (message or "").strip()
+    if not text or _SINGLE_ITEM_REF_RE.search(text):
+        return False
+    if _blocks_cache_followup(text):
+        return False
+    return bool(_EMAIL_CACHE_REFINEMENT_RE.search(text))
+
+
+def is_show_more_emails(message: str) -> bool:
+    """True when the user asks to see more of a paginated email listing."""
+    text = (message or "").strip()
+    if not text or _blocks_cache_followup(text):
+        return False
+    return bool(_SHOW_MORE_EMAILS_RE.search(text))
+
+
+def filter_cached_emails(message: str, results: list[dict]) -> tuple[list[dict], str]:
+    """In-memory filter of ``results`` for a refinement ask. Returns
+    (filtered_rows, filter_label). Never calls Gmail."""
+    from app.automation.read_response import classify_automated
+
+    low = (message or "").lower()
+    want_human = bool(re.search(r"\bhuman\b|\bpersonal\b|\bwork\b", low))
+    want_reply = bool(re.search(r"\breply\b|\bresponse\b|\baction\b", low))
+    ignore_auto = bool(re.search(
+        r"\bignore\b|\bwithout\b|\bnot\s+(?:the\s+)?(?:automated|notifications?)",
+        low,
+    )) or want_human or want_reply
+    ignore_named = bool(re.search(r"\bci\b|\blinkedin\b|\bnewsletter", low))
+
+    out: list[dict] = []
+    for r in results or []:
+        label = classify_automated(r)
+        if ignore_auto and label is not None:
+            continue
+        if ignore_named and label is not None:
+            continue
+        out.append(r)
+
+    if want_reply:
+        desc = "needing a reply"
+    elif want_human:
+        desc = "from human senders"
+    elif ignore_named:
+        desc = "after ignoring automated notifications"
+    else:
+        desc = "that filter"
+    return out, desc
+
+
+def pagination_honesty_message(displayed: int, total: int | None) -> str:
+    """Honest copy when the user asks for more than the loaded page."""
+    if total is not None and total > displayed:
+        return (
+            f"I've shown {displayed} of {total} matching emails so far "
+            f"(a page, not the full set). Analysis of 'these' covers the "
+            f"{displayed} displayed — ask me to search again if you need a "
+            f"different slice, or say which of these to open."
+        )
+    return (
+        f"I've shown all {displayed} emails currently loaded for this list. "
+        f"There isn't another page in memory — start a new search if you need "
+        f"a wider set."
+    )
 
 
 def resolve_referenced_email(message: str, email_context: dict | None) -> dict | None:
@@ -412,16 +531,25 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     # collapsed to re-reading just the newest remembered message.
     if is_recent_listing(message):
         return None
-    # "Open the one from Sheik Rizwan" / "the Rizwan one" after an unread/list
-    # turn: resolve against remembered rows FIRST. Conversational filler in the
+    # "Open/summarize THE ONE FROM X" / "the email from X" / "the Rizwan one" —
+    # resolve against remembered rows FIRST. Conversational filler in the
     # same utterance ("sound important") must not compile into is:important and
     # abort memory in favour of an empty "recent from X" search. A named sender
-    # that isn't in the remembered set must NOT fall through to "newest" — leave
-    # the turn for a fresh search instead.
+    # that isn't in the remembered set must NOT fall through to "newest" — but
+    # a descriptive "the HR one" (subject token, not a person) still matches
+    # subject/from before we give up to a fresh search.
     if _is_listed_item_sender_ref(message):
         hint = _remembered_sender_hint(message)
         if hint:
-            return _match_remembered_by_sender(hint, results)  # may be None
+            hit = _match_remembered_by_sender(hint, results)
+            if hit:
+                return hit
+            tokens = re.findall(r"[a-z0-9]{2,}", hint.lower())
+            for r in results:
+                hay = f"{r.get('subject') or ''} {r.get('from') or ''}".lower()
+                if tokens and any(t in hay for t in tokens):
+                    return r
+            return None
     has_reference = any(hint in low for hint in _REFERENCE_HINTS)
     # Also treat a bare mail-noun reference as a follow-up: "the invoice email",
     # "the one from Taj", "what does the Gemini email say". A distinguishing term
@@ -582,6 +710,24 @@ def answer_with_content(config, user, question: str, message_id: str) -> str | N
         log.warning("email_flow: synthesis returned unparseable output: %s", exc)
         return None
     return (text or "").strip() or None
+
+
+def body_snippet_for_message(user, message_id: str, *, limit: int = 500) -> str | None:
+    """Fetch body text by stable message_id when the cache only has metadata.
+    No LLM — for open/inspect fallbacks. None on any failure."""
+    if not message_id:
+        return None
+    try:
+        full = _connector(user).execute_read_action("read_message", {"message_id": message_id})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("email_flow: body snippet failed for %s: %s", message_id, exc)
+        return None
+    body = (full.get("body") or "").strip()
+    if not body:
+        return None
+    if len(body) > limit:
+        return body[:limit].rstrip() + "…"
+    return body
 
 
 def count_reply_text(query: str | None, count: int) -> str:

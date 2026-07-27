@@ -245,12 +245,22 @@ def summarize_email(config, question: str, messages: list[dict],
 
 
 def empty_state_email(message: str) -> str:
-    """Friendly empty-state. Gmail is read-only, so NEVER offer to create mail."""
+    """Friendly empty-state for a Gmail *search* miss. Gmail is read-only, so
+    NEVER offer to create mail. Distinct from :func:`empty_filter_miss` (active
+    list had rows, none matched an in-memory filter)."""
     from app.automation import gmail_query  # local: avoid import cycle at module load
     low = (message or "").lower()
     if "unread" in low or gmail_query.is_attention_ask(message):
         return "You don't have any unread emails. You're all caught up."
     return "I couldn't find any emails matching your request. You're all caught up."
+
+
+def empty_filter_miss(displayed: int, filter_desc: str = "that filter") -> str:
+    """Empty-state when the active list is non-empty but an in-memory filter
+    matched nothing — not a Gmail search miss."""
+    n = max(int(displayed), 0)
+    noun = "email" if n == 1 else "emails"
+    return f"None of the {n} displayed {noun} appear to match {filter_desc}."
 
 
 def _partition_priority(messages: list[dict]) -> tuple[list[dict], list[tuple[str, dict]]]:
@@ -274,11 +284,47 @@ def _bullet_rows(rows: list[dict], limit: int = 8) -> str:
     )
 
 
+def _page_scope_lead(messages: list[dict], total: int | None) -> str:
+    """Qualify analysis as covering the displayed page vs a larger total."""
+    page_n = len(messages)
+    if total is not None and int(total) > page_n:
+        return (f"Based on the {page_n} emails currently displayed "
+                f"(of {int(total)} total), and subject lines only:")
+    return f"Based on these {page_n} emails (subject lines only):"
+
+
+def _categorize_cached_emails(messages: list[dict], total: int | None = None) -> str:
+    buckets: dict[str, list[dict]] = {
+        "Work / personal": [],
+        "Automated alerts": [],
+        "Newsletters": [],
+        "Other automated": [],
+    }
+    for m in messages:
+        label = classify_automated(m)
+        if label is None:
+            buckets["Work / personal"].append(m)
+        elif label == "newsletter":
+            buckets["Newsletters"].append(m)
+        elif label in ("LinkedIn notification", "DMARC report", "automated notification"):
+            buckets["Automated alerts"].append(m)
+        else:
+            buckets["Other automated"].append(m)
+    parts = [_page_scope_lead(messages, total)]
+    for name, rows in buckets.items():
+        if not rows:
+            continue
+        parts.append(f"{name} ({len(rows)}):\n" + _bullet_rows(rows))
+    return "\n\n".join(parts)
+
+
 def analyze_cached_emails(config, question: str, messages: list[dict],
                           total: int | None = None) -> str:
     """Analyse an already-retrieved email set — priority / reply / summarise /
-    can-wait. Never searches Gmail; deterministic with optional LLM for set
-    summaries. ``messages`` is the conversation's activeEmailResults cache."""
+    urgency / categorise / can-wait. Never searches Gmail; deterministic with
+    optional LLM for set summaries. ``messages`` is the conversation's
+    activeEmailResults cache. When ``total`` > len(messages), qualify that
+    analysis covers the displayed page only."""
     from app.automation import gmail_query  # local: avoid import cycle
 
     if not messages:
@@ -292,12 +338,21 @@ def analyze_cached_emails(config, question: str, messages: list[dict],
             config, question, messages,
             total=total if total is not None else len(messages),
         )
-    # Plural "summarise them" over the cached set.
-    if re.search(r"\bsummar", low):
-        return summarize_email(config, question, messages, total=total)
+    # Plural "summarise them" / short summary over the cached set.
+    if re.search(r"\bsummar|\b(?:short|brief)\s+summary\b", low):
+        body = summarize_email(config, question, messages, total=total)
+        if total is not None and int(total) > len(messages):
+            return f"{_page_scope_lead(messages, total)}\n\n{body}"
+        return body
+    if re.search(r"\b(?:categor\w*|group)\b", low):
+        return _categorize_cached_emails(messages, total=total)
 
     priority, waiting = _partition_priority(messages)
     want_wait = bool(re.search(r"\bcan\s+wait\b|\bskip\b|\blater\b|\blow\s+priority\b", low))
+    want_urgent = bool(re.search(
+        r"\bmatter\b|\burgent\b|\burgency\b|\btoday\b|\baction\b|\bfirst\b|\bpriorit|\bimportant\b",
+        low,
+    ))
 
     if want_wait:
         if waiting:
@@ -314,10 +369,13 @@ def analyze_cached_emails(config, question: str, messages: list[dict],
                     "I'd still glance at:\n" + _bullet_rows(priority))
         return "I don't see anything clear to deprioritise in this list."
 
+    scope = _page_scope_lead(messages, total)
     if priority:
         lead = ("I'd deal with these first:" if re.search(r"\bdeal\b|\bfirst\b|\bpriorit", low)
                 else "These look most worth attention:")
-        parts = [lead, _bullet_rows(priority)]
+        if want_urgent:
+            lead = "These look most time-sensitive from the subjects:"
+        parts = [scope, lead, _bullet_rows(priority)]
         if waiting:
             groups = {}
             for label, _ in waiting:
@@ -335,6 +393,6 @@ def analyze_cached_emails(config, question: str, messages: list[dict],
         grouped = ", ".join(
             f"{c} {label}{'s' if c != 1 else ''}" for label, c in groups.items()
         )
-        return ("Nothing here looks urgent — it's mostly automated mail "
+        return (f"{scope}\n\nNothing here looks urgent — it's mostly automated mail "
                 f"you can likely skip: {grouped}.")
     return _deterministic_email_summary(messages)

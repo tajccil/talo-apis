@@ -26,10 +26,12 @@ class Conversation(Document):
     preferred_provider = StringField(choices=("google", "microsoft"))
     # The Gmail search/read results most recently shown in this conversation
     # (``{"results": [{"message_id", "thread_id", "subject", "from", "date"},
-    # ...]}``), newest-first. Stored server-side (like ``preferred_provider``)
-    # rather than in the client-carried ``state`` dict, since a synthesised
-    # email answer is a terminal ``matched: false`` reply and the frontend only
-    # round-trips ``state`` forward for ``matched: true`` turns -- see
+    # ...], "total"?: int, "query"?: str}``), newest-first. ``total`` is the
+    # mailbox/match count when known (may exceed len(results) for pagination
+    # honesty). Stored server-side (like ``preferred_provider``) rather than in
+    # the client-carried ``state`` dict, since a synthesised email answer is a
+    # terminal ``matched: false`` reply and the frontend only round-trips
+    # ``state`` forward for ``matched: true`` turns -- see
     # app.automation.email_flow / collect_service._recall_email_context.
     email_context = DictField()
     # An unfinished slot-filling action ("Create dinner tomorrow" before the time

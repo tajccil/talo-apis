@@ -230,9 +230,9 @@ def _remember_provider(conversation_id, provider) -> None:
 
 def _recall_email_context(conversation_id) -> dict | None:
     """The Gmail search/read results most recently shown in this conversation
-    (``{"results": [...]}``), or ``None``. Read-only; never raises. See
-    ``app.automation.email_flow`` for why this lives server-side on the
-    Conversation document rather than the client-carried ``state`` dict."""
+    (``{"results": [...], "total"?, "query"?}``), or ``None``. Read-only; never
+    raises. See ``app.automation.email_flow`` for why this lives server-side on
+    the Conversation document rather than the client-carried ``state`` dict."""
     if not conversation_id:
         return None
     try:
@@ -242,19 +242,92 @@ def _recall_email_context(conversation_id) -> dict | None:
         return None
 
 
-def _remember_email_context(conversation_id, results: list[dict]) -> None:
+def _remember_email_context(conversation_id, results: list[dict],
+                            *, total: int | None = None,
+                            query: str | None = None) -> None:
     """Persist the compact result list a Gmail search/read just showed, so a
     later "open the latest one" / "summarise the attachment" resolves without
-    re-asking which email is meant. Best-effort; never raises."""
+    re-asking which email is meant. Optional ``total`` (mailbox/match count)
+    and ``query`` support pagination honesty. Best-effort; never raises."""
     if not conversation_id or not results:
         return
+    payload: dict = {"results": results}
+    if total is not None:
+        payload["total"] = int(total)
+    if query:
+        payload["query"] = query
     try:
         Conversation.objects(id=conversation_id).update_one(
-            set__email_context={"results": results},
+            set__email_context=payload,
         )
     except Exception:  # noqa: BLE001
         pass
 
+
+def _email_ctx_messages(email_ctx: dict | None) -> list[dict]:
+    """Rows from email_context in the shape analyze_cached_emails expects."""
+    return [
+        {"id": r.get("message_id"), "from": r.get("from"),
+         "subject": r.get("subject"), "date": r.get("date")}
+        for r in ((email_ctx or {}).get("results") or [])
+    ]
+
+
+def _cached_email_followup_reply(config, user, message: str, email_ctx: dict,
+                                 referenced, on_chunk):
+    """Handle analysis / correction / refinement / show-more against
+    ``email_ctx`` without a fresh Gmail search. Returns an envelope or None
+    when this message is not a cache follow-up."""
+    prior = (email_ctx or {}).get("results") or []
+    if not prior:
+        return None
+    messages = _email_ctx_messages(email_ctx)
+    total = email_ctx.get("total")
+    if total is not None:
+        try:
+            total = int(total)
+        except (TypeError, ValueError):
+            total = len(messages)
+    else:
+        total = len(messages)
+
+    if email_flow.is_show_more_emails(message):
+        answer = email_flow.pagination_honesty_message(len(messages), total)
+    elif email_flow.is_email_cache_refinement(message):
+        filtered, desc = email_flow.filter_cached_emails(message, messages)
+        if not filtered:
+            answer = read_response.empty_filter_miss(len(messages), desc)
+        else:
+            bullets = "\n".join(
+                f"• {m.get('from') or m.get('sender') or 'Unknown'} — "
+                f"{(m.get('subject') or '(no subject)').strip()}"
+                for m in filtered[:8]
+            )
+            answer = (
+                f"From the {len(messages)} displayed emails, "
+                f"{len(filtered)} match {desc}:\n{bullets}"
+            )
+    elif (email_flow.is_analytical_email_followup(message)
+          or email_flow.is_email_list_correction(message)):
+        # Correction ("I meant the emails") re-summarises the active list;
+        # analytical asks analyse it. Never invent a keyword Gmail search.
+        q = message if email_flow.is_analytical_email_followup(message) else "Summarize them"
+        answer = read_response.analyze_cached_emails(
+            config, q, messages, total=total,
+        )
+    else:
+        return None
+
+    if on_chunk is not None:
+        for word in answer.split(" "):
+            on_chunk(word + " ")
+    return {
+        "matched": False, "reply": "email_result", "message": answer,
+        "result": {"messages": messages,
+                   "query": email_ctx.get("query") or gmail_query.inbox_unread_query(),
+                   "count": total, "display": "mail_list"},
+        "referenced_attachment": referenced,
+    }
 
 # --- calendar-context persistence (event memory survives a dropped `state`) --
 # The single-event memory slots worth persisting so a follow-up ("add Jagan",
@@ -2686,7 +2759,11 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
                "message": read_response.empty_state_email(message),
                "referenced_attachment": referenced}
     else:
-        _remember_email_context(conversation_id, email_flow.email_context_results(messages))
+        _remember_email_context(
+            conversation_id, email_flow.email_context_results(messages),
+            total=total if total is not None else result.get("count"),
+            query=query,
+        )
         env = {
             "matched": False, "reply": "email_result",
             "message": read_response.summarize_email(config, message, messages, total=total),
@@ -4192,39 +4269,27 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # attached its own new file (handled above) so a fresh upload always wins.
     if not attached_objs:
         email_ctx = _recall_email_context(conversation_id)
-        # Analytical follow-up over activeEmailResults (priority / reply /
-        # summarise them / which first): analyse the remembered set — never
-        # rebuild a keyword search from conversational filler ("deal",
-        # "important", "them") that invents empty "matching emails".
-        if (email_flow.is_analytical_email_followup(message)
-                and (email_ctx or {}).get("results")):
-            prior = (email_ctx or {}).get("results") or []
-            messages = [
-                {"id": r.get("message_id"), "from": r.get("from"),
-                 "subject": r.get("subject"), "date": r.get("date")}
-                for r in prior
-            ]
-            answer = read_response.analyze_cached_emails(
-                config, message, messages, total=len(messages),
-            )
-            if on_chunk is not None:
-                for word in answer.split(" "):
-                    on_chunk(word + " ")
-            return {
-                "matched": False, "reply": "email_result", "message": answer,
-                "result": {"messages": messages, "query": gmail_query.inbox_unread_query(),
-                           "count": len(messages), "display": "mail_list"},
-                "referenced_attachment": referenced,
-            }
+        # Analytical / correction / refinement / show-more over activeEmailResults:
+        # reuse the remembered set — never rebuild a keyword search from
+        # conversational filler ("deal", "important", "matter", "listed", "them").
+        cached = _cached_email_followup_reply(
+            config, user, message, email_ctx or {}, referenced, on_chunk,
+        ) if email_ctx else None
+        if cached is not None:
+            return cached
         prior_email = email_flow.resolve_referenced_email(message, email_ctx)
         if prior_email and prior_email.get("message_id"):
             answer = email_flow.answer_with_content(config, user, message, prior_email["message_id"])
             if not answer:
-                # Metadata on the remembered row is enough to identify it —
-                # never fall through into a fresh Gmail search for the same item.
+                # Fetch body by message_id when cache is metadata-only; never
+                # fall through into a fresh Gmail search for the same item.
                 sender = prior_email.get("from") or "Unknown sender"
                 subject = (prior_email.get("subject") or "(no subject)").strip()
-                answer = f"That's the email from {sender}: {subject}."
+                snippet = email_flow.body_snippet_for_message(user, prior_email["message_id"])
+                if snippet:
+                    answer = f"From {sender} — {subject}\n\n{snippet}"
+                else:
+                    answer = f"That's the email from {sender}: {subject}."
             return {"matched": False, "reply": "email_reply", "message": answer,
                     "referenced_attachment": referenced}
 
