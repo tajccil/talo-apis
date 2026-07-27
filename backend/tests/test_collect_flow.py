@@ -837,6 +837,44 @@ def test_attach_reminder_to_last_created_event(app, make_user):
     ) is None
 
 
+def test_attach_reminder_followup_targets_recent_q3_not_claire(app, make_user):
+    """Claire stays in older slots; 'remind me the day before' binds to Q3."""
+    from app.automation import event_resolution as er
+
+    make_user()
+    ctx = {}
+    er.remember_event(ctx, "last_updated_event", {
+        "id": "evt-claire", "summary": "Catch Up With Claire",
+        "calendar_id": "primary", "provider": "google",
+    })
+    er.remember_event(ctx, "last_created_event", {
+        "id": "evt-q3", "summary": "Finish Q3 Presentation",
+        "calendar_id": "primary", "provider": "google",
+    })
+    attached = collect_service._try_attach_reminder_to_active_event(
+        "remind me the day before", ctx,
+    )
+    assert attached is not None
+    _schema, collected, asked = attached
+    assert asked == []
+    assert collected["event_id"] == "evt-q3"
+    assert collected["title"] == "Finish Q3 Presentation"
+
+
+def test_attach_reminder_ambiguous_candidates_does_not_guess(app, make_user):
+    """Multiple search hits and no active event → do not attach to either."""
+    make_user()
+    ctx = {
+        "last_search_results": [
+            {"id": "evt-claire", "summary": "Catch Up With Claire"},
+            {"id": "evt-q3", "summary": "Finish Q3 Presentation"},
+        ],
+    }
+    assert collect_service._try_attach_reminder_to_active_event(
+        "remind me the day before", ctx,
+    ) is None
+
+
 def test_create_meeting_then_tomorrow_11_to_1_merges_times(client, make_user, auth_headers):
     """Mid-workflow time range must merge — never re-ask start after '11 to 1'."""
     headers = auth_headers(make_user())

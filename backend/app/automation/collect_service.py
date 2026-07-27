@@ -261,6 +261,7 @@ def _remember_email_context(conversation_id, results: list[dict]) -> None:
 # "move it to 5pm") resolves to the just-created event even when the client
 # doesn't round-trip `state` after a terminal executed-write turn.
 _CALENDAR_MEMORY_KEYS = (
+    "active_event",
     "last_selected_event", "last_updated_event", "last_created_event",
     "last_viewed_event", "last_search_results", "last_person",
     # Active contact after a successful search/show — "delete her" / "update
