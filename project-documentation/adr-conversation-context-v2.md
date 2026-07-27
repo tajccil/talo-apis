@@ -39,9 +39,12 @@ Ship the **smallest safe architecture**:
 ### Explicit non-goals (this pass)
 
 - Full router replacement  
-- Shadow-mode infrastructure (documented stub)  
 - LinkedIn / bulk task complete / metrics dashboards  
 - Broad prompt rewrites or connector retrieval changes  
+- Cross-source action entity linking (backlog)  
+
+Shadow mode (`CONTEXT_ROUTING_SHADOW`) **is** implemented: with V2 off + shadow on,
+the classifier logs decisions without short-circuiting.
 
 ---
 
