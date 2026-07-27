@@ -415,6 +415,57 @@ def success(intent: str | None, payload: dict | None, result: dict | None = None
     return None
 
 
+def confirm_preview(intent: str | None, payload: dict | None) -> str:
+    """Human confirm chip copy before a write runs (HITL). Never past-tense "I've…".
+
+    Clients that already build "Ready to…" from the payload still work; this keeps
+    persistence / API QA bubbles from showing a bare machine kind.
+    """
+    p = payload or {}
+    title = p.get("title") or p.get("summary")
+    when = _when(p.get("start"), p.get("end"))
+    guests = _join(p.get("attendees") or []) if isinstance(p.get("attendees"), list) else ""
+
+    if intent in ("create_calendar_event", "create_meeting") or (
+        intent and "create_calendar" in intent
+    ):
+        core = f"Ready to schedule {_quote(title)}" if title else "Ready to schedule this"
+        if when:
+            core += f" {when}"
+        if guests:
+            core += f" with {guests}"
+        return core + ". Confirm to apply."
+    if intent == "create_reminder":
+        return _sentence(
+            f"Ready to set a reminder for {_quote(title)}",
+            when,
+            "Confirm to apply",
+        ).rstrip(".") + "."
+    if intent and "update_calendar" in intent:
+        core = f"Ready to update {_quote(title)}" if title else "Ready to update that event"
+        if when:
+            core += f" to {when}"
+        return core + ". Confirm to apply."
+    if intent and "cancel_calendar" in intent:
+        return (
+            f"Ready to cancel {_quote(title)}. Confirm to apply."
+            if title else "Ready to cancel that event. Confirm to apply."
+        )
+    if intent and "create_task" in intent:
+        return f"Ready to add {_quote(title)} to your tasks. Confirm to apply."
+    if intent and "create_contact" in intent:
+        name = p.get("given_name") or "this contact"
+        return f"Ready to save {name} to your contacts. Confirm to apply."
+    if intent and "send" in (intent or ""):
+        to = _recipients(p.get("to"))
+        return _sentence(
+            "Ready to send that email",
+            f"to {to}" if to else "",
+            "Confirm to apply",
+        ).rstrip(".") + "."
+    return "Ready to proceed. Confirm to apply."
+
+
 def describe(intent: str | None, payload: dict | None, result: dict | None = None) -> str | None:
     """One sentence describing a completed write, or None for unknown intents."""
     p = payload or {}
