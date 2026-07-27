@@ -36,15 +36,17 @@ Ship the **smallest safe architecture**:
 6. **ToolDecision** logging (logger `app.automation.tool_decision`) for dev/test — never user-facing CoT.
 7. **Subject-only analysis** for email lists: qualified estimates only; never invent body facts.
 
-### Explicit non-goals (this pass)
+### Explicit non-goals (deferred)
 
 - Full router replacement  
-- LinkedIn / bulk task complete / metrics dashboards  
+- LinkedIn connector / bulk task product surfaces  
 - Broad prompt rewrites or connector retrieval changes  
-- Cross-source action entity linking (backlog)  
+- Full cross-source entity linking (email body → create calendar event)  
+- Production percentage-rollout automation / external metrics dashboards  
 
-Shadow mode (`CONTEXT_ROUTING_SHADOW`) **is** implemented: with V2 off + shadow on,
-the classifier logs decisions without short-circuiting.
+Shipped in later polish on the same foundation: shadow mode, TTL eviction,
+pronoun-action clarification, cross-source clarify stub, soft-fail on
+malformed context, and process-local routing metrics.
 
 ---
 
@@ -90,4 +92,5 @@ See also `project-documentation/conversation-context-rollout.md`.
 
 - Analytical and correction follow-ups become deterministic and testable.  
 - Slight increase in orchestration surface area (`context_routing_v2.py` + thin collect hooks).  
-- Full brief matrix (shadow, all failure tests, cross-source actions) remains backlog.
+- Shadow mode, pronoun-action clarify, soft-fail failure cases, and process-local
+  metrics are shipped; full cross-source entity linking and prod dashboards remain backlog.

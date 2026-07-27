@@ -41,18 +41,33 @@ Log field: `shadow_mode`, `shadow_disagree` on `ToolDecision`.
 
 - [x] Analytical follow-ups reuse active email results without search  
 - [x] Calendar / contacts / tasks adapters for list analysis / ordinal selection  
-- [x] Correction restore (“I meant the emails”)  
+- [x] Correction restore (“I meant the emails” / recent_result_sets fallback)  
 - [x] In-memory email refinement (human / CI / newsletters)  
 - [x] Pagination honesty (`total_count` vs shown; “all unread” disclaimer; out-of-range ordinals)  
 - [x] Sender select + ambiguity clarification  
+- [x] Pronoun/plural action clarify (“reply to her” / “delete those”) when >1 items  
+- [x] Cross-source ask clarify (email→calendar deadline) — no invented entities  
 - [x] Shadow mode flag + structured JSON `tool_decision` logs  
 - [x] Staleness TTL + recent_result_sets eviction; block stale destructive actions  
+- [x] Soft-fail on malformed / timeout / auth errors in short-circuit (state preserved)  
+- [x] Empty / partial / missing-id / duplicate-id graceful handling  
+- [x] Process-local routing metrics + `context_routing_metrics` log lines  
 - [x] Instant kill-switch via env  
-- [ ] Percentage rollout / production alerts on pronoun-like Gmail queries  
-- [ ] Cross-source actions with linked entities (email → calendar deadline)  
-- [ ] Full failure-matrix (timeout / auth expired / malformed payload)  
-- [ ] Ambiguity UX for “reply to her” / “delete those” without selection  
-- [ ] LinkedIn connector (absent) / bulk task complete / bulk refuse-mail  
+- [ ] Percentage rollout / production dashboards (ops)  
+- [ ] Full entity-linking workflows (email body deadline → create event)  
+- [ ] LinkedIn connector (absent by design) / new bulk product features  
+
+## Alert heuristics (log scrape)
+
+Logger: `app.automation.tool_decision`
+
+| Signal | How to spot | Action |
+|---|---|---|
+| Pronoun-like Gmail search | Legacy path searched while `shadow_disagree=true` and message has her/him/them/those | Keep V2 on; investigate kill-switch |
+| “emails you listed” literal search | `selected_tool=gmail_search_messages` + analysis-shaped user text | Confirm V2 flag on |
+| Calendar-after-email analysis | `active_source=calendar` right after gmail analysis without explicit switch | Misroute; tighten `_prefer_source_for_analysis` |
+| Rising `clarification` | `context_routing_metrics` counter | UX copy / selection hints |
+| Rising `failure_soft` | Same metrics line | Check exceptions in API logs |
 
 ## Shipped
 
@@ -61,19 +76,18 @@ Log field: `shadow_mode`, `shadow_disagree` on `ToolDecision`.
 - Follow-up classifier (retrieval / analysis / refinement / selection / …)  
 - Email list analysis, summary, categorisation without new search  
 - Email refinement in-memory  
-- Calendar list analysis; contact ordinal selection; tasks list adapter  
+- Calendar list analysis; contact ordinal selection; tasks list adapter (`last_incomplete_tasks`)  
 - Correction restore; LinkedIn isolation (no connector)  
 - Pagination honesty + show-more honesty  
-- ToolDecision structured JSON logging (`app.automation.tool_decision`)  
-- Regression tests (email matrix + calendar + correction + ordinal + shadow + staleness)  
+- Ambiguity UX for unresolved pronoun actions; cross-source clarify stub  
+- ToolDecision structured JSON logging + process-local counters  
+- Regression tests (email matrix + calendar + correction + ordinal + shadow + staleness + failure soft + metrics)  
 
 ## Backlog (deferred)
 
-- Cross-source action workflows with entity linking  
-- Production metrics dashboards / alerts  
-- Failure-matrix orchestration tests (8 cases)  
-- Broader ambiguity clarification UX  
-- LinkedIn / bulk complete / bulk refuse-mail product features  
+- Full cross-source entity linking (parse deadline from body → create event)  
+- Production metrics dashboards / percentage rollout automation  
+- LinkedIn / new bulk product surfaces  
 
 ## Observability (current)
 
@@ -81,3 +95,10 @@ Logger: `app.automation.tool_decision`
 Payload: JSON object with `follow_up_kind`, `active_source`, `result_set_id`,
 `selected_tool`, `reason`, `reuse_context`, `shadow_mode`, `shadow_disagree`,
 `resolved_refs`.
+
+Counters (process-local, also logged as `context_routing_metrics`):
+`context_reuse`, `clarification`, `correction`, `shadow_disagree`,
+`stale_block`, `passthrough`, `failure_soft`.
+
+Python: `context_routing_v2.routing_metrics_snapshot()` /
+`reset_routing_metrics()`.
