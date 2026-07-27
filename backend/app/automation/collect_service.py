@@ -2525,11 +2525,10 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
     if result is None:
         return None
     messages = result.get("messages") or []
-    # True unread total: the listing page caps at max_results, so len() alone
-    # would report "you have 10 unread" for a mailbox with 15. Only worth the
-    # extra call when the page is full (otherwise len() is already exact).
+    # Inbox-unread broad listings always need the exact badge count (listing
+    # page caps at max_results; resultSizeEstimate is approximate/inflated).
     total = (email_flow.count(user, query)
-             if "is:unread" in query and len(messages) >= 10 else None)
+             if gmail_query.is_inbox_unread_query(query) else None)
     if not messages:
         env = {"matched": False, "reply": "email_result",
                "message": read_response.empty_state_email(message),

@@ -9,6 +9,7 @@ import base64
 import os
 import tempfile
 
+from app.automation import gmail_query
 from app.integrations.core.base_connector import READ, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError
 from app.integrations.google.sync_normalizers import message_body_and_attachments
@@ -116,29 +117,25 @@ class GmailConnector(GoogleConnector):
         return self._list(params.get("query", ""), params.get("max_results", 10))
 
     def read_list_unread(self, params: dict) -> dict:
-        return self._list("is:unread", params.get("max_results", 10))
+        return self._list(gmail_query.inbox_unread_query(), params.get("max_results", 10))
 
     def read_count_messages(self, params: dict) -> dict:
-        """The TRUE count of messages matching ``query`` -- read straight off
-        the API's own ``resultSizeEstimate``, never ``len()`` of a listing
-        page. A listing call (``_list``/``read_list_unread``) caps at
-        ``max_results`` (10 by default, 25 at most), so counting "how many"
-        by the length of that page silently truncates to whatever the cap
-        happened to be -- e.g. reporting "10 unread" when the mailbox
-        actually has 15. ``resultSizeEstimate`` reflects the WHOLE match set
-        regardless of ``maxResults``/pagination (Gmail API reference,
-        ``users.messages.list``), so ``maxResults=1`` here is just keeping
-        the single HTTP call cheap -- we never need the messages themselves.
+        """Count messages matching ``query``.
 
-        Spam and Trash are excluded by default (Gmail only includes them when
-        ``includeSpamTrash`` is set, which this deliberately never sets) --
-        that matches Gmail's own displayed unread/mailbox count, not an
-        omission to fix. Drafts and Sent are naturally excluded too: a Sent
-        message is never unread, and Drafts aren't real messages `is:unread`
-        (or a bare `in:inbox`) would ever match.
+        Inbox-unread queries use ``users.labels.get(INBOX).messagesUnread`` —
+        the exact count Gmail shows on the inbox badge. Other queries use
+        ``resultSizeEstimate`` from ``users.messages.list`` (approximate but
+        fine for filtered searches).
+
+        Listing calls cap at ``max_results`` (10 by default, 25 at most), so
+        never count via ``len()`` of a listing page.
         """
         query = (params.get("query") or "in:inbox").strip() or "in:inbox"
         svc = self._service()
+        if gmail_query.is_inbox_unread_query(query):
+            label = svc.users().labels().get(userId="me", id="INBOX").execute()
+            return {"query": gmail_query.inbox_unread_query(),
+                    "count": label.get("messagesUnread", 0)}
         resp = svc.users().messages().list(userId="me", q=query, maxResults=1).execute()
         return {"query": query, "count": resp.get("resultSizeEstimate", 0)}
 

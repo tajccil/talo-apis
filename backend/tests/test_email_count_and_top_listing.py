@@ -59,8 +59,8 @@ def test_count_beats_the_bare_unread_listing_rule():
 
 
 @pytest.mark.parametrize("phrase,expected_query", [
-    ("How many unread emails are there?", "is:unread"),
-    ("Count unread emails.", "is:unread"),
+    ("How many unread emails are there?", "in:inbox is:unread"),
+    ("Count unread emails.", "in:inbox is:unread"),
     ("How many emails do I have?", "in:inbox"),
     ("Count my emails.", "in:inbox"),
     ("Please count how many mails there are", "in:inbox"),
@@ -85,9 +85,7 @@ def test_count_reply_text_phrasing():
 
 
 def test_gmail_connector_count_uses_result_size_estimate_not_len(app, make_user, connect_account):
-    """The core of Bug 1: a mailbox reporting 15 unread via resultSizeEstimate
-    must report 15, even though a `list` call for the same query would have
-    been capped at a much smaller `maxResults`."""
+    """Non-inbox-unread queries still use resultSizeEstimate."""
     user = make_user()
     connect_account(user, scope_registry.scopes_for("gmail"))
 
@@ -99,8 +97,6 @@ def test_gmail_connector_count_uses_result_size_estimate_not_len(app, make_user,
 
             class _Exec:
                 def execute(self_inner):
-                    # The API's own estimate reflects ALL matching messages —
-                    # 15 — regardless of the tiny maxResults=1 we sent.
                     return {"resultSizeEstimate": 15, "messages": [{"id": "m1"}]}
             return _Exec()
 
@@ -108,17 +104,65 @@ def test_gmail_connector_count_uses_result_size_estimate_not_len(app, make_user,
         def messages(self):
             return FakeMessages()
 
+        def labels(self):
+            raise AssertionError("labels API must not be called for in:inbox counts")
+
     class FakeService:
         def users(self):
             return FakeUsers()
 
     conn = GmailConnector(user)
     conn._service = lambda: FakeService()
-    result = conn.read_count_messages({"query": "is:unread"})
+    result = conn.read_count_messages({"query": "in:inbox"})
 
-    assert result == {"query": "is:unread", "count": 15}
-    # maxResults=1 -- we never need the messages themselves, just the estimate.
-    assert calls == [{"q": "is:unread", "maxResults": 1}]
+    assert result == {"query": "in:inbox", "count": 15}
+    assert calls == [{"q": "in:inbox", "maxResults": 1}]
+
+
+def test_gmail_connector_inbox_unread_count_uses_label_not_estimate(app, make_user, connect_account):
+    """Inbox-unread uses labels.messagesUnread — exact badge count, not the
+    inflated resultSizeEstimate Gmail often returns for is:unread."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+
+    list_calls = []
+
+    class FakeMessages:
+        def list(self, userId, q, maxResults):  # noqa: N803
+            list_calls.append({"q": q, "maxResults": maxResults})
+
+            class _Exec:
+                def execute(self_inner):
+                    # Gmail often over-estimates here (e.g. 201 vs true 110).
+                    return {"resultSizeEstimate": 201, "messages": [{"id": "m1"}]}
+            return _Exec()
+
+    class FakeLabels:
+        def get(self, userId, id):  # noqa: N803, A002
+            assert id == "INBOX"
+
+            class _Exec:
+                def execute(self_inner):
+                    return {"messagesUnread": 110}
+            return _Exec()
+
+    class FakeUsers:
+        def messages(self):
+            return FakeMessages()
+
+        def labels(self):
+            return FakeLabels()
+
+    class FakeService:
+        def users(self):
+            return FakeUsers()
+
+    conn = GmailConnector(user)
+    conn._service = lambda: FakeService()
+    result = conn.read_count_messages({"query": "in:inbox is:unread"})
+
+    assert result == {"query": "in:inbox is:unread", "count": 110}
+    assert list_calls == []  # never trust the estimate for inbox-unread
 
 
 def test_end_to_end_count_reports_the_true_total_not_a_capped_list(
@@ -135,8 +179,8 @@ def test_end_to_end_count_reports_the_true_total_not_a_capped_list(
 
     def fake_exec(self, action, params):
         assert action == "count_messages"
-        assert params.get("query") == "is:unread"
-        return {"query": "is:unread", "count": 15}
+        assert params.get("query") == "in:inbox is:unread"
+        return {"query": "in:inbox is:unread", "count": 15}
 
     monkeypatch.setattr(GmailConnector, "execute_read_action", fake_exec)
 

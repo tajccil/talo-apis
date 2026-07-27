@@ -29,7 +29,7 @@ def test_this_week_and_month():
 
 
 def test_unread_flag():
-    assert q("show me unread mail") == "is:unread"
+    assert q("show me unread mail") == "in:inbox is:unread"
 
 
 def test_attachment_flag():

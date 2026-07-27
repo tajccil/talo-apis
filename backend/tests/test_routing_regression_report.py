@@ -118,7 +118,7 @@ def test_gmail_unread_synonyms_and_day_before_yesterday():
     ) == "after:2026/07/21 before:2026/07/22 is:unread"
     assert gmail_query.build_gmail_query(
         "which mails i had not read", now=NOW
-    ) == "is:unread"
+    ) == "in:inbox is:unread"
     assert gmail_query.build_gmail_query(
         "emails not seen yesterday", now=NOW
     ) == "after:2026/07/21 before:2026/07/22 is:unread"

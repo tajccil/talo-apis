@@ -110,7 +110,7 @@ def test_appointment_title_drops_filler():
 # --- Phase 8: Gmail DSL -----------------------------------------------------
 
 def test_gmail_operators_are_valid():
-    assert gmail_query.build_gmail_query("which mails are unread", now=NOW) == "is:unread"
+    assert gmail_query.build_gmail_query("which mails are unread", now=NOW) == "in:inbox is:unread"
     assert "not" not in gmail_query.build_gmail_query("emails not seen yesterday", now=NOW)
     assert "is:unread" in gmail_query.build_gmail_query("emails not seen yesterday", now=NOW)
     q = gmail_query.build_gmail_query("day before yesterday mails", now=NOW)

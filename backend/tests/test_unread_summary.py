@@ -107,6 +107,37 @@ def _mock_gmail(monkeypatch, messages, total=None):
         return {"messages": []}
     monkeypatch.setattr(GmailConnector, "execute_read_action", fake_exec)
 
+def test_broad_unread_compiles_to_inbox_unread():
+    for q in ("what are my unread mails?", "unread emails", "show unread mail"):
+        assert gmail_query.build_gmail_query(q) == "in:inbox is:unread", q
+
+
+def test_collect_answers_unread_with_exact_label_count(
+    app, make_user, connect_account, monkeypatch,
+):
+    """Summary uses the exact inbox badge count (110), not an inflated estimate (201)."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    conv = Conversation(user_id=str(user.id)).save()
+
+    def fake_exec(self, action, params):
+        if action in ("search_messages", "list_unread"):
+            assert params.get("query") == "in:inbox is:unread"
+            return {"query": "in:inbox is:unread", "count": len(MIXED), "messages": MIXED}
+        if action == "count_messages":
+            assert params.get("query") == "in:inbox is:unread"
+            return {"query": "in:inbox is:unread", "count": 110}
+        return {"messages": []}
+
+    monkeypatch.setattr(GmailConnector, "execute_read_action", fake_exec)
+
+    r = collect_service.collect(
+        user, app.config, "what are my unread mails?",
+        state={}, conversation_id=str(conv.id), now=NOW,
+    )
+    assert r["message"].startswith("You have 110 unread emails.")
+    assert r["result"]["count"] == 110
+
 
 def test_collect_answers_unread_ask_with_summary(app, make_user, connect_account, monkeypatch):
     user = make_user()

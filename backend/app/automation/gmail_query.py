@@ -333,6 +333,18 @@ def resolve_sender_clause(user, hint: str) -> str:
     return "(" + " OR ".join(f"from:{e}" for e in emails) + ")"
 
 
+def inbox_unread_query() -> str:
+    """Inbox-scoped unread query — matches Gmail's inbox unread badge, not every
+    unread message across all labels/folders."""
+    return "in:inbox is:unread"
+
+
+def is_inbox_unread_query(query: str) -> bool:
+    """True when ``query`` counts/lists inbox unread only (Gmail badge scope)."""
+    tokens = set((query or "").strip().lower().split())
+    return tokens == {"in:inbox", "is:unread"} or tokens == {"is:unread"}
+
+
 def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
     """Translate a natural-language mail request into a Gmail search query.
 
@@ -344,6 +356,8 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
     raw = (text or "").strip()
     if not raw:
         return ""
+    if is_broad_unread_listing(raw):
+        return inbox_unread_query()
     # Already Gmail syntax → trust the caller.
     if _OPERATOR_RE.search(raw):
         return raw
@@ -466,7 +480,12 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
             words.append(w)
     parts.extend(words)
 
-    return " ".join(p for p in parts if p).strip() or "in:inbox"
+    built = " ".join(p for p in parts if p).strip() or "in:inbox"
+    # Bare is:unread matches mail outside the inbox (Promotions, custom labels,
+    # etc.) — Gmail's unread badge is inbox-only.
+    if built == "is:unread":
+        return inbox_unread_query()
+    return built
 
 
 def has_filters_beyond_unread(message: str) -> bool:
