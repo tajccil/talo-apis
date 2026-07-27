@@ -204,6 +204,7 @@ def _remember_email_context(
     query: str | None = None,
     complete: bool = False,
     page_token: str | None = None,
+    total_count: int | None = None,
 ) -> None:
     """Persist the compact result list a Gmail search/read just showed, so a
     later "open the latest one" / "summarise the attachment" resolves without
@@ -218,6 +219,7 @@ def _remember_email_context(
             query=query,
             complete=complete,
             page_token=page_token,
+            total_count=total_count,
             prior=prior,
         )
         Conversation.objects(id=conversation_id).update_one(
@@ -2445,6 +2447,7 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
             query=query,
             complete=not bool(result.get("nextPageToken") or result.get("page_token")),
             page_token=result.get("nextPageToken") or result.get("page_token"),
+            total_count=result.get("count") or result.get("resultSizeEstimate") or len(messages),
         )
         env = {
             "matched": False, "reply": "email_result",

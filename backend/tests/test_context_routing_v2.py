@@ -266,6 +266,184 @@ def test_emails_matter_today_stays_on_gmail():
     assert env["tool_decision"]["active_source"] == "gmail"
 
 
+# --- PR1 matrix gaps: refinement / pagination / sender / shadow / staleness ---
+
+def test_refinement_filters_human_senders_in_memory():
+    env = v2.try_context_short_circuit(
+        "Only show human senders",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] == "email_refinement"
+    assert env["tool_decision"]["reuse_context"] is True
+    # Newsletter / noreply should be filtered out of the refined list.
+    refined = (env.get("refined_email_context") or {}).get("results") or env.get("refined_emails") or []
+    assert all("newsletter" not in (r.get("subject") or "").lower() for r in refined)
+    assert any("Natalie" in (r.get("from") or "") for r in refined)
+
+
+def test_summarize_them_is_analysis_without_search():
+    env = v2.try_context_short_circuit(
+        "Summarize them",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] == "email_analysis"
+    assert "summary" in env["message"].lower() or "listed" in env["message"].lower()
+
+
+def test_pagination_honesty_all_unread_vs_shown():
+    blob = v2.enrich_email_context(
+        [
+            {"message_id": f"m{i}", "subject": f"S{i}", "from": f"a{i}@x.com"}
+            for i in range(1, 9)
+        ],
+        query="is:unread",
+        complete=False,
+        page_token="PAGE2",
+        total_count=132,
+    )
+    text = v2.analyze_email_result_set(
+        "Rank all my unread emails",
+        v2.build_email_result_set(blob),
+    )
+    low = text.lower()
+    assert "132" in text or "full collection" in low or "not a ranking of the full" in low
+    assert "8" in text or "shown" in low
+
+
+def test_show_more_does_not_invent_items():
+    blob = v2.enrich_email_context(
+        [{"message_id": "m1", "subject": "A", "from": "a@x.com"}],
+        complete=False,
+        page_token="NEXT",
+        total_count=20,
+    )
+    env = v2.try_context_short_circuit(
+        "Show more",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=blob,
+        calendar_context=None,
+    )
+    assert env["reply"] == "email_show_more"
+    assert env.get("page_token") == "NEXT"
+    assert env["tool_decision"]["reuse_context"] is False
+
+
+def test_ordinal_out_of_range_is_honest():
+    env = v2.try_context_short_circuit(
+        "Open the ninth one",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),  # 3 items
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] in ("email_selection", "context_clarify")
+    assert "9" in env["message"] or "ninth" in env["message"].lower() or "only have" in env["message"].lower()
+
+
+def test_sender_select_from_active_list():
+    env = v2.try_context_short_circuit(
+        "What about the one from Natalie?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    # May be selection identify or defer; must not be a fresh search retrieval.
+    assert env is not None
+    assert env["reply"] in (
+        "email_selection", "email_clarify", "context_clarify", "email_analysis",
+    )
+    if env["reply"] in ("email_selection", "context_clarify", "email_clarify"):
+        assert "Natalie" in env["message"]
+
+
+def test_ambiguous_sender_asks_clarification():
+    blob = v2.enrich_email_context(
+        [
+            {"message_id": "m1", "subject": "Tech queries", "from": "Natalie <n@c.com>"},
+            {"message_id": "m2", "subject": "Project update", "from": "Natalie <n@c.com>"},
+            {"message_id": "m3", "subject": "Other", "from": "Sam <s@c.com>"},
+        ],
+        complete=True,
+    )
+    env = v2.try_context_short_circuit(
+        "Open the one from Natalie",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=blob,
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] == "context_clarify"
+    assert "2" in env["message"] or "which" in env["message"].lower()
+
+
+def test_ignore_ci_refinement_drops_ci():
+    env = v2.try_context_short_circuit(
+        "Ignore CI notifications",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env["reply"] == "email_refinement"
+    refined = (env.get("refined_email_context") or {}).get("results") or env.get("refined_emails") or []
+    assert all("github" not in (r.get("from") or "").lower() for r in refined)
+
+
+def test_shadow_mode_logs_without_short_circuit():
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={
+            "CONTEXT_AWARE_TOOL_ROUTING_V2": False,
+            "CONTEXT_ROUTING_SHADOW": True,
+        },
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is None  # legacy path continues
+
+
+def test_staleness_evicts_old_recent_sets():
+    old = {
+        "id": "old",
+        "items": [{"message_id": "x"}],
+        "created_at": "2020-01-01T00:00:00+00:00",
+    }
+    fresh = {
+        "id": "fresh",
+        "items": [{"message_id": "y"}],
+        "created_at": v2._utcnow_iso(),
+    }
+    kept = v2.evict_stale_recent([old, fresh], ttl_seconds=3600)
+    assert len(kept) == 1
+    assert kept[0]["id"] == "fresh"
+    assert v2.is_stale(old["created_at"], ttl_seconds=3600) is True
+    assert v2.allow_mutation_on_result_set(old["created_at"], ttl_seconds=3600) is False
+
+
+def test_tasks_result_set_adapter():
+    ctx = {"last_task_results": [{"id": "t1", "title": "Ship PR1"}, {"id": "t2", "title": "Docs"}]}
+    rs = v2.build_tasks_result_set(ctx)
+    assert rs is not None
+    assert rs.source == "tasks"
+    assert rs.count == 2
+
+
+def test_enrich_stores_total_count():
+    blob = v2.enrich_email_context(
+        [{"message_id": "m1", "subject": "A", "from": "a@x.com"}],
+        total_count=132,
+        page_token="P2",
+    )
+    assert blob["total_count"] == 132
+    assert blob["complete"] is False
+    assert v2.build_email_result_set(blob).total_count == 132
+
+
 # --- collect_service integration (mongomock) --------------------------------
 
 def test_collect_analytical_follow_up_reuses_email_context(app, make_user, monkeypatch):

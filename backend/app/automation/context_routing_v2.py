@@ -3,24 +3,30 @@ active-result-set reuse.
 
 Adapts existing Conversation fields (``email_context``, calendar memory keys)
 into a versioned ActiveResultSet view. Short-circuits analytical / selection /
-correction follow-ups so they do not become fresh searches or wrong-integration
-tool calls.
+correction / refinement follow-ups so they do not become fresh searches or
+wrong-integration tool calls.
 
-Gated by ``CONTEXT_AWARE_TOOL_ROUTING_V2``. Does not change LLM models, sampling,
-or connector retrieval internals.
+Gated by ``CONTEXT_AWARE_TOOL_ROUTING_V2``. Optional ``CONTEXT_ROUTING_SHADOW``
+runs the classifier for disagreement logs without short-circuiting. Does not
+change LLM models, sampling, or connector retrieval internals.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 log = logging.getLogger("app.automation.tool_decision")
 
 SCHEMA_VERSION = 2
+# Bounded recent-history + age-based eviction (analysis may reuse stale sets;
+# destructive actions must revalidate — see is_stale / allow_mutation).
+DEFAULT_RESULT_SET_TTL_SECONDS = 2 * 60 * 60  # 2 hours
+DEFAULT_MAX_RECENT_RESULT_SETS = 5
 
 FollowUpKind = Literal[
     "retrieval",
@@ -50,16 +56,21 @@ _ANALYSIS_RE = re.compile(
     r"|conflict(?:s|ing)?|overlap(?:s|ping)?"
     r"|based\s+on\s+(?:these|those|the\s+list)"
     r"|the\s+emails?\s+you\s+(?:listed|showed|displayed)"
+    r"|summar(?:y|ise|ize)\s+(?:them|these|those|the\s+(?:list|emails?|mails?|messages?))"
+    r"|short\s+summary\s+of\s+(?:them|these|those)"
+    r"|group\s+(?:them|these|those)"
     r")\b",
     re.I,
 )
 
 _SELECTION_RE = re.compile(
     r"\b("
-    r"(?:the\s+)?(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|last|oldest)"
+    r"(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th|last|oldest)"
     r"(?:\s+(?:one|email|message|mail|event|meeting|contact))?"
     r"|number\s+\d{1,2}|#\s*\d{1,2}"
-    r"|open\s+(?:the\s+)?(?:first|second|third|that|it|this)"
+    r"|open\s+(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th|that|it|this|\d{1,2}(?:st|nd|rd|th)?)"
     r"|pick\s+(?:the\s+)?(?:first|second|third)"
     r")\b",
     re.I,
@@ -75,8 +86,48 @@ _INSPECTION_RE = re.compile(
 )
 
 _REFINEMENT_RE = re.compile(
-    r"^(?:\s*(?:only|just|filter|narrow|from|unread|starred|today|yesterday|"
+    r"\b("
+    r"(?:only|just)\s+show\b"
+    r"|filter|narrow"
+    r"|remove\s+(?:newsletters?|automated|ci|notifications?)"
+    r"|ignore\s+(?:ci|newsletters?|automated|linkedin|notifications?)"
+    r"|only\s+(?:human|people|work|ci|unread|starred)"
+    r"|just\s+(?:the\s+)?(?:ci|human|work|newsletters?|failures?)"
+    r"|without\s+(?:newsletters?|automated)"
+    r"|hide\s+(?:newsletters?|automated|ci)"
+    r")\b"
+    r"|^(?:\s*(?:only|just|filter|narrow|from|unread|starred|today|yesterday|"
     r"this\s+week|last\s+week|with\s+attachments?)\b)",
+    re.I,
+)
+
+_SHOW_MORE_RE = re.compile(
+    r"\b("
+    r"show\s+(?:me\s+)?more"
+    r"|next\s+(?:page|batch|set)"
+    r"|load\s+more"
+    r"|see\s+(?:the\s+)?rest"
+    r")\b",
+    re.I,
+)
+
+_ALL_COLLECTION_RE = re.compile(
+    r"\b("
+    r"all\s+(?:my\s+)?(?:unread\s+)?(?:emails?|mails?|messages?)"
+    r"|every\s+(?:unread\s+)?(?:email|mail|message)"
+    r"|the\s+full\s+(?:list|mailbox|inbox)"
+    r"|entire\s+(?:unread\s+)?(?:list|inbox|mailbox)"
+    r")\b",
+    re.I,
+)
+
+_SENDER_SELECT_RE = re.compile(
+    r"\b("
+    r"(?:open|read|show|summar(?:y|ise|ize)|what\s+about)\s+"
+    r"(?:the\s+)?(?:one|email|message|mail)\s+from\s+(?P<sender>.+?)"
+    r"|(?:open|read|show)\s+(?P<sender2>[A-Z][\w.'-]+(?:\s+[A-Z][\w.'-]+)?)"
+    r"(?:'s)?\s+(?:email|message|mail)"
+    r")\s*$",
     re.I,
 )
 
@@ -132,6 +183,8 @@ _LINKEDIN_RE = re.compile(r"\blinkedin\b", re.I)
 _ORDINAL_INDEX = {
     "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2,
     "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
+    "sixth": 5, "6th": 5, "seventh": 6, "7th": 6, "eighth": 7, "8th": 7,
+    "ninth": 8, "9th": 8, "tenth": 9, "10th": 9,
 }
 
 # Subject-only priority cues (qualified estimates — never claim body facts).
@@ -164,11 +217,17 @@ class ActiveResultSet:
     last_referenced_at: str | None = None
     complete: bool = False
     page_token: str | None = None
+    # When the mailbox/collection has more items than ``items`` (pagination).
+    total_count: int | None = None
     schema_version: int = SCHEMA_VERSION
 
     @property
     def count(self) -> int:
         return len(self.items or [])
+
+    @property
+    def shown_count(self) -> int:
+        return self.count
 
     def sufficient_for_analysis(self) -> bool:
         return self.count > 0
@@ -184,38 +243,121 @@ class ToolDecision:
     reason: str = ""
     reuse_context: bool = False
     shadow_disagree: bool | None = None
+    shadow_mode: bool = False
 
     def log(self) -> dict[str, Any]:
         payload = asdict(self)
         try:
             log.info(
-                "tool_decision kind=%s source=%s result_set=%s tool=%s "
-                "reuse=%s reason=%s",
-                self.follow_up_kind,
-                self.active_source,
-                self.result_set_id,
-                self.selected_tool,
-                self.reuse_context,
-                (self.reason or "")[:200],
+                "tool_decision %s",
+                json.dumps(payload, default=str, separators=(",", ":")),
             )
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                log.info(
+                    "tool_decision kind=%s source=%s result_set=%s tool=%s "
+                    "reuse=%s reason=%s",
+                    self.follow_up_kind,
+                    self.active_source,
+                    self.result_set_id,
+                    self.selected_tool,
+                    self.reuse_context,
+                    (self.reason or "")[:200],
+                )
+            except Exception:  # noqa: BLE001
+                pass
         return payload
+
+
+def _config_bool(config: dict | Any | None, key: str, default: bool) -> bool:
+    if config is None:
+        return default
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        val = getter(key, default)
+    else:
+        val = getattr(config, key, default)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    if val is None:
+        return default
+    return bool(val)
 
 
 def flag_enabled(config: dict | Any | None) -> bool:
     """True when V2 short-circuits should run. Accepts Flask config mapping or
     anything with ``.get``; missing key defaults to True (flag default)."""
+    return _config_bool(config, "CONTEXT_AWARE_TOOL_ROUTING_V2", True)
+
+
+def shadow_enabled(config: dict | Any | None) -> bool:
+    """When true, classify + log V2 decisions but do not short-circuit execution.
+    Safe for parallel shadow evaluation against the legacy router."""
+    return _config_bool(config, "CONTEXT_ROUTING_SHADOW", False)
+
+
+def result_set_ttl_seconds(config: dict | Any | None = None) -> int:
     if config is None:
-        return True
+        return DEFAULT_RESULT_SET_TTL_SECONDS
     getter = getattr(config, "get", None)
     if callable(getter):
-        val = getter("CONTEXT_AWARE_TOOL_ROUTING_V2", True)
+        val = getter("CONTEXT_RESULT_SET_TTL_SECONDS", DEFAULT_RESULT_SET_TTL_SECONDS)
     else:
-        val = getattr(config, "CONTEXT_AWARE_TOOL_ROUTING_V2", True)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on")
-    return bool(val)
+        val = getattr(
+            config, "CONTEXT_RESULT_SET_TTL_SECONDS", DEFAULT_RESULT_SET_TTL_SECONDS,
+        )
+    try:
+        return max(60, int(val))
+    except (TypeError, ValueError):
+        return DEFAULT_RESULT_SET_TTL_SECONDS
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def is_stale(
+    created_at: str | None,
+    *,
+    ttl_seconds: int = DEFAULT_RESULT_SET_TTL_SECONDS,
+    now: datetime | None = None,
+) -> bool:
+    """True when a result set is older than TTL. Missing timestamps → not stale
+    (legacy blobs stay usable for analysis)."""
+    dt = _parse_iso(created_at)
+    if dt is None:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    return ref - dt > timedelta(seconds=ttl_seconds)
+
+
+def allow_mutation_on_result_set(
+    created_at: str | None,
+    *,
+    ttl_seconds: int = DEFAULT_RESULT_SET_TTL_SECONDS,
+) -> bool:
+    """Destructive actions must not use stale caches without revalidation."""
+    return not is_stale(created_at, ttl_seconds=ttl_seconds)
+
+
+def evict_stale_recent(
+    recent: list[dict],
+    *,
+    ttl_seconds: int = DEFAULT_RESULT_SET_TTL_SECONDS,
+    max_recent: int = DEFAULT_MAX_RECENT_RESULT_SETS,
+) -> list[dict]:
+    kept = [
+        r for r in recent
+        if isinstance(r, dict) and not is_stale(r.get("created_at"), ttl_seconds=ttl_seconds)
+    ]
+    return kept[:max_recent]
 
 
 def _utcnow_iso() -> str:
@@ -234,6 +376,13 @@ def build_email_result_set(email_context: dict | None) -> ActiveResultSet | None
     if not items:
         return None
     nested = email_context.get("active_result_set") or {}
+    total = nested.get("total_count")
+    if total is None:
+        total = email_context.get("total_count")
+    try:
+        total_i = int(total) if total is not None else None
+    except (TypeError, ValueError):
+        total_i = None
     return ActiveResultSet(
         id=str(nested.get("id") or email_context.get("result_set_id") or "email-active"),
         source="gmail",
@@ -245,6 +394,7 @@ def build_email_result_set(email_context: dict | None) -> ActiveResultSet | None
         last_referenced_at=nested.get("last_referenced_at") or email_context.get("last_referenced_at"),
         complete=bool(nested.get("complete", email_context.get("complete", False))),
         page_token=nested.get("page_token") or email_context.get("page_token"),
+        total_count=total_i,
         schema_version=int(email_context.get("schema_version") or nested.get("schema_version") or 1),
     )
 
@@ -270,8 +420,9 @@ def build_calendar_result_set(calendar_context: dict | None) -> ActiveResultSet 
         kind="calendar_event_list",
         items=items,
         query=None,
-        created_at=None,
+        created_at=calendar_context.get("created_at"),
         complete=True,
+        total_count=len(items),
     )
 
 
@@ -290,6 +441,28 @@ def build_contacts_result_set(calendar_context: dict | None) -> ActiveResultSet 
         kind="contact_list",
         items=items,
         complete=True,
+        total_count=len(items),
+    )
+
+
+def build_tasks_result_set(calendar_context: dict | None) -> ActiveResultSet | None:
+    """Adapt ``last_task_results`` (when present on calendar_context / state)."""
+    if not calendar_context:
+        return None
+    items = [
+        x for x in (calendar_context.get("last_task_results") or [])
+        if isinstance(x, dict)
+    ]
+    if not items:
+        return None
+    return ActiveResultSet(
+        id=str(calendar_context.get("tasks_result_set_id") or "tasks-active"),
+        source="tasks",
+        kind="task_list",
+        items=items,
+        complete=True,
+        total_count=len(items),
+        created_at=calendar_context.get("tasks_created_at"),
     )
 
 
@@ -300,11 +473,23 @@ def enrich_email_context(
     complete: bool = False,
     page_token: str | None = None,
     prior: dict | None = None,
-    max_recent: int = 5,
+    max_recent: int = DEFAULT_MAX_RECENT_RESULT_SETS,
+    total_count: int | None = None,
+    ttl_seconds: int = DEFAULT_RESULT_SET_TTL_SECONDS,
 ) -> dict:
     """Build a backward-compatible email_context blob with schema_version 2."""
     now = _utcnow_iso()
     rs_id = f"email-{uuid.uuid4().hex[:10]}"
+    shown = len(results or [])
+    if total_count is None:
+        total_count = shown
+    try:
+        total_count = int(total_count)
+    except (TypeError, ValueError):
+        total_count = shown
+    # Incomplete when more exist than shown or a page token remains.
+    if page_token or (total_count is not None and total_count > shown):
+        complete = False
     active = {
         "id": rs_id,
         "source": "gmail",
@@ -315,13 +500,15 @@ def enrich_email_context(
         "last_referenced_at": now,
         "complete": complete,
         "page_token": page_token,
+        "total_count": total_count,
+        "shown_count": shown,
         "schema_version": SCHEMA_VERSION,
     }
     recent = list((prior or {}).get("recent_result_sets") or [])
     old_active = (prior or {}).get("active_result_set")
     if old_active and old_active.get("items"):
         recent.insert(0, old_active)
-    recent = recent[:max_recent]
+    recent = evict_stale_recent(recent, ttl_seconds=ttl_seconds, max_recent=max_recent)
     return {
         "schema_version": SCHEMA_VERSION,
         "active_source": "gmail",
@@ -332,6 +519,8 @@ def enrich_email_context(
         "query": query,
         "complete": complete,
         "page_token": page_token,
+        "total_count": total_count,
+        "shown_count": shown,
         "created_at": now,
         "last_referenced_at": now,
     }
@@ -370,6 +559,7 @@ def classify_follow_up(
     email_rs: ActiveResultSet | None = None,
     calendar_rs: ActiveResultSet | None = None,
     contacts_rs: ActiveResultSet | None = None,
+    tasks_rs: ActiveResultSet | None = None,
     active_source: IntegrationSource | None = None,
 ) -> tuple[FollowUpKind, ToolDecision]:
     """Deterministic follow-up taxonomy. Prefer correction/switch/analysis over
@@ -380,6 +570,7 @@ def classify_follow_up(
         (email_rs and email_rs.sufficient_for_analysis())
         or (calendar_rs and calendar_rs.sufficient_for_analysis())
         or (contacts_rs and contacts_rs.sufficient_for_analysis())
+        or (tasks_rs and tasks_rs.sufficient_for_analysis())
     )
 
     if _CORRECTION_RE.search(low):
@@ -402,13 +593,24 @@ def classify_follow_up(
         )
         return "switch", d
 
+    # Show-more is retrieval (needs page token / connector), not analysis.
+    if has_any and _SHOW_MORE_RE.search(low):
+        d = ToolDecision(
+            follow_up_kind="retrieval",
+            active_source=active_source or "gmail",
+            reason="pagination_show_more",
+            reuse_context=False,
+            selected_tool="gmail_search_messages",
+        )
+        return "retrieval", d
+
     # Analytical over an existing set — must beat retrieval keyword overlaps
     # ("which emails…" would also look like retrieval).
     if has_any and _ANALYSIS_RE.search(low):
         source = _prefer_source_for_analysis(
-            text, active_source, email_rs, calendar_rs, contacts_rs,
+            text, active_source, email_rs, calendar_rs, contacts_rs, tasks_rs,
         )
-        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs)
+        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs, tasks_rs)
         d = ToolDecision(
             follow_up_kind="analysis",
             active_source=source,
@@ -419,11 +621,40 @@ def classify_follow_up(
         )
         return "analysis", d
 
+    if has_any and _REFINEMENT_RE.search(low) and not _RETRIEVAL_RE.search(low):
+        d = ToolDecision(
+            follow_up_kind="refinement",
+            active_source=active_source or "gmail",
+            reason="refine_active_results_in_memory",
+            reuse_context=True,
+        )
+        return "refinement", d
+
+    # Sender attribute selection ("open the one from Natalie") — but not a
+    # fresh plural search ("Show emails from Natalie" / "Find messages from X").
+    if (
+        has_any and email_rs and extract_sender_hint(text)
+        and not re.search(
+            r"\b(?:show|list|find|search|get|fetch)\s+"
+            r"(?:(?:my|the|all|unread|recent)\s+)*"
+            r"(?:emails?|mails?|messages?)\s+from\b",
+            low,
+        )
+    ):
+        d = ToolDecision(
+            follow_up_kind="selection",
+            active_source="gmail",
+            result_set_id=email_rs.id,
+            reason="select_by_sender_from_active",
+            reuse_context=True,
+        )
+        return "selection", d
+
     if has_any and _SELECTION_RE.search(low) and not _RETRIEVAL_RE.search(low):
         source = active_source or _prefer_source_for_analysis(
-            text, active_source, email_rs, calendar_rs, contacts_rs,
+            text, active_source, email_rs, calendar_rs, contacts_rs, tasks_rs,
         )
-        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs)
+        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs, tasks_rs)
         d = ToolDecision(
             follow_up_kind="selection",
             active_source=source,
@@ -435,7 +666,7 @@ def classify_follow_up(
 
     if has_any and _INSPECTION_RE.search(low) and not _RETRIEVAL_RE.search(low):
         source = active_source or "gmail"
-        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs)
+        rs = _rs_for_source(source, email_rs, calendar_rs, contacts_rs, tasks_rs)
         d = ToolDecision(
             follow_up_kind="inspection",
             active_source=source,
@@ -444,15 +675,6 @@ def classify_follow_up(
             reuse_context=True,
         )
         return "inspection", d
-
-    if has_any and _REFINEMENT_RE.search(low):
-        d = ToolDecision(
-            follow_up_kind="refinement",
-            active_source=active_source or "gmail",
-            reason="refine_prior_search",
-            reuse_context=False,
-        )
-        return "refinement", d
 
     if _ACTION_RE.search(low) and has_any and not _RETRIEVAL_RE.search(low):
         d = ToolDecision(
@@ -481,30 +703,154 @@ def classify_follow_up(
     return "new", d
 
 
+def extract_sender_hint(message: str) -> str | None:
+    """Extract a sender name/hint from phrases like 'open the one from Natalie'."""
+    text = (message or "").strip()
+    m = _SENDER_SELECT_RE.search(text)
+    if m:
+        hint = (m.group("sender") or m.group("sender2") or "").strip()
+        hint = re.sub(r"[?.!,]+$", "", hint).strip()
+        if hint and len(hint) >= 2:
+            return hint
+    # Looser: "from <Name>" when combined with open/read/show
+    m2 = re.search(
+        r"\b(?:open|read|show|summar(?:y|ise|ize))\b.+\bfrom\s+(.+)$",
+        text, re.I,
+    )
+    if m2:
+        hint = re.sub(r"[?.!,]+$", "", m2.group(1)).strip()
+        if hint and len(hint) >= 2 and len(hint.split()) <= 4:
+            return hint
+    return None
+
+
+def resolve_emails_by_sender(
+    message: str, rs: ActiveResultSet | None,
+) -> tuple[list[dict], str | None]:
+    """Match active email items by sender hint. Returns (matches, hint)."""
+    if not rs or not rs.items:
+        return [], None
+    hint = extract_sender_hint(message)
+    if not hint:
+        return [], None
+    low = hint.lower()
+    matches = []
+    for item in rs.items:
+        frm = (item.get("from") or item.get("sender") or "").lower()
+        if low in frm:
+            matches.append(item)
+    return matches, hint
+
+
+def refine_email_result_set(
+    message: str, rs: ActiveResultSet,
+) -> tuple[list[dict], str]:
+    """In-memory filter of the active email list. Never calls Gmail."""
+    items = list(rs.items)
+    low = (message or "").lower()
+
+    def _is_automated(item: dict) -> bool:
+        hay = f"{item.get('from') or ''} {item.get('subject') or ''}"
+        if _NEWSLETTER_SUBJECT_RE.search(hay):
+            return True
+        if re.search(r"noreply|no-reply|notifications?@|bot@", hay, re.I):
+            return True
+        return False
+
+    def _is_ci(item: dict) -> bool:
+        hay = f"{item.get('from') or ''} {item.get('subject') or ''}"
+        return bool(re.search(r"\b(ci|build failed|github|gitlab|jenkins)\b", hay, re.I))
+
+    dropping = bool(re.search(r"\b(ignore|remove|hide|without|exclude)\b", low))
+    want_human = bool(re.search(r"\b(human|people|person|from people)\b", low))
+    mentions_ci = bool(re.search(r"\b(ci|build|github)\b", low))
+    mentions_newsletter = bool(re.search(r"\b(newsletter|promo|automated|notification)\b", low))
+    want_replyish = bool(re.search(r"\b(need|might need|require).{0,12}reply\b", low))
+    # "just/only the CI" → keep CI; "ignore CI" → drop CI
+    keep_ci_only = mentions_ci and not dropping and bool(
+        re.search(r"\b(only|just)\b", low),
+    )
+
+    filtered = items
+    label = "filtered"
+
+    if want_human:
+        filtered = [i for i in items if not _is_automated(i)]
+        label = "human / non-automated senders"
+    elif keep_ci_only:
+        filtered = [i for i in items if _is_ci(i)]
+        label = "CI / build notifications"
+    elif dropping and mentions_ci:
+        filtered = [i for i in items if not _is_ci(i)]
+        label = "without CI notifications"
+    elif dropping and mentions_newsletter:
+        filtered = [i for i in items if not _is_automated(i)]
+        label = "without newsletters/automated"
+    elif mentions_newsletter and not dropping:
+        filtered = [i for i in items if not _is_automated(i)]
+        label = "without newsletters/automated"
+    elif want_replyish:
+        filtered = [
+            i for i in items
+            if _email_subject_score(i)[0] >= 3 or (
+                not _is_automated(i) and _email_subject_score(i)[0] >= 1
+            )
+        ]
+        label = "possibly needing a reply (subject-only)"
+    elif re.search(r"\bonly\s+show\b|\bjust\s+show\b|\bfilter\b|\bnarrow\b", low):
+        return items, (
+            f"I still have the {len(items)} emails already listed. "
+            f"Tell me a concrete filter (e.g. human senders, CI only, no newsletters)."
+        )
+
+    n = len(filtered)
+    if n == 0:
+        return [], (
+            f"None of the {len(items)} displayed emails match that filter "
+            f"({label}). This is a filter of the shown list, not a new Gmail search."
+        )
+    lines = [
+        f"Filtered the {len(items)} displayed emails to {n} "
+        f"({label}) — not a new mailbox search:"
+    ]
+    for i, item in enumerate(filtered[:10], 1):
+        subj = item.get("subject") or "(no subject)"
+        frm = item.get("from") or "unknown sender"
+        lines.append(f"{i}. {frm} — {subj}")
+    if n > 10:
+        lines.append(f"…and {n - 10} more.")
+    return filtered, "\n".join(lines)
+
+
 def _prefer_source_for_analysis(
     message: str,
     active_source: IntegrationSource | None,
     email_rs: ActiveResultSet | None,
     calendar_rs: ActiveResultSet | None,
     contacts_rs: ActiveResultSet | None,
+    tasks_rs: ActiveResultSet | None = None,
 ) -> IntegrationSource:
     explicit = detect_explicit_source(message)
     if explicit and explicit != "unknown":
         return explicit
     # Demonstratives ("which ones", "these") → active source if set.
-    if active_source in ("gmail", "calendar", "contacts"):
+    if active_source in ("gmail", "calendar", "contacts", "tasks"):
         if active_source == "gmail" and email_rs:
             return "gmail"
         if active_source == "calendar" and calendar_rs:
             return "calendar"
         if active_source == "contacts" and contacts_rs:
             return "contacts"
+        if active_source == "tasks" and tasks_rs:
+            return "tasks"
     if email_rs and email_rs.sufficient_for_analysis():
         return "gmail"
     if calendar_rs and calendar_rs.sufficient_for_analysis():
         return "calendar"
     if contacts_rs and contacts_rs.sufficient_for_analysis():
         return "contacts"
+    if tasks_rs and tasks_rs.sufficient_for_analysis():
+        return "tasks"
     return active_source or "unknown"
 
 
@@ -513,6 +859,7 @@ def _rs_for_source(
     email_rs: ActiveResultSet | None,
     calendar_rs: ActiveResultSet | None,
     contacts_rs: ActiveResultSet | None,
+    tasks_rs: ActiveResultSet | None = None,
 ) -> ActiveResultSet | None:
     if source == "gmail":
         return email_rs
@@ -520,7 +867,9 @@ def _rs_for_source(
         return calendar_rs
     if source == "contacts":
         return contacts_rs
-    return email_rs or calendar_rs or contacts_rs
+    if source == "tasks":
+        return tasks_rs
+    return email_rs or calendar_rs or contacts_rs or tasks_rs
 
 
 def selected_index(message: str, count: int) -> int | None:
@@ -579,15 +928,40 @@ def analyze_email_result_set(message: str, rs: ActiveResultSet) -> str:
     low = (message or "").lower()
     want_reply = bool(re.search(r"reply|respond", low))
     want_action_today = bool(re.search(r"today|action", low))
-    want_classify = bool(re.search(r"classif|categor", low))
+    want_classify = bool(re.search(r"classif|categor|group", low))
+    want_summary = bool(re.search(r"summar(?:y|ise|ize)|short\s+summary", low))
+    wants_all = bool(_ALL_COLLECTION_RE.search(low))
 
     n = len(items)
+    total = rs.total_count if rs.total_count is not None else n
     subset_note = ""
-    if not rs.complete:
-        subset_note = (
-            f" I'm ranking the {n} emails currently shown"
-            f"{' for this list' if not rs.query else ''} — not necessarily your full mailbox."
-        )
+    if not rs.complete or (total is not None and total > n):
+        if wants_all and total > n:
+            subset_note = (
+                f" I only have {n} of approximately {total} unread/matching emails "
+                f"loaded in this conversation — this is not a ranking of the full "
+                f"collection. Ask me to show more if you want the next page."
+            )
+        else:
+            subset_note = (
+                f" I'm ranking the {n} emails currently shown"
+                f"{f' of ~{total}' if total and total > n else ''}"
+                f" — not necessarily your full mailbox."
+            )
+
+    if want_summary and not want_classify:
+        lines = [
+            f"Short summary of the {n} emails in this conversation"
+            f"{' (displayed subset)' if not rs.complete or (total and total > n) else ''}:"
+            f"{subset_note}"
+        ]
+        for _score, _i, item, why in scored[:8]:
+            subj = item.get("subject") or "(no subject)"
+            frm = item.get("from") or "unknown sender"
+            lines.append(f"• {frm} — {subj} ({why})")
+        if n > 8:
+            lines.append(f"…and {n - 8} more in the listed set.")
+        return "\n".join(lines)
 
     if want_classify:
         lines = [
@@ -607,7 +981,7 @@ def analyze_email_result_set(message: str, rs: ActiveResultSet) -> str:
     top = [t for t in scored if t[0] >= 3] or scored[: min(3, n)]
     lines = [
         f"Based on the subject lines of the {n} emails in this conversation"
-        f"{' (displayed subset)' if not rs.complete else ''}, "
+        f"{' (displayed subset)' if not rs.complete or (total and total > n) else ''}, "
         f"I'd start with these:{subset_note}"
     ]
     for rank, (_score, _i, item, why) in enumerate(top[:5], 1):
@@ -705,6 +1079,50 @@ def analyze_contacts_result_set(message: str, rs: ActiveResultSet) -> str:
     return "\n".join(lines)
 
 
+def analyze_tasks_result_set(message: str, rs: ActiveResultSet) -> str:
+    """List / prioritise cached tasks without a new tasks search."""
+    items = list(rs.items)
+    n = len(items)
+    low = (message or "").lower()
+    idx = selected_index(message, n)
+    if idx is not None:
+        t = items[idx]
+        title = t.get("title") or t.get("summary") or t.get("name") or "(untitled task)"
+        return f"That's task #{idx + 1} in the list: {title}."
+    lines = [f"From the {n} tasks already listed in this conversation:"]
+    for i, t in enumerate(items[:10], 1):
+        title = t.get("title") or t.get("summary") or t.get("name") or "(untitled)"
+        due = t.get("due") or t.get("dueDate") or ""
+        lines.append(f"{i}. {title}" + (f" — due {due}" if due else ""))
+    if re.search(r"priorit|important|first", low):
+        lines.append(
+            "I don't have richer priority metadata here; order above matches the cached list."
+        )
+    return "\n".join(lines)
+
+
+def select_by_sender(message: str, rs: ActiveResultSet | None) -> list[dict]:
+    """Compatibility wrapper: emails matching a sender hint in ``message``."""
+    matches, _hint = resolve_emails_by_sender(message, rs)
+    return matches
+
+
+def requested_ordinal_out_of_range(message: str, shown: int) -> int | None:
+    """If the user asked for ordinal N beyond ``shown``, return N (1-based)."""
+    if shown <= 0:
+        return None
+    low = (message or "").lower()
+    for word, idx in _ORDINAL_INDEX.items():
+        if re.search(rf"\b{re.escape(word)}\b", low) and idx >= shown:
+            return idx + 1
+    m = re.search(r"\b(?:number\s+|#\s*)?(\d{1,2})(?:st|nd|rd|th)?\b", low)
+    if m:
+        n = int(m.group(1))
+        if n > shown:
+            return n
+    return None
+
+
 def should_block_wrong_source_tool(
     message: str,
     *,
@@ -715,14 +1133,12 @@ def should_block_wrong_source_tool(
     if kind != "analysis":
         return False
     if active_source == "gmail":
-        # Analytical email follow-up must not be answered via calendar/linkedin.
         if _CALENDAR_SOURCE_RE.search(message or "") and _EMAIL_SOURCE_RE.search(message or ""):
-            return False  # explicit both — let normal routing clarify
+            return False
         if re.search(r"\b(calendar|linkedin)\b", message or "", re.I) and not _EMAIL_SOURCE_RE.search(
             message or "",
         ):
             return False
-        # "which ones should I read" with gmail active → block calendar hijack
         return True
     return False
 
@@ -737,15 +1153,19 @@ def try_context_short_circuit(
     """If V2 applies and can answer from active results, return a collect-style
     envelope. Otherwise None (caller continues normal routing).
 
-    Envelope shape matches collect_service terminal replies:
-    ``{matched: False, reply, message, tool_decision?}``.
+    When ``CONTEXT_ROUTING_SHADOW`` is on and V2 execution is off, classify +
+    log decisions without short-circuiting. When both flags are on, V2
+    short-circuits as usual (shadow alone is for legacy-authoritative deploys).
     """
-    if not flag_enabled(config):
+    v2_on = flag_enabled(config)
+    shadow_on = shadow_enabled(config)
+    if not v2_on and not shadow_on:
         return None
 
     email_rs = build_email_result_set(email_context)
     calendar_rs = build_calendar_result_set(calendar_context)
     contacts_rs = build_contacts_result_set(calendar_context)
+    tasks_rs = build_tasks_result_set(calendar_context)
 
     active_source: IntegrationSource | None = None
     if email_context and email_context.get("active_source"):
@@ -756,6 +1176,8 @@ def try_context_short_circuit(
         active_source = "calendar"
     elif contacts_rs:
         active_source = "contacts"
+    elif tasks_rs:
+        active_source = "tasks"
     elif calendar_rs:
         active_source = "calendar"
 
@@ -764,18 +1186,93 @@ def try_context_short_circuit(
         email_rs=email_rs,
         calendar_rs=calendar_rs,
         contacts_rs=contacts_rs,
+        tasks_rs=tasks_rs,
         active_source=active_source,
     )
+
+    sender_hits = select_by_sender(message, email_rs) if email_rs else []
+    if sender_hits and kind in ("new", "retrieval", "selection", "inspection"):
+        kind = "selection"
+        decision = ToolDecision(
+            follow_up_kind="selection",
+            active_source="gmail",
+            result_set_id=email_rs.id if email_rs else None,
+            reason="sender_select_from_active_results",
+            reuse_context=True,
+        )
+
+    would_reuse = bool(
+        kind in ("analysis", "correction", "selection", "refinement", "inspection")
+        and (decision.reuse_context or kind == "refinement")
+    )
+    # Shadow-only (V2 kill-switched): log, never short-circuit.
+    if shadow_on and not v2_on:
+        decision.shadow_mode = True
+        decision.shadow_disagree = would_reuse
+        decision.reason = (decision.reason or "") + "|shadow_only"
+        decision.log()
+        return None
+
+    decision.shadow_mode = False
     decision.log()
+    if not v2_on:
+        return None
+
+    ttl = result_set_ttl_seconds(config)
+
+    if email_rs and _SHOW_MORE_RE.search(message or ""):
+        total_bit = (
+            f" (about {email_rs.total_count} matched overall)"
+            if email_rs.total_count and email_rs.total_count > email_rs.count
+            else ""
+        )
+        if email_rs.page_token:
+            return {
+                "matched": False,
+                "reply": "email_show_more",
+                "message": (
+                    f"I have {email_rs.count} emails loaded{total_bit}. "
+                    "Ask me to search your unread/inbox again to fetch the next page — "
+                    "I will not invent items beyond the current list."
+                ),
+                "page_token": email_rs.page_token,
+                "tool_decision": decision.log(),
+            }
+        return {
+            "matched": False,
+            "reply": "email_show_more",
+            "message": (
+                f"I only have the {email_rs.count} emails already shown in this conversation"
+                f"{total_bit}, and there is no further page token stored. "
+                "Ask for a fresh search if you need more."
+            ),
+            "tool_decision": decision.log(),
+        }
+
+    if kind == "refinement" and email_rs:
+        filtered, text = refine_email_result_set(message, email_rs)
+        decision.reuse_context = True
+        decision.reason = "in_memory_email_refinement"
+        return {
+            "matched": False,
+            "reply": "email_refinement",
+            "message": text,
+            "refined_emails": filtered,
+            "refined_email_context": {
+                "results": filtered,
+                "total_count": len(filtered),
+                "complete": True,
+                "query": email_rs.query,
+            },
+            "tool_decision": decision.log(),
+        }
 
     if kind == "correction":
         target = decision.active_source or detect_explicit_source(message) or "gmail"
         if target == "gmail" and email_rs:
-            # Restore: answer readiness; if also analytical phrasing, analyze.
             if _ANALYSIS_RE.search(message or "") or re.search(
                 r"\b(emails?|mails?|messages?)\b", message or "", re.I,
             ):
-                # Pure correction like "No, I meant the emails" — acknowledge restore.
                 if not _ANALYSIS_RE.search(message or ""):
                     decision.reuse_context = True
                     decision.reason = "correction_restore_gmail"
@@ -788,11 +1285,11 @@ def try_context_short_circuit(
                         ),
                         "tool_decision": decision.log(),
                     }
-                text = analyze_email_result_set(message, email_rs)
+                text_out = analyze_email_result_set(message, email_rs)
                 return {
                     "matched": False,
                     "reply": "email_analysis",
-                    "message": text,
+                    "message": text_out,
                     "tool_decision": decision.log(),
                 }
         if target == "calendar" and calendar_rs:
@@ -809,9 +1306,7 @@ def try_context_short_circuit(
 
     if kind == "analysis":
         source = decision.active_source or active_source
-        # LinkedIn-in-Gmail isolation: never invent a LinkedIn integration path.
         if _LINKEDIN_RE.search(message or "") and source == "gmail":
-            # User said LinkedIn while analyzing email list — refuse wrong source.
             return {
                 "matched": False,
                 "reply": "context_isolation",
@@ -822,29 +1317,37 @@ def try_context_short_circuit(
                 "tool_decision": decision.log(),
             }
         if source == "gmail" and email_rs:
-            text = analyze_email_result_set(message, email_rs)
+            text_out = analyze_email_result_set(message, email_rs)
             decision.selected_tool = None
             decision.reuse_context = True
             return {
                 "matched": False,
                 "reply": "email_analysis",
-                "message": text,
+                "message": text_out,
                 "tool_decision": decision.log(),
             }
         if source == "calendar" and calendar_rs:
-            text = analyze_calendar_result_set(message, calendar_rs)
+            text_out = analyze_calendar_result_set(message, calendar_rs)
             return {
                 "matched": False,
                 "reply": "calendar_analysis",
-                "message": text,
+                "message": text_out,
                 "tool_decision": decision.log(),
             }
         if source == "contacts" and contacts_rs:
-            text = analyze_contacts_result_set(message, contacts_rs)
+            text_out = analyze_contacts_result_set(message, contacts_rs)
             return {
                 "matched": False,
                 "reply": "contacts_analysis",
-                "message": text,
+                "message": text_out,
+                "tool_decision": decision.log(),
+            }
+        if source == "tasks" and tasks_rs:
+            text_out = analyze_tasks_result_set(message, tasks_rs)
+            return {
+                "matched": False,
+                "reply": "tasks_analysis",
+                "message": text_out,
                 "tool_decision": decision.log(),
             }
         return None
@@ -857,26 +1360,80 @@ def try_context_short_circuit(
                 decision.resolved_refs = [
                     str(picked.get("id") or picked.get("resourceName") or ""),
                 ]
-                text = analyze_contacts_result_set(message, contacts_rs)
+                text_out = analyze_contacts_result_set(message, contacts_rs)
                 return {
                     "matched": False,
                     "reply": "contact_selection",
-                    "message": text,
+                    "message": text_out,
                     "selected_contact": picked,
                     "tool_decision": decision.log(),
                 }
-        # Email/calendar selection: let existing resolve_referenced_email /
-        # event_resolution handle inspection fetch — but block literal search.
+        if source == "tasks" and tasks_rs:
+            picked = select_from_result_set(message, tasks_rs)
+            if picked:
+                decision.resolved_refs = [str(picked.get("id") or "")]
+                text_out = analyze_tasks_result_set(message, tasks_rs)
+                return {
+                    "matched": False,
+                    "reply": "task_selection",
+                    "message": text_out,
+                    "selected_task": picked,
+                    "tool_decision": decision.log(),
+                }
         if source == "gmail" and email_rs:
+            oob = requested_ordinal_out_of_range(message, email_rs.count)
+            if oob is not None:
+                more = (
+                    f" (about {email_rs.total_count} matched overall — say show more to page)."
+                    if email_rs.total_count and email_rs.total_count > email_rs.count
+                    else "."
+                )
+                return {
+                    "matched": False,
+                    "reply": "context_clarify",
+                    "message": (
+                        f"I only have {email_rs.count} emails shown right now, "
+                        f"so there is no #{oob} in the displayed list{more}"
+                    ),
+                    "tool_decision": decision.log(),
+                }
+            if sender_hits:
+                if len(sender_hits) > 1:
+                    lines = [
+                        f"I found {len(sender_hits)} matching emails in the current list. "
+                        "Which one did you mean?"
+                    ]
+                    for i, item in enumerate(sender_hits[:5], 1):
+                        lines.append(
+                            f"{i}. {item.get('from') or '?'} — "
+                            f"{item.get('subject') or '(no subject)'}"
+                        )
+                    return {
+                        "matched": False,
+                        "reply": "context_clarify",
+                        "message": "\n".join(lines),
+                        "candidates": sender_hits,
+                        "tool_decision": decision.log(),
+                    }
+                picked = sender_hits[0]
+                decision.resolved_refs = [str(picked.get("message_id") or "")]
+                if re.search(r"\b(open|read|summar)\b", message or "", re.I):
+                    decision.reason = "sender_select_email_defer_inspect"
+                    return None
+                return {
+                    "matched": False,
+                    "reply": "email_selection",
+                    "message": (
+                        f"That's the email from {picked.get('from') or 'unknown'} — "
+                        f"{picked.get('subject') or '(no subject)'}."
+                    ),
+                    "selected_email": picked,
+                    "tool_decision": decision.log(),
+                }
             picked = select_from_result_set(message, email_rs)
             if picked and picked.get("message_id"):
                 decision.resolved_refs = [str(picked["message_id"])]
                 decision.reason = "ordinal_select_email_defer_inspect"
-                # Return a marker envelope? Better: return None and let deep-read
-                # path run — BUT only after we prevent analysis mis-classify.
-                # Selection of "open the second one" is already handled by
-                # email_flow; we only short-circuit when the message is pure
-                # selection without inspection verbs → identify the item.
                 if not _INSPECTION_RE.search(message or "") and not re.search(
                     r"\b(open|read|summar)\b", message or "", re.I,
                 ):
@@ -885,12 +1442,28 @@ def try_context_short_circuit(
                     return {
                         "matched": False,
                         "reply": "email_selection",
-                        "message": f"That's #{(selected_index(message, email_rs.count) or 0) + 1} "
-                                   f"in the list: {frm} — {subj}.",
+                        "message": (
+                            f"That's #{(selected_index(message, email_rs.count) or 0) + 1} "
+                            f"in the list: {frm} — {subj}."
+                        ),
                         "selected_email": picked,
                         "tool_decision": decision.log(),
                     }
         return None
+
+    if kind == "action" and email_rs and not allow_mutation_on_result_set(
+        email_rs.created_at, ttl_seconds=ttl,
+    ):
+        return {
+            "matched": False,
+            "reply": "context_stale",
+            "message": (
+                "That email list may be out of date for a destructive action. "
+                "Please confirm which emails (or ask me to refresh the list) "
+                "before I change anything."
+            ),
+            "tool_decision": decision.log(),
+        }
 
     return None
 

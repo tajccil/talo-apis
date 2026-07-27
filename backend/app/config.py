@@ -196,6 +196,14 @@ class Config:
     # set CONTEXT_AWARE_TOOL_ROUTING_V2=false. Default on; disable if a deploy
     # needs instant rollback without a code revert.
     CONTEXT_AWARE_TOOL_ROUTING_V2 = _bool("CONTEXT_AWARE_TOOL_ROUTING_V2", True)
+    # Shadow mode: classify + log V2 decisions without short-circuiting (legacy
+    # router still executes). Useful for taj-dev disagreement review. Default off.
+    CONTEXT_ROUTING_SHADOW = _bool("CONTEXT_ROUTING_SHADOW", False)
+    # Age after which recent_result_sets entries are evicted (seconds). Analysis
+    # may still reuse a slightly stale active set; destructive actions must not.
+    CONTEXT_RESULT_SET_TTL_SECONDS = int(
+        os.getenv("CONTEXT_RESULT_SET_TTL_SECONDS", str(2 * 60 * 60)),
+    )
     # A bare acknowledgment ("no", "ok", "never mind") with nothing pending gets
     # this closing line straight away, instead of running the free-form,
     # LLM-backed context_reply path for it (see smalltalk.py / collect_service.py).
@@ -396,6 +404,8 @@ class TestConfig(Config):
     # V2 context routing is deterministic (no LLM); keep on in tests so the
     # regression matrix exercises the short-circuits by default.
     CONTEXT_AWARE_TOOL_ROUTING_V2 = True
+    CONTEXT_ROUTING_SHADOW = False
+    CONTEXT_RESULT_SET_TTL_SECONDS = 2 * 60 * 60
     # Never hit the live HIBP API from the test suite.
     PASSWORD_BREACH_CHECK_ENABLED = False
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
