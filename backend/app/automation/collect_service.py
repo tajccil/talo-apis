@@ -2525,8 +2525,9 @@ def _email_read_answer(user, config, message, now, conversation_id, referenced, 
     if result is None:
         return None
     messages = result.get("messages") or []
-    # Inbox-unread broad listings always need the exact badge count (listing
-    # page caps at max_results; resultSizeEstimate is approximate/inflated).
+    # Inbox-unread broad listings always need the exact badge count
+    # (threadsUnread — conversations, matching Gmail UI; listing page caps
+    # at max_results; resultSizeEstimate is approximate/inflated).
     total = (email_flow.count(user, query)
              if gmail_query.is_inbox_unread_query(query) else None)
     if not messages:

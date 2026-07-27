@@ -122,10 +122,11 @@ class GmailConnector(GoogleConnector):
     def read_count_messages(self, params: dict) -> dict:
         """Count messages matching ``query``.
 
-        Inbox-unread queries use ``users.labels.get(INBOX).messagesUnread`` —
-        the exact count Gmail shows on the inbox badge. Other queries use
-        ``resultSizeEstimate`` from ``users.messages.list`` (approximate but
-        fine for filtered searches).
+        Inbox-unread queries use ``users.labels.get(INBOX).threadsUnread`` —
+        unread *conversations*, which is what Gmail's inbox badge shows.
+        ``messagesUnread`` is often higher (multiple unread msgs in one
+        thread). Other queries use ``resultSizeEstimate`` from
+        ``users.messages.list`` (approximate but fine for filtered searches).
 
         Listing calls cap at ``max_results`` (10 by default, 25 at most), so
         never count via ``len()`` of a listing page.
@@ -135,7 +136,7 @@ class GmailConnector(GoogleConnector):
         if gmail_query.is_inbox_unread_query(query):
             label = svc.users().labels().get(userId="me", id="INBOX").execute()
             return {"query": gmail_query.inbox_unread_query(),
-                    "count": label.get("messagesUnread", 0)}
+                    "count": label.get("threadsUnread", 0)}
         resp = svc.users().messages().list(userId="me", q=query, maxResults=1).execute()
         return {"query": query, "count": resp.get("resultSizeEstimate", 0)}
 

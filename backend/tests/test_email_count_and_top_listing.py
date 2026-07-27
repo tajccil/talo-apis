@@ -120,8 +120,8 @@ def test_gmail_connector_count_uses_result_size_estimate_not_len(app, make_user,
 
 
 def test_gmail_connector_inbox_unread_count_uses_label_not_estimate(app, make_user, connect_account):
-    """Inbox-unread uses labels.messagesUnread — exact badge count, not the
-    inflated resultSizeEstimate Gmail often returns for is:unread."""
+    """Inbox-unread uses labels.threadsUnread — Gmail inbox badge (conversations),
+    not messagesUnread (can be higher) or inflated resultSizeEstimate."""
     user = make_user()
     connect_account(user, scope_registry.scopes_for("gmail"))
 
@@ -143,7 +143,9 @@ def test_gmail_connector_inbox_unread_count_uses_label_not_estimate(app, make_us
 
             class _Exec:
                 def execute(self_inner):
-                    return {"messagesUnread": 110}
+                    # messagesUnread > threadsUnread when threads have
+                    # multiple unread messages — badge uses threadsUnread.
+                    return {"messagesUnread": 152, "threadsUnread": 110}
             return _Exec()
 
     class FakeUsers:

@@ -115,7 +115,7 @@ def test_broad_unread_compiles_to_inbox_unread():
 def test_collect_answers_unread_with_exact_label_count(
     app, make_user, connect_account, monkeypatch,
 ):
-    """Summary uses the exact inbox badge count (110), not an inflated estimate (201)."""
+    """Summary uses inbox threadsUnread badge count (110), not messagesUnread/estimate."""
     user = make_user()
     connect_account(user, scope_registry.scopes_for("gmail"))
     conv = Conversation(user_id=str(user.id)).save()
