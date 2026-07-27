@@ -106,7 +106,13 @@ _TIME_CUE_RE = re.compile(
 # so no dedicated connector method is needed per folder -- see gmail_connector.py.
 _FOLDER_OPERATORS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bstarred\b", re.I), "is:starred"),
-    (re.compile(r"\bimportant\b", re.I), "is:important"),
+    # "important email(s)" / "emails marked important" — never conversational
+    # opinion filler ("sound important", "are important or require a reply").
+    (re.compile(
+        r"\bimportant\s+(?:e-?mails?|mails?|messages?)\b"
+        r"|\b(?:e-?mails?|mails?|messages?)\s+(?:that\s+are\s+|marked\s+)?important\b",
+        re.I,
+    ), "is:important"),
     (re.compile(r"\b(spam|junk)\b", re.I), "in:spam"),
     (re.compile(r"\b(trash|deleted|bin)\b", re.I), "in:trash"),
     # Only the SENT FOLDER ("sent email", "my sent", "emails I sent", "in sent"),

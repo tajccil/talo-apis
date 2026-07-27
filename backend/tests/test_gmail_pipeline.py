@@ -82,6 +82,58 @@ def test_followup_resolves_to_the_right_message(message, expected):
     assert r and r["message_id"] == expected, (message, r)
 
 
+def _unread_list_ctx():
+    """Unread-summary style memory: filler subjects that must not steal a
+    sender-named follow-up ("work", "important") away from the real from: hit."""
+    return {"results": [
+        {"message_id": "m_work", "subject": "Team work sync", "from": "billing@acme.com"},
+        {"message_id": "m_rizwan", "subject": "TALO documents for review",
+         "from": "Sheik Rizwan <rizwan@example.com>"},
+        {"message_id": "m_alice", "subject": "Weekly standup notes", "from": "alice@acme.com"},
+    ]}
+
+
+@pytest.mark.parametrize("message", [
+    # Phone regression: conversational "sound important" must not compile into
+    # is:important and abort memory for an empty "recent from X" search.
+    "Those three work emails sound important. Could you open the one from "
+    "Sheik Rizwan and give me a quick summary?",
+    "open the one from Sheik Rizwan",
+    "open the one from Sheik Rizwan and give me a quick summary",
+    "summarize the email from Rizwan",
+    "summarise the email from Sheik Rizwan",
+    "the Rizwan one",
+    "the Sheik Rizwan one",
+])
+def test_open_summarize_from_sender_prefers_remembered_unread(message):
+    r = email_flow.resolve_referenced_email(message, _unread_list_ctx())
+    assert r and r["message_id"] == "m_rizwan", (message, r)
+
+
+def test_partial_sender_name_is_case_insensitive():
+    ctx = _unread_list_ctx()
+    for phrase in ("open the one from rizwan", "the RIZWAN one", "summarize the email from sheik"):
+        r = email_flow.resolve_referenced_email(phrase, ctx)
+        assert r and r["message_id"] == "m_rizwan", phrase
+
+
+def test_ambiguous_same_sender_picks_newest_remembered():
+    ctx = {"results": [
+        {"message_id": "newer", "subject": "A", "from": "Sheik Rizwan <r@x.com>"},
+        {"message_id": "older", "subject": "B", "from": "Sheik Rizwan <r@x.com>"},
+    ]}
+    r = email_flow.resolve_referenced_email("open the one from Rizwan", ctx)
+    assert r and r["message_id"] == "newer"
+
+
+def test_sound_important_is_not_a_new_search_filter():
+    """Opinion filler must not trip _carries_new_search_filter via is:important."""
+    msg = ("Those three work emails sound important. Could you open the one "
+           "from Sheik Rizwan and give me a quick summary?")
+    assert "is:important" not in gq.build_gmail_query(msg, now=NOW)
+    assert email_flow._carries_new_search_filter(msg) is False
+
+
 @pytest.mark.parametrize("message", [
     "read my calendar", "open the meeting", "what's the weather today",
     "create an event tomorrow", "the netflix email",  # netflix isn't in the list
@@ -222,3 +274,54 @@ def test_followup_after_search_does_not_fall_into_calendar_or_smalltalk(
     for followup in ("summarize it", "what does it say"):
         r = _collect(client, headers, followup, cid)
         assert r.get("reply") == "email_reply", (followup, r)
+
+
+def test_unread_list_then_open_from_sender_deep_reads_remembered_id(
+    client, app, make_user, auth_headers, connect_account, monkeypatch,
+):
+    """Unread listing remembers rows; 'open the one from Rizwan' deep-reads that
+    message_id — never an empty recent-from-sender search / no_match_message."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    monkeypatch.setitem(app.config, "KNOWLEDGE_SYNC_ENABLED", False)
+    monkeypatch.setitem(app.config, "LLM_ASSIST_ENABLED", True)
+    monkeypatch.setitem(app.config, "GEMINI_API_KEY", "test-key")
+    headers = auth_headers(user)
+    conv = Conversation(user_id=str(user.id)).save()
+    cid = str(conv.id)
+
+    collect_service._remember_email_context(cid, [
+        {"message_id": "m_work", "thread_id": "t0", "subject": "Team work sync",
+         "from": "billing@acme.com", "date": "Mon"},
+        {"message_id": "m_rizwan", "thread_id": "t1", "subject": "TALO documents",
+         "from": "Sheik Rizwan <rizwan@example.com>", "date": "Mon"},
+    ])
+
+    read_ids: list[str] = []
+
+    def fake_execute(self, action, params):
+        if action == "search_messages":
+            # A wrong fallthrough would search and (with empty results) claim
+            # "matching senders… none have any recent emails".
+            return {"query": params.get("query"), "count": 0, "messages": []}
+        assert action == "read_message"
+        read_ids.append(params["message_id"])
+        return {
+            "id": params["message_id"], "from": "Sheik Rizwan <rizwan@example.com>",
+            "subject": "TALO documents", "date": "Mon",
+            "body": "Please review the TALO docs by Friday.", "attachments": [],
+        }
+
+    monkeypatch.setattr(GmailConnector, "execute_read_action", fake_execute)
+    _fake_gemini(monkeypatch, "Sheik asks you to review the TALO docs by Friday.")
+
+    followup = (
+        "Those three work emails sound important. Could you open the one from "
+        "Sheik Rizwan and give me a quick summary?"
+    )
+    r = _collect(client, headers, followup, cid)
+    assert r.get("reply") == "email_reply", r
+    assert "recent emails" not in (r.get("message") or "").lower()
+    assert "matching senders" not in (r.get("message") or "").lower()
+    assert read_ids == ["m_rizwan"]
+    assert "TALO" in r["message"] or "Friday" in r["message"]

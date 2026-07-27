@@ -154,6 +154,67 @@ def _selected_index(low: str, count: int) -> int | None:
     return None
 
 
+# "Open/summarize THE ONE FROM X" / "the email from X" / "the Rizwan one" —
+# a reference to a single already-listed message, not a fresh batch search
+# ("emails from X", "unread from X", "check emails from X").
+_LISTED_SENDER_REF_RE = re.compile(
+    r"\b(?:the|that|this)\s+one\s+from\b"
+    r"|\b(?:the|that|this)\s+(?:e-?mail|mail|message)\s+from\b"
+    r"|\bthe\s+[a-z][a-z0-9.'\-]*(?:\s+[a-z][a-z0-9.'\-]*){0,3}\s+one\b",
+    re.I,
+)
+_THE_NAME_ONE_RE = re.compile(
+    r"\bthe\s+([a-z][a-z0-9.'\-]*(?:\s+[a-z][a-z0-9.'\-]*){0,3})\s+one\b",
+    re.I,
+)
+
+
+def _is_listed_item_sender_ref(message: str) -> bool:
+    """True when the user is pointing at one remembered row by sender name."""
+    return bool(_LISTED_SENDER_REF_RE.search(message or ""))
+
+
+def _remembered_sender_hint(message: str) -> str | None:
+    """Sender name the follow-up points at ("from Sheik Rizwan", "the Rizwan one")."""
+    from app.automation import gmail_query  # local: avoid import-order cycle
+
+    hint = gmail_query.extract_sender_hint(message or "")
+    if hint:
+        return hint
+    m = _THE_NAME_ONE_RE.search(message or "")
+    if not m:
+        return None
+    name = m.group(1).strip().lower()
+    # Ordinals / stopwords are never a person ("the first one", "the latest one").
+    if name in _REFERENCE_STOPWORDS or name in _ORDINAL_INDEX:
+        return None
+    if any(w in _ORDINAL_INDEX or w in _REFERENCE_STOPWORDS for w in name.split()):
+        return None
+    return name
+
+
+def _match_remembered_by_sender(hint: str, results: list[dict]) -> dict | None:
+    """Newest remembered result whose ``from`` matches ``hint`` (case-insensitive,
+    partial OK — "Rizwan" hits "Sheik Rizwan <…>"). Multiple hits → newest of the
+    remembered set (results are newest-first)."""
+    hint_low = (hint or "").lower().strip()
+    if not hint_low:
+        return None
+    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", hint_low)]
+    for r in results:
+        hay = (r.get("from") or "").lower()
+        if not hay:
+            continue
+        if hint_low in hay:
+            return r
+        if tokens and all(t in hay for t in tokens):
+            return r
+        # Single-token / surname partial: any hint token of length ≥3 in from.
+        if any(len(t) >= 3 and t in hay for t in tokens):
+            return r
+    return None
+
+
 def _semantic_match(low: str, results: list[dict]) -> dict | None | bool:
     """Match a follow-up's distinguishing words ("the Gemini email", "the one from
     Taj", "the invoice") against the remembered results' subject/sender.
@@ -161,8 +222,25 @@ def _semantic_match(low: str, results: list[dict]) -> dict | None | bool:
     Returns the matching result; ``False`` when the message DID carry a
     distinguishing term but nothing matched (the reference is to something not in
     this list — the caller should NOT silently fall back to the newest); or
-    ``None`` when there is no distinguishing term (a bare "it"/"that email")."""
+    ``None`` when there is no distinguishing term (a bare "it"/"that email").
+
+    When the follow-up names a sender via "from …", prefer ``from`` matches so
+    conversational filler ("work", "important") in the same utterance cannot
+    steal the hit onto an unrelated subject.
+    """
+    hint = _remembered_sender_hint(low)
+    if hint:
+        hit = _match_remembered_by_sender(hint, results)
+        if hit:
+            return hit
     terms = [w for w in re.findall(r"[a-z0-9]{3,}", low) if w not in _REFERENCE_STOPWORDS]
+    if hint:
+        # Don't let leftover filler terms from a "from X" phrase force a False
+        # (no-match) after the sender itself missed — fall through to bare ref.
+        hint_tokens = set(re.findall(r"[a-z0-9]{2,}", hint.lower()))
+        terms = [t for t in terms if t not in hint_tokens]
+        if not terms:
+            return None
     if not terms:
         return None
     for r in results:
@@ -253,6 +331,16 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     # collapsed to re-reading just the newest remembered message.
     if is_recent_listing(message):
         return None
+    # "Open the one from Sheik Rizwan" / "the Rizwan one" after an unread/list
+    # turn: resolve against remembered rows FIRST. Conversational filler in the
+    # same utterance ("sound important") must not compile into is:important and
+    # abort memory in favour of an empty "recent from X" search. A named sender
+    # that isn't in the remembered set must NOT fall through to "newest" — leave
+    # the turn for a fresh search instead.
+    if _is_listed_item_sender_ref(message):
+        hint = _remembered_sender_hint(message)
+        if hint:
+            return _match_remembered_by_sender(hint, results)  # may be None
     has_reference = any(hint in low for hint in _REFERENCE_HINTS)
     # Also treat a bare mail-noun reference as a follow-up: "the invoice email",
     # "the one from Taj", "what does the Gemini email say". A distinguishing term
@@ -262,6 +350,7 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
         re.search(r"\b(e-?mails?|mails?|messages?|thread)\b", low)
         or re.search(r"\b(the|that|this|first|second|third|fourth|fifth|"
                      r"last|latest|newest|oldest|next)\s+one\b", low)
+        or _is_listed_item_sender_ref(message)
     )
     if not has_reference and not wants_deep_read(message) and not mail_ref:
         return None
