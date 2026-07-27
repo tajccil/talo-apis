@@ -326,6 +326,11 @@ _RULES = [
     (("where", "am", "i"), "maps_reverse_geocode"),
     (("my", "location"), "maps_reverse_geocode"),
     (("current", "location"), "maps_reverse_geocode"),
+    # Explicit coordinates → reverse geocode ("What address is at latitude
+    # 12.97 and longitude 77.59?"). Must beat place-search "near"/"around".
+    (("latitude", "longitude"), "maps_reverse_geocode"),
+    (("address", "latitude"), "maps_reverse_geocode"),
+    (("address", "longitude"), "maps_reverse_geocode"),
 ]
 
 
@@ -389,6 +394,21 @@ def _extract_params(tool: str, text: str) -> dict:
         if m:
             params["origin"] = m.group(1).strip()
             params["destination"] = m.group(2).strip()
+    elif tool == "maps_reverse_geocode":
+        # Prefer named latitude/longitude; fall back to a bare "lat,lng" pair.
+        m = re.search(
+            r"(?:latitude|lat)\s*[:=]?\s*(-?\d+(?:\.\d+)?)"
+            r"[^\d\-]+"
+            r"(?:longitude|long|lng|lon)\s*[:=]?\s*(-?\d+(?:\.\d+)?)",
+            text, re.I,
+        )
+        if not m:
+            m = re.search(
+                r"(-?\d{1,2}\.\d{2,})\s*[,/\s]\s*(-?\d{1,3}\.\d{2,})",
+                text,
+            )
+        if m:
+            params["location"] = f"{m.group(1)},{m.group(2)}"
     elif tool == "travel_plan_trip":
         # Pull the destination out of "take me to X" / "I'm going to X" /
         # "leave for X" / "how long to X". Origin defaults to the user's live
@@ -398,11 +418,36 @@ def _extract_params(tool: str, text: str) -> dict:
         if dest:
             params["destination"] = dest
     elif tool in ("weather_current", "weather_forecast"):
-        m = re.search(r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)", text, re.I)
-        if m:
-            loc = _clean_location(m.group(1))
-            if loc:
-                params["location"] = loc
+        # Prefer "Bengaluru weather …" (city before the noun) over "weather for
+        # mid-morning" which wrongly captures a time phrase as the place.
+        loc = None
+        before = re.search(
+            r"\b([A-Za-z][A-Za-z .'-]{1,40}?)\s+(?:weather|forecast|temperature)\b",
+            text, re.I,
+        )
+        if before:
+            cand = _clean_location(before.group(1))
+            if cand:
+                cand = re.sub(
+                    r"^(?:give\s+me\s+)?(?:the\s+)?", "", cand, flags=re.I
+                ).strip() or None
+            # Reject interrogative/filler captures from "what's the weather in X".
+            if cand and re.match(
+                r"^(?:what|whats|how's|hows|tell|show|give|me|a|an|is|for)\b",
+                cand, re.I,
+            ):
+                cand = None
+            if cand and not location.is_here_token(cand):
+                loc = cand
+        if not loc:
+            m = re.search(
+                r"(?:weather|forecast|temperature)\b.*?\b(?:in|at|for)\s+(.+)",
+                text, re.I,
+            )
+            if m:
+                loc = _clean_location(m.group(1))
+        if loc:
+            params["location"] = loc
     elif tool == "tasks_create_task":
         # "add a task buy groceries due friday" -> title "Buy groceries".
         m = re.search(r"\b(?:task|todo|to-do)\b[:\s]+(.+)$", text, re.I)

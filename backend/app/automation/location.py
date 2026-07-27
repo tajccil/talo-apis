@@ -39,9 +39,29 @@ def message_implies_here(message: str) -> bool:
 # catches a bare relative-time phrase with nothing else worth keeping, e.g. a
 # hallucinated "location" of "tomorrow in the same time" -> "" (rejected below).
 _TRAILING_TIME_RE = re.compile(
-    r"\s*\b(?:right now|now|today|tonight|tomorrow|currently|at the moment|"
+    r"\s*\b(?:right now|now|today|tonight|tomorrow|yesterday|currently|at the moment|"
     r"the same time|same time|this (?:week|weekend|morning|afternoon|evening)|"
-    r"for (?:today|tomorrow|tonight|the week|this week))\b.*$",
+    r"next (?:week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"mid-?morning|mid-?afternoon|late\s+morning|early\s+(?:morning|afternoon|evening)|"
+    r"in the middle of (?:next )?week|last working day|"
+    r"(?:this|next|last)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"for (?:today|tomorrow|tonight|the week|this week)|"
+    r"at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+    r"\d{1,2}(?::\d{2})?\s*(?:am|pm))\b.*$",
+    re.I,
+)
+
+# Whole-value time / nonsense phrases that must never become a geocode query
+# (INC-282 "mid-morning", WTH-005 "an empty location").
+_NON_PLACE_RE = re.compile(
+    r"^(?:an?\s+)?(?:empty\s+)?location$|"
+    r"^(?:mid-?morning|mid-?afternoon|morning|afternoon|evening|night|noon|midnight|"
+    r"today|tonight|tomorrow|yesterday|"
+    r"this\s+(?:week|weekend|morning|afternoon|evening)|"
+    r"next\s+(?:week|month)|"
+    r"in the middle of (?:next )?week|"
+    r"last working day(?:\s+of\s+this\s+month)?|"
+    r"\d{1,2}(?::\d{2})?\s*(?:am|pm))$",
     re.I,
 )
 
@@ -60,7 +80,9 @@ def clean_place_text(raw: str) -> str | None:
         return raw
     t = raw.strip(" ?.!,")
     t = _TRAILING_TIME_RE.sub("", t).strip(" ?.!,")
-    return t or None
+    if not t or _NON_PLACE_RE.match(t):
+        return None
+    return t
 
 
 def normalize_user_location(raw) -> dict | None:

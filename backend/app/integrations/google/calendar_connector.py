@@ -210,6 +210,21 @@ def _merge_recurrence(base: dict, change: dict) -> dict:
     return merged
 
 
+def _ensure_rfc3339(value) -> str:
+    """Google freebusy requires an offset or Z; naive ISO becomes UTC."""
+    from datetime import timezone
+    text = str(value or "").strip()
+    if not text:
+        return text
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return text
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 def _event_start_dt(event: dict | None):
     """A Google event's start as an aware ``datetime`` (``dateTime`` or all-day
     ``date``), or ``None``. Kept tolerant — a parse failure is treated as "no
@@ -443,6 +458,9 @@ class CalendarConnector(GoogleConnector):
         time_max = params.get("time_max")
         if not (time_min and time_max):
             raise IntegrationError("'time_min' and 'time_max' are required.")
+        # Freebusy rejects naive ISO (no offset/Z). Normalize when callers forget.
+        time_min = _ensure_rfc3339(time_min)
+        time_max = _ensure_rfc3339(time_max)
         ids = params.get("calendar_ids") or ["primary"]
         resp = self._service().freebusy().query(body={
             "timeMin": time_min, "timeMax": time_max, "items": [{"id": i} for i in ids],

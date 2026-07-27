@@ -24,7 +24,9 @@ CALENDAR_NOUN_CUES = (
 CANCEL_WORDS = ("cancel", "delete", "remove", "drop")
 UPDATE_WORDS = ("reschedule", "move", "rename", "change", "update", "shift", "postpone")
 FREE_WORDS = ("free", "availability", "available", "busy")
-CREATE_WORDS = ("create", "add", "book", "schedule", "set", "new", "arrange")
+# "put … on my calendar" is a create (INC-003); without "put", "on my calendar"
+# alone is wrongly classified as a list-events read.
+CREATE_WORDS = ("create", "add", "book", "schedule", "set", "new", "arrange", "put")
 LIST_WORDS = ("agenda", "upcoming", "schedule", "what do i have", "what's on", "whats on", "show me", "list")
 
 _THAT_ONE = re.compile(

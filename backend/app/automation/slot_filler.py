@@ -899,6 +899,33 @@ _ALL_DAY_OCCASION_RE = re.compile(r"\b(birthday|anniversary)\b", re.I)
 
 # --- the calendar / meet extractor ----------------------------------------
 
+_PEOPLE_MEETING_CUE = re.compile(
+    r"\b(?:schedule|book|set\s+up|arrange|add|create|put)\s+(?:a\s+|an\s+|the\s+)?"
+    r"(sync|catch[- ]?up|1:1|one[- ]on[- ]one|one-on-one)\b",
+    re.I,
+)
+_PEOPLE_TITLE = {
+    "sync": "Sync",
+    "catch-up": "Catch-up",
+    "catch up": "Catch-up",
+    "1:1": "1:1",
+    "one on one": "1:1",
+    "one-on-one": "1:1",
+}
+
+
+def _people_meeting_cue(message: str) -> str | None:
+    """Default title when the utterance schedules a bare people meeting (INC-001).
+
+    Requires a create verb + the cue as the activity noun so "Project Sync" /
+    "Daily Sync notes" do not force an attendees ask.
+    """
+    m = _PEOPLE_MEETING_CUE.search(message or "")
+    if not m:
+        return None
+    return _PEOPLE_TITLE.get(m.group(1).lower(), m.group(1).title())
+
+
 def extract_calendar(message: str, collected: dict, asked: list[str], now: datetime | None) -> dict:
     """Pull title/date/start/end/duration/attendees/location from one message."""
     asked = asked or []
@@ -916,6 +943,16 @@ def extract_calendar(message: str, collected: dict, asked: list[str], now: datet
         activity = derive_activity_title(message)
         if activity:
             out["title"] = activity
+
+    # People-meeting cues ("schedule a sync") — even when activity title is
+    # filtered as boilerplate, mark the create so clarify asks who first
+    # (INC-001) and seed a short default title.
+    if not collected.get("attendees") and not collected.get("attendees_skipped"):
+        people = _people_meeting_cue(message)
+        if people:
+            out["_people_meeting"] = True
+            if not out.get("title") and not collected.get("title") and not asking_title:
+                out["title"] = people
 
     # Date.
     iso_date = resolve_date(message, now)

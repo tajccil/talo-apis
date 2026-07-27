@@ -124,9 +124,10 @@ def test_delete_single_live_match_completes(client, make_user, auth_headers, con
     r = _collect(client, headers, "delete swimming")
     assert r["intent"] == "cancel_calendar_event"
     assert r["complete"] is True
-    # Connected write executes (backend-owned) and returns a structured success.
-    assert r["executed"] is True
-    assert r["success"]["event_id"] == "e1"
+    # Connected write returns HITL confirm preview (not auto-executed).
+    assert r.get("requires_confirmation") is True
+    assert r.get("executed") is not True
+    assert r["payload"]["event_id"] == "e1"
 
 
 def test_delete_no_match_does_not_invent_an_event(client, make_user, auth_headers, connect_account, monkeypatch):

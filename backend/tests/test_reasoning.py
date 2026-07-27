@@ -126,6 +126,17 @@ def test_classify_turn_new_request_show_emails():
     assert d["decision"] == r.NEW_REQUEST
 
 
+def test_classify_turn_new_request_maps_address_while_pending():
+    d = r.classify_turn(
+        {},
+        "What address is at latitude 12.9716 and longitude 77.5946?",
+        mid_collection=True,
+        pending_prompt="attendee_confirm",
+        intent="create_calendar_event",
+    )
+    assert d["decision"] == r.NEW_REQUEST
+
+
 def test_classify_turn_modify_active_correction():
     d = r.classify_turn({}, "no, 3 PM", mid_collection=True, intent="create_calendar_event",
                         asked=["startTime"])

@@ -295,13 +295,22 @@ _PRODUCTIVITY_CUE = re.compile(
     r"contact|schedule|travel|directions?|weather|maps?)\b",
     re.I,
 )
-# Fresh tool-shaped asks mid-collection ("Show today's emails") — not a slot fill.
+# Fresh tool-shaped asks mid-collection ("Show today's emails", "What address
+# is at latitude…", "directions to X") — not a slot fill / confirm answer.
+# Must cover Maps/Weather/Travel as well as mail/calendar, else a pending
+# attendee/conflict micro-prompt swallows an unrelated new task (QA MAP-001).
 _FRESH_TOOL_REQUEST_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
     r"(?:show|list|search|find|check|open|read|get)\b.{0,60}\b"
-    r"(?:e-?mails?|mails?|inbox|calendar|tasks?|contacts?)\b|"
+    r"(?:e-?mails?|mails?|inbox|calendar|tasks?|contacts?|directions?|"
+    r"weather|maps?|address|route)\b|"
     r"(?:create|add|schedule|book|cancel|delete|edit|update)\b.{0,40}\b"
-    r"(?:event|meeting|task|contact|appointment)\b"
+    r"(?:event|meeting|task|contact|appointment)\b|"
+    r"what(?:'s|\s+is|\s+are)\b.{0,100}\b"
+    r"(?:weather|temperature|forecast|directions?)\b|"
+    r"what\b.{0,80}\baddress\b|"
+    r"(?:directions?|route)\b.{0,60}\b(?:to|from|for|between)\b|"
+    r".{0,160}\b(?:latitude|longitude)\b"
     r")",
     re.I,
 )

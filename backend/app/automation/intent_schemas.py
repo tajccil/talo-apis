@@ -134,23 +134,52 @@ class _CalendarSchema(IntentSchema):
     is not a meeting), then offers one optional round per extra person: the
     round closes as soon as a reply carries no new address — "no", "that's all",
     or anything else without an @ in it. ``attendees_done`` records that close.
+
+    Sync / catch-up / 1:1 style calendar creates (title cue) also ask **who**
+    before when — incomplete-suite INC-001 expects "Schedule a sync" to clarify
+    attendees first, not day/duration.
     """
+
+    # Titles that imply a people meeting even on plain calendar_create_event.
+    # Deliberately excludes "standup" (often solo / team block with no invitees).
+    # Matching is via collected["_people_meeting"] from the extractor — not a
+    # substring of an arbitrary title ("Project Sync" must not force attendees).
+    _PEOPLE_TITLE_RE = re.compile(
+        r"^(sync|catch[- ]?up|1:1|one[- ]on[- ]one|one-on-one)$", re.I,
+    )
 
     def _wants_attendees(self) -> bool:
         return self.intent == "create_meeting"
 
-    def _needs_first_attendee(self, collected: dict) -> bool:
+    def _people_meeting_pending(self, collected: dict) -> bool:
+        """True when we still need a first invitee for a people-shaped create."""
         if collected.get("attendees_skipped"):
             return False
-        return self._wants_attendees() and _is_blank(collected.get("attendees"))
+        if not _is_blank(collected.get("attendees")):
+            return False
+        if self._wants_attendees():
+            return True
+        if collected.get("_people_meeting"):
+            return True
+        title = (collected.get("title") or "").strip()
+        return bool(title and self._PEOPLE_TITLE_RE.match(title))
+
+    def _needs_first_attendee(self, collected: dict) -> bool:
+        return self._people_meeting_pending(collected)
 
     def _needs_more_attendees(self, collected: dict) -> bool:
         if collected.get("attendees_skipped"):
             return False
-        return (
+        # Extra-attendee round only for Meet (or after the first invitee exists).
+        if not (
             self._wants_attendees()
-            and not _is_blank(collected.get("attendees"))
+            or not _is_blank(collected.get("attendees"))
+        ):
+            return False
+        return (
+            not _is_blank(collected.get("attendees"))
             and not collected.get("attendees_done")
+            and self._wants_attendees()
         )
 
     def questions_for(self, collected: dict) -> list[dict]:
@@ -159,6 +188,19 @@ class _CalendarSchema(IntentSchema):
         has_date = not _is_blank(collected.get("startDate"))
         has_time = not _is_blank(collected.get("startTime"))
         all_day = bool(collected.get("allDay"))
+
+        # People-first only for sync-style calendar creates (INC-001). Meet still
+        # collects title/when first, then the invitee round (confirmation tests).
+        if (
+            self.intent == "create_calendar_event"
+            and self._needs_first_attendee(collected)
+        ):
+            return [{
+                "field": "attendees", "fields": ["attendees"],
+                "question": "Who should attend?",
+                "input_type": "email_list", "placeholder": "name@example.com",
+                "suggestions": [],
+            }]
 
         if _is_blank(collected.get("title")):
             qs.append({
@@ -203,8 +245,9 @@ class _CalendarSchema(IntentSchema):
                     "input_type": "text", "placeholder": "5 pm, or 1 hour", "suggestions": [],
                 })
 
-        # Attendees are required only for a Meet meeting.
-        if self._needs_first_attendee(collected):
+        # Attendees are required for Meet; sync-style calendar creates also need
+        # a first invitee (asked up-front above). Extra "anyone else?" only for Meet.
+        if self._needs_first_attendee(collected) and self.intent != "create_calendar_event":
             qs.append({
                 "field": "attendees", "fields": ["attendees"],
                 "question": "Who would you like to invite? Pop in at least one email address.",
@@ -791,11 +834,16 @@ class _FreeTimeSchema(IntentSchema):
         y, mo, d = (int(x) for x in iso.split("-"))
         tz = now.tzinfo or _timezone.utc
         start_hm = collected.get("startTime") or "09:00"
-        start_dt = _combine(iso, start_hm) or datetime(y, mo, d, 9, 0, tzinfo=tz)
+        start_dt = _combine(iso, start_hm) or datetime(y, mo, d, 9, 0)
+        # Google freebusy requires RFC3339 with an offset; naive ISO → HTTP 400.
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=tz)
         end_dt = start_dt + timedelta(hours=1)
         if collected.get("endTime"):
             end_date = slot_filler.resolve_date(collected.get("endDate") or iso, now) or iso
             end_dt = _combine(end_date, collected["endTime"]) or end_dt
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=tz)
         elif collected.get("duration"):
             minutes = collected["duration"]
             if isinstance(minutes, str):

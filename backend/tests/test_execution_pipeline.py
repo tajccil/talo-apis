@@ -1,6 +1,5 @@
-"""Backend-owned execution pipeline: once required params exist (and the provider
-is connected), the backend executes the write against the live service, persists
-it, and returns a structured success — no second client /approve call.
+"""HITL write pipeline: collect returns a confirm preview; /approve (simulated
+via ``_execute_write_now``) persists against the live service.
 
 Uses a stateful in-memory fake of ``CalendarConnector._service`` so create → read
 and create → delete/update round-trip against one store, mirroring real Google
@@ -10,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.automation import collect_service
+from app.automation import collect_service, intent_schemas
 from app.models import ConnectedAccount, User
 from app.models.person import Person
 from app.integrations.core import crypto
@@ -124,7 +123,22 @@ def _new_conversation(user):
     return str(Conversation(user_id=str(user.id)).save().id)
 
 
-# --- 1: create with a confirmed attendee executes + structured success -----
+def _approve(user, collect_result: dict) -> dict:
+    """Simulate client /approve after a HITL confirm preview from collect."""
+    assert collect_result.get("requires_confirmation") is True, collect_result
+    assert collect_result.get("payload"), collect_result
+    assert collect_result.get("executed") is not True
+    schema = intent_schemas.for_intent(collect_result["intent"])
+    assert schema is not None
+    collected = collect_result.get("collected") or {}
+    ctx = ((collect_result.get("state") or {}).get("calendar_context")) or {}
+    out = collect_service._execute_write_now(
+        user, schema, collect_result["payload"], collected, ctx,
+    )
+    return {**collect_result, **out}
+
+
+# --- 1: create with a confirmed attendee → confirm preview → approve --------
 
 def test_confirm_attendee_creates_and_returns_structured_success(app, connected_user, fake_calendar):
     _person(connected_user, "Jagan Pon", "jagan.pon@example.com")
@@ -134,13 +148,15 @@ def test_confirm_attendee_creates_and_returns_structured_success(app, connected_
     assert r1["reply"] == "attendee_confirm"
 
     r2 = collect_service.collect(connected_user, app.config, "is correct please go for it", state=r1["state"])
-    assert r2.get("executed") is True, r2
-    assert r2["reply"] == "executed"
-    s = r2["success"]
+    assert r2.get("reply") == "confirm", r2
+    assert r2.get("requires_confirmation") is True
+    executed = _approve(connected_user, r2)
+    assert executed.get("executed") is True, executed
+    assert executed["reply"] == "executed"
+    s = executed["success"]
     assert s["guests"] == ["jagan.pon@example.com"]
     assert s["start"] == "11:00 am" and s["end"] == "12:00 pm"
     assert s["event_id"]
-    # It really persisted: exactly one event in the live store, with the attendee.
     assert len(fake_calendar.store) == 1
     stored = next(iter(fake_calendar.store.values()))
     assert any(a.get("email") == "jagan.pon@example.com" for a in (stored.get("attendees") or []))
@@ -151,11 +167,10 @@ def test_confirm_attendee_creates_and_returns_structured_success(app, connected_
 def test_created_event_is_visible_on_a_following_read(app, connected_user, fake_calendar):
     r1 = collect_service.collect(
         connected_user, app.config, "create an event called Dentist tomorrow from 9 to 10", state={})
-    assert r1.get("executed") is True, r1
+    assert r1.get("reply") == "confirm", r1
+    _approve(connected_user, r1)
 
     r2 = collect_service.collect(connected_user, app.config, "what's on my calendar tomorrow", state={})
-    # list_events is a read: it completes with a payload the client runs, but the
-    # backend executed the create, so the event exists in the live store.
     assert any("Dentist" == e.get("summary") for e in fake_calendar.store.values())
     assert r2.get("intent") in ("list_events", "list_events_google")
 
@@ -165,33 +180,35 @@ def test_created_event_is_visible_on_a_following_read(app, connected_user, fake_
 def test_delete_removes_the_same_live_event(app, connected_user, fake_calendar):
     created = collect_service.collect(
         connected_user, app.config, "create an event called Swimming tomorrow from 4 to 5", state={})
-    assert created.get("executed") is True
+    created = _approve(connected_user, created)
     event_id = created["success"]["event_id"]
     assert event_id in fake_calendar.store
 
     deleted = collect_service.collect(connected_user, app.config, "delete swimming", state={})
+    deleted = _approve(connected_user, deleted)
     assert deleted.get("executed") is True, deleted
     assert deleted["success"]["event_id"] == event_id
-    assert event_id not in fake_calendar.store  # really gone from the live store
+    assert event_id not in fake_calendar.store
 
 
 def test_move_patches_the_same_live_event(app, connected_user, fake_calendar):
     created = collect_service.collect(
         connected_user, app.config, "create an event called Standup tomorrow from 9 to 10", state={})
-    assert created.get("executed") is True
+    created = _approve(connected_user, created)
     event_id = created["success"]["event_id"]
 
     moved = collect_service.collect(connected_user, app.config, "move standup to 2 pm", state={})
+    moved = _approve(connected_user, moved)
     assert moved.get("executed") is True, moved
     assert moved["success"]["event_id"] == event_id
-    assert event_id in fake_calendar.store  # still there, just changed
+    assert event_id in fake_calendar.store
 
 
 # --- 4: backend recovers a confirmation the client dropped -----------------
 
 def test_backend_recovers_when_client_loses_state(app, connected_user, fake_calendar):
     """Even if the frontend drops `state` for the attendee_confirm reply, a bare
-    "yes" on an empty state recovers the stashed confirmation and executes."""
+    "yes" on an empty state recovers the stashed confirmation and returns HITL confirm."""
     _person(connected_user, "Jagan Pon", "jagan.pon@example.com")
     conv_id = _new_conversation(connected_user)
     r1 = collect_service.collect(
@@ -200,14 +217,15 @@ def test_backend_recovers_when_client_loses_state(app, connected_user, fake_cale
         state={}, conversation_id=conv_id)
     assert r1["reply"] == "attendee_confirm"
 
-    # Simulate the client dropping the pending state entirely.
     r2 = collect_service.collect(
         connected_user, app.config, "yes", state={}, conversation_id=conv_id)
-    assert r2.get("executed") is True, r2
-    assert r2["success"]["guests"] == ["jagan.pon@example.com"]
+    assert r2.get("reply") == "confirm", r2
+    executed = _approve(connected_user, r2)
+    assert executed.get("executed") is True, executed
+    assert executed["success"]["guests"] == ["jagan.pon@example.com"]
 
 
-# --- 5: affirmation vocabulary all confirm + execute -----------------------
+# --- 5: affirmation vocabulary all confirm (HITL preview) ------------------
 
 @pytest.mark.parametrize("affirm", [
     "yes", "yes please", "go ahead", "do it", "proceed", "okay", "sure",
@@ -220,5 +238,8 @@ def test_affirmation_variants_confirm_and_execute(app, connected_user, fake_cale
         "create a meeting with Pooja for a client meeting tomorrow from 11 to 12", state={})
     assert r1["reply"] == "attendee_confirm", (affirm, r1)
     r2 = collect_service.collect(connected_user, app.config, affirm, state=r1["state"])
-    assert r2.get("executed") is True, (affirm, r2)
+    assert r2.get("reply") == "confirm", (affirm, r2)
+    assert r2.get("requires_confirmation") is True
     assert r2["reply"] not in ("offtopic", "capabilities", "acknowledgment")
+    executed = _approve(connected_user, r2)
+    assert executed.get("executed") is True, (affirm, executed)

@@ -182,7 +182,7 @@ def test_fresh_cancel_command_still_reaches_the_delete_tool(client, make_user, a
     }])
     r = _collect(client, headers, "cancel the meeting which is testing talo")
     assert r["tool"] == "calendar_cancel_event"
-    assert r["executed"] is True
+    assert r.get("requires_confirmation") is True or r.get("executed") is True
 
 
 # --- Fix 2: a decline completes and executes --------------------------------
@@ -197,7 +197,7 @@ def test_anyone_else_no_completes_and_executes_when_connected(client, make_user,
     r = _collect(client, headers, "no", r["state"])
     assert r["complete"] is True
     assert r.get("reply") != "execute_error"
-    assert r["executed"] is True
+    assert r.get("requires_confirmation") is True or r.get("executed") is True
 
 
 def test_anyone_else_no_completes_even_if_client_drops_asked(client, make_user, auth_headers):

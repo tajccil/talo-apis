@@ -133,6 +133,35 @@ def test_unrelated_question_interrupts_a_multi_candidate_confirm(app, make_user)
     assert turn2["tool"] == "calendar_list_events"
 
 
+def test_maps_prompt_interrupts_pending_attendee_confirm(app, make_user, monkeypatch):
+    """Regression (QA MAP-001 / single-conversation bleed): Meet attendee
+    confirm pending, then a Maps reverse-geocode ask must answer Maps — never
+    re-surface the Jagan confirm."""
+    user = make_user()
+    _person(user, display_name="Jagadheeswaran Ponnusamy", names=["Jagan"],
+            emails=["jagan.pon@cortexcraft.ai"])
+
+    turn1 = collect_service.collect(
+        user, app.config,
+        "Schedule a TALO sync with Jagan tomorrow at 2 PM and add a Google Meet link.",
+        state={}, now=NOW,
+    )
+    assert turn1["reply"] == "attendee_confirm"
+
+    turn2 = collect_service.collect(
+        user, app.config,
+        "What address is at latitude 12.9716 and longitude 77.5946?",
+        turn1["state"], now=NOW,
+    )
+    assert turn2.get("reply") != "attendee_confirm"
+    assert "Jagan" not in (turn2.get("message") or "")
+    assert turn2.get("tool") == "maps_reverse_geocode"
+    assert turn2.get("matched") is True
+    assert turn2.get("complete") is True
+    loc = (turn2.get("payload") or turn2.get("collected") or {}).get("location") or ""
+    assert "12.9716" in str(loc)
+
+
 def test_yes_still_confirms_after_the_fix(app, make_user):
     """Regression: a recognized confirm reply must be completely unaffected."""
     user = make_user()

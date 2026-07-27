@@ -491,10 +491,11 @@ def test_cancel_meeting_resolves_event_id(client, make_user, auth_headers, conne
     assert r["tool"] == "calendar_cancel_event"
     assert r["complete"] is True
     assert r["mode"] == "write"
-    # Backend-owned execution: the resolved event is cancelled live.
-    assert r["executed"] is True
-    assert r["success"]["event_id"] == "evt_testing_talo"
-    assert r["success"]["title"] == "Testing Talo"
+    # HITL: connected cancel returns confirm preview (client /approve executes).
+    assert r.get("requires_confirmation") is True
+    assert r.get("executed") is not True
+    assert r["payload"]["event_id"] == "evt_testing_talo"
+    assert (r.get("message") or "").lower().find("cancel") >= 0 or r.get("reply") == "confirm"
 
 
 def test_find_free_time_completes(client, make_user, auth_headers):
@@ -531,10 +532,9 @@ def test_update_event_resolves_title(client, make_user, auth_headers, connect_ac
     r = _collect(client, headers, "move testing talo to 3 pm tomorrow")
     assert r["intent"] == "update_calendar_event"
     assert r["complete"] is True
-    assert r.get("executed") is True
-    assert (r.get("success") or {}).get("event_id") == "evt1"
-    # After a successful write, destination-travel enrichment may ask whether the
-    # title is a person/place (matched=False, reply=title_meaning) — still OK.
+    assert r.get("requires_confirmation") is True
+    assert r.get("executed") is not True
+    assert (r.get("payload") or {}).get("event_id") == "evt1"
 
 
 def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, connect_account, monkeypatch):
@@ -563,8 +563,9 @@ def test_cancel_uses_calendar_context_window(client, make_user, auth_headers, co
     }
     r = _collect(client, headers, "cancel testing talo", state)
     assert r["complete"] is True
-    assert r["executed"] is True
-    assert r["success"]["event_id"] == "evt_ctx"
+    assert r.get("requires_confirmation") is True
+    assert r.get("executed") is not True
+    assert r["payload"]["event_id"] == "evt_ctx"
 
 
 def test_classify_calendar_intent_matrix():
