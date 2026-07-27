@@ -159,6 +159,37 @@ _ACTION_RE = re.compile(
     re.I,
 )
 
+# Pronoun / plural action without an ordinal or sender pick — ask, don't guess.
+_AMBIGUOUS_ACTION_RE = re.compile(
+    r"\b("
+    r"(?:reply|respond)\s+to\s+(?:her|him|them|it|that|this)"
+    r"|delete\s+(?:those|them|these|it|that)"
+    r"|archive\s+(?:those|them|these|it|that)"
+    r"|forward\s+(?:it|that|them|those|these)"
+    r"|complete\s+(?:those|them|these|it|all(?:\s+of\s+them)?)"
+    r"|cancel\s+(?:those|them|these)"
+    r"|mark\s+(?:those|them|these)\s+as\s+read"
+    r")\b",
+    re.I,
+)
+
+# Explicit cross-integration asks (email→calendar, calendar→email). Clarify
+# rather than inventing a linked-entity workflow (deep linking stays backlog).
+_CROSS_SOURCE_WORKFLOW_RE = re.compile(
+    r"\b("
+    r"(?:add|put|schedule|create|make)\s+(?:(?:a|an|the)\s+)?"
+    r"(?:meeting|event|deadline|reminder).{0,40}\b(?:email|mail|message)\b"
+    r"|(?:deadline|due\s+date)\s+(?:from|in|on)\s+(?:that|the|this)\s+(?:email|mail|message)"
+    r"|add\s+(?:that|this|the)\s+deadline\b"
+    r"|(?:add|put|schedule)\s+.+\b(?:to\s+)?(?:my\s+)?calendar\b"
+    r"|put\s+(?:that|this)\s+(?:on|in)\s+(?:my\s+)?calendar"
+    r"|email\s+(?:the\s+)?(?:attendees?|guests?|invitees?)"
+    r"|send\s+(?:an?\s+)?(?:email|mail)\s+to\s+(?:the\s+)?(?:attendees?|guests?)"
+    r"|invite\s+(?:everyone|them|the\s+attendees?)\s+from\s+(?:that|the|this)\s+email"
+    r")\b",
+    re.I,
+)
+
 _RETRIEVAL_RE = re.compile(
     r"\b("
     r"(?:show|list|find|search|get|fetch|any|what(?:'s|s)?)\s+.+\b"
@@ -233,6 +264,35 @@ class ActiveResultSet:
         return self.count > 0
 
 
+# In-process counters for rollout observability (PR7). Process-local; reset in
+# tests via ``reset_routing_metrics``. Ops can scrape logs for ``metrics=`` lines
+# or call ``routing_metrics_snapshot`` from a health/debug endpoint later.
+_ROUTING_METRICS: dict[str, int] = {
+    "context_reuse": 0,
+    "clarification": 0,
+    "correction": 0,
+    "shadow_disagree": 0,
+    "stale_block": 0,
+    "passthrough": 0,
+    "failure_soft": 0,
+}
+
+
+def reset_routing_metrics() -> None:
+    for k in _ROUTING_METRICS:
+        _ROUTING_METRICS[k] = 0
+
+
+def routing_metrics_snapshot() -> dict[str, int]:
+    return dict(_ROUTING_METRICS)
+
+
+def record_routing_metric(name: str, n: int = 1) -> None:
+    if name not in _ROUTING_METRICS:
+        _ROUTING_METRICS[name] = 0
+    _ROUTING_METRICS[name] += n
+
+
 @dataclass
 class ToolDecision:
     follow_up_kind: FollowUpKind
@@ -267,6 +327,21 @@ class ToolDecision:
             except Exception:  # noqa: BLE001
                 pass
         return payload
+
+
+def _emit_decision(decision: ToolDecision, metric: str | None = None) -> dict:
+    """Log a ToolDecision and optionally bump one routing metric."""
+    if metric:
+        record_routing_metric(metric)
+    payload = decision.log()
+    try:
+        log.info(
+            "context_routing_metrics %s",
+            json.dumps(_ROUTING_METRICS, separators=(",", ":")),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return payload
 
 
 def _config_bool(config: dict | Any | None, key: str, default: bool) -> bool:
@@ -364,38 +439,67 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _safe_item_list(raw: Any) -> list[dict]:
+    """Coerce a result-list field; drop non-dicts (malformed payloads)."""
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if isinstance(x, dict)]
+
+
 def build_email_result_set(email_context: dict | None) -> ActiveResultSet | None:
-    """Adapt ``Conversation.email_context`` into an ActiveResultSet."""
-    if not email_context:
+    """Adapt ``Conversation.email_context`` into an ActiveResultSet.
+
+    Falls back to the newest ``recent_result_sets`` entry when the active list
+    is empty (correction / \"go back to the emails\").
+    """
+    if not isinstance(email_context, dict):
         return None
-    items = list(email_context.get("results") or [])
+    items = _safe_item_list(email_context.get("results"))
+    nested = email_context.get("active_result_set") if isinstance(
+        email_context.get("active_result_set"), dict,
+    ) else {}
     if not items:
         # Prefer nested v2 blob if present without legacy results.
-        nested = email_context.get("active_result_set") or {}
-        items = list(nested.get("items") or [])
+        items = _safe_item_list(nested.get("items"))
+    recent_src: dict | None = None
+    if not items:
+        for recent in (email_context.get("recent_result_sets") or []):
+            if not isinstance(recent, dict):
+                continue
+            cand = _safe_item_list(recent.get("items") or recent.get("results"))
+            if cand:
+                items = cand
+                recent_src = recent
+                break
     if not items:
         return None
-    nested = email_context.get("active_result_set") or {}
-    total = nested.get("total_count")
+    meta = recent_src or nested
+    total = meta.get("total_count")
     if total is None:
         total = email_context.get("total_count")
     try:
         total_i = int(total) if total is not None else None
     except (TypeError, ValueError):
         total_i = None
+    try:
+        schema_v = int(
+            email_context.get("schema_version") or meta.get("schema_version") or 1,
+        )
+    except (TypeError, ValueError):
+        schema_v = 1
     return ActiveResultSet(
-        id=str(nested.get("id") or email_context.get("result_set_id") or "email-active"),
+        id=str(meta.get("id") or email_context.get("result_set_id") or "email-active"),
         source="gmail",
         kind="email_list",
         items=items,
-        query=nested.get("query") or email_context.get("query"),
-        filters=nested.get("filters") or email_context.get("filters"),
-        created_at=nested.get("created_at") or email_context.get("created_at"),
-        last_referenced_at=nested.get("last_referenced_at") or email_context.get("last_referenced_at"),
-        complete=bool(nested.get("complete", email_context.get("complete", False))),
-        page_token=nested.get("page_token") or email_context.get("page_token"),
+        query=meta.get("query") or email_context.get("query"),
+        filters=meta.get("filters") or email_context.get("filters"),
+        created_at=meta.get("created_at") or email_context.get("created_at"),
+        last_referenced_at=meta.get("last_referenced_at") or email_context.get("last_referenced_at"),
+        complete=bool(meta.get("complete", email_context.get("complete", False))),
+        page_token=meta.get("page_token") or email_context.get("page_token"),
         total_count=total_i,
-        schema_version=int(email_context.get("schema_version") or nested.get("schema_version") or 1),
+        schema_version=schema_v,
     )
 
 
@@ -446,13 +550,19 @@ def build_contacts_result_set(calendar_context: dict | None) -> ActiveResultSet 
 
 
 def build_tasks_result_set(calendar_context: dict | None) -> ActiveResultSet | None:
-    """Adapt ``last_task_results`` (when present on calendar_context / state)."""
+    """Adapt task list memory from calendar_context / state.
+
+    Accepts ``last_incomplete_tasks`` (collect_service bulk-complete path) or
+    legacy ``last_task_results``.
+    """
     if not calendar_context:
         return None
-    items = [
-        x for x in (calendar_context.get("last_task_results") or [])
-        if isinstance(x, dict)
-    ]
+    raw = (
+        calendar_context.get("last_incomplete_tasks")
+        or calendar_context.get("last_task_results")
+        or []
+    )
+    items = [x for x in raw if isinstance(x, dict) and x.get("id")]
     if not items:
         return None
     return ActiveResultSet(
@@ -1143,6 +1253,96 @@ def should_block_wrong_source_tool(
     return False
 
 
+def needs_action_clarification(
+    message: str,
+    rs: ActiveResultSet | None,
+) -> bool:
+    """True when an action uses a pronoun/plural without a unique target."""
+    if not rs or not _AMBIGUOUS_ACTION_RE.search(message or ""):
+        return False
+    # Single-item list can bind "it" / "her" safely.
+    if rs.count == 1:
+        return False
+    if selected_index(message, rs.count) is not None:
+        return False
+    matches, _hint = resolve_emails_by_sender(message, rs) if rs.source == "gmail" else ([], None)
+    if len(matches) == 1:
+        return False
+    return True
+
+
+def detect_cross_source_workflow(
+    message: str,
+    *,
+    active_source: IntegrationSource | None,
+) -> str | None:
+    """Return a workflow id for explicit cross-integration asks, else None."""
+    if not _CROSS_SOURCE_WORKFLOW_RE.search(message or ""):
+        return None
+    low = message or ""
+    if active_source == "calendar" and re.search(
+        r"\b(?:email|mail|message)\s+(?:the\s+)?(?:attendees?|guests?)", low, re.I,
+    ):
+        return "calendar_to_email_attendees"
+    if active_source in (None, "gmail") and (
+        _EMAIL_SOURCE_RE.search(low) or re.search(r"\bdeadline\b", low, re.I)
+        or re.search(r"\bcalendar\b", low, re.I)
+    ):
+        return "email_to_calendar_deadline"
+    if active_source == "gmail":
+        return "email_to_calendar_deadline"
+    if active_source == "calendar":
+        return "calendar_to_email_attendees"
+    return "cross_source_unspecified"
+
+
+def restore_recent_email_context(email_context: dict | None) -> dict | None:
+    """Rebuild email_context from the newest recent_result_sets entry (correction)."""
+    if not isinstance(email_context, dict):
+        return None
+    for entry in email_context.get("recent_result_sets") or []:
+        if not isinstance(entry, dict):
+            continue
+        items = _safe_item_list(entry.get("items") or entry.get("results"))
+        if not items:
+            continue
+        if entry.get("source") not in (None, "gmail"):
+            continue
+        return enrich_email_context(
+            items,
+            query=entry.get("query"),
+            complete=bool(entry.get("complete", False)),
+            page_token=entry.get("page_token"),
+            total_count=entry.get("total_count"),
+            prior=email_context,
+        )
+    return None
+
+
+def ambiguous_action_without_selection(message: str) -> bool:
+    """True for pronoun/plural actions that need clarification (reply to her)."""
+    return bool(_AMBIGUOUS_ACTION_RE.search(message or ""))
+
+
+def is_cross_source_workflow(message: str) -> bool:
+    """Explicit email↔calendar/contact workflows that need a clarified plan."""
+    return bool(_CROSS_SOURCE_WORKFLOW_RE.search(message or ""))
+
+
+def _clarify_envelope(
+    message: str, decision: ToolDecision, **extra,
+) -> dict:
+    decision.reason = (decision.reason or "") + "|clarify"
+    out = {
+        "matched": False,
+        "reply": "context_clarify",
+        "message": message,
+        "tool_decision": _emit_decision(decision, "clarification"),
+    }
+    out.update(extra)
+    return out
+
+
 def try_context_short_circuit(
     message: str,
     *,
@@ -1156,11 +1356,43 @@ def try_context_short_circuit(
     When ``CONTEXT_ROUTING_SHADOW`` is on and V2 execution is off, classify +
     log decisions without short-circuiting. When both flags are on, V2
     short-circuits as usual (shadow alone is for legacy-authoritative deploys).
+
+    Never raises — malformed payloads / unexpected errors soft-fail to None
+    (``failure_soft`` metric) so collect keeps the legacy path.
     """
+    try:
+        return _try_context_short_circuit_inner(
+            message,
+            config=config,
+            email_context=email_context,
+            calendar_context=calendar_context,
+        )
+    except Exception:  # noqa: BLE001
+        record_routing_metric("failure_soft")
+        try:
+            log.exception("context_routing_v2 short-circuit failed; falling through")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _try_context_short_circuit_inner(
+    message: str,
+    *,
+    config: dict | Any | None,
+    email_context: dict | None,
+    calendar_context: dict | None,
+) -> dict | None:
     v2_on = flag_enabled(config)
     shadow_on = shadow_enabled(config)
     if not v2_on and not shadow_on:
         return None
+
+    # Malformed legacy blobs must not crash — treat as empty.
+    if email_context is not None and not isinstance(email_context, dict):
+        email_context = None
+    if calendar_context is not None and not isinstance(calendar_context, dict):
+        calendar_context = None
 
     email_rs = build_email_result_set(email_context)
     calendar_rs = build_calendar_result_set(calendar_context)
@@ -1210,15 +1442,52 @@ def try_context_short_circuit(
         decision.shadow_mode = True
         decision.shadow_disagree = would_reuse
         decision.reason = (decision.reason or "") + "|shadow_only"
-        decision.log()
+        _emit_decision(decision, "shadow_disagree" if would_reuse else None)
         return None
 
     decision.shadow_mode = False
-    decision.log()
     if not v2_on:
+        decision.log()
         return None
 
     ttl = result_set_ttl_seconds(config)
+
+    # Cross-source workflows: clarify plan; do not invent linked entities.
+    cross = detect_cross_source_workflow(
+        message, active_source=decision.active_source or active_source,
+    )
+    if cross and (email_rs or calendar_rs):
+        return _clarify_envelope(
+            "I can help link that across email and calendar, but I need a "
+            "clearer target — which email/event, and what should I schedule "
+            "or send? (I won't invent a deadline or invite list.)",
+            decision,
+            cross_source_workflow=cross,
+        )
+
+    # Pronoun/plural actions without a resolved pick → ask when >1 items.
+    # A single-item set binds uniquely (passthrough / stale checks below).
+    primary_rs = email_rs or calendar_rs or tasks_rs
+    if (
+        ambiguous_action_without_selection(message)
+        and primary_rs
+        and primary_rs.count > 1
+        and not sender_hits
+        and selected_index(message, primary_rs.count) is None
+    ):
+        n = primary_rs.count
+        source = decision.active_source or active_source or "gmail"
+        label = {
+            "gmail": "emails",
+            "calendar": "events",
+            "contacts": "contacts",
+            "tasks": "tasks",
+        }.get(source, "items")
+        return _clarify_envelope(
+            f"Which of the {n} {label} should I act on? "
+            "Say an ordinal (\"the second one\"), a name/sender, or paste the subject.",
+            decision,
+        )
 
     if email_rs and _SHOW_MORE_RE.search(message or ""):
         total_bit = (
@@ -1236,7 +1505,7 @@ def try_context_short_circuit(
                     "I will not invent items beyond the current list."
                 ),
                 "page_token": email_rs.page_token,
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         return {
             "matched": False,
@@ -1246,7 +1515,7 @@ def try_context_short_circuit(
                 f"{total_bit}, and there is no further page token stored. "
                 "Ask for a fresh search if you need more."
             ),
-            "tool_decision": decision.log(),
+            "tool_decision": _emit_decision(decision, "context_reuse"),
         }
 
     if kind == "refinement" and email_rs:
@@ -1264,34 +1533,49 @@ def try_context_short_circuit(
                 "complete": True,
                 "query": email_rs.query,
             },
-            "tool_decision": decision.log(),
+            "tool_decision": _emit_decision(decision, "context_reuse"),
         }
 
     if kind == "correction":
         target = decision.active_source or detect_explicit_source(message) or "gmail"
+        restored_email_ctx = None
+        if target == "gmail" and not email_rs:
+            restored_email_ctx = restore_recent_email_context(email_context)
+            if restored_email_ctx:
+                email_rs = build_email_result_set(restored_email_ctx)
         if target == "gmail" and email_rs:
             if _ANALYSIS_RE.search(message or "") or re.search(
                 r"\b(emails?|mails?|messages?)\b", message or "", re.I,
             ):
                 if not _ANALYSIS_RE.search(message or ""):
                     decision.reuse_context = True
-                    decision.reason = "correction_restore_gmail"
-                    return {
+                    decision.reason = (
+                        "correction_restore_gmail_from_recent"
+                        if restored_email_ctx
+                        else "correction_restore_gmail"
+                    )
+                    out = {
                         "matched": False,
                         "reply": "context_correction",
                         "message": (
                             "Got it — using the email list from this conversation. "
                             "What would you like to know about those emails?"
                         ),
-                        "tool_decision": decision.log(),
+                        "tool_decision": _emit_decision(decision, "correction"),
                     }
+                    if restored_email_ctx:
+                        out["restored_email_context"] = restored_email_ctx
+                    return out
                 text_out = analyze_email_result_set(message, email_rs)
-                return {
+                out = {
                     "matched": False,
                     "reply": "email_analysis",
                     "message": text_out,
-                    "tool_decision": decision.log(),
+                    "tool_decision": _emit_decision(decision, "correction"),
                 }
+                if restored_email_ctx:
+                    out["restored_email_context"] = restored_email_ctx
+                return out
         if target == "calendar" and calendar_rs:
             return {
                 "matched": False,
@@ -1300,7 +1584,7 @@ def try_context_short_circuit(
                     "Got it — switching back to the calendar events already listed. "
                     "What should I check about them?"
                 ),
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "correction"),
             }
         return None
 
@@ -1314,7 +1598,7 @@ def try_context_short_circuit(
                     "I don't have a LinkedIn integration here. I can keep analysing "
                     "the emails already listed, or you can ask a new Gmail/calendar question."
                 ),
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         if source == "gmail" and email_rs:
             text_out = analyze_email_result_set(message, email_rs)
@@ -1324,7 +1608,7 @@ def try_context_short_circuit(
                 "matched": False,
                 "reply": "email_analysis",
                 "message": text_out,
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         if source == "calendar" and calendar_rs:
             text_out = analyze_calendar_result_set(message, calendar_rs)
@@ -1332,7 +1616,7 @@ def try_context_short_circuit(
                 "matched": False,
                 "reply": "calendar_analysis",
                 "message": text_out,
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         if source == "contacts" and contacts_rs:
             text_out = analyze_contacts_result_set(message, contacts_rs)
@@ -1340,7 +1624,7 @@ def try_context_short_circuit(
                 "matched": False,
                 "reply": "contacts_analysis",
                 "message": text_out,
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         if source == "tasks" and tasks_rs:
             text_out = analyze_tasks_result_set(message, tasks_rs)
@@ -1348,7 +1632,7 @@ def try_context_short_circuit(
                 "matched": False,
                 "reply": "tasks_analysis",
                 "message": text_out,
-                "tool_decision": decision.log(),
+                "tool_decision": _emit_decision(decision, "context_reuse"),
             }
         return None
 
@@ -1366,7 +1650,7 @@ def try_context_short_circuit(
                     "reply": "contact_selection",
                     "message": text_out,
                     "selected_contact": picked,
-                    "tool_decision": decision.log(),
+                    "tool_decision": _emit_decision(decision, "context_reuse"),
                 }
         if source == "tasks" and tasks_rs:
             picked = select_from_result_set(message, tasks_rs)
@@ -1378,7 +1662,7 @@ def try_context_short_circuit(
                     "reply": "task_selection",
                     "message": text_out,
                     "selected_task": picked,
-                    "tool_decision": decision.log(),
+                    "tool_decision": _emit_decision(decision, "context_reuse"),
                 }
         if source == "gmail" and email_rs:
             oob = requested_ordinal_out_of_range(message, email_rs.count)
@@ -1388,15 +1672,11 @@ def try_context_short_circuit(
                     if email_rs.total_count and email_rs.total_count > email_rs.count
                     else "."
                 )
-                return {
-                    "matched": False,
-                    "reply": "context_clarify",
-                    "message": (
-                        f"I only have {email_rs.count} emails shown right now, "
-                        f"so there is no #{oob} in the displayed list{more}"
-                    ),
-                    "tool_decision": decision.log(),
-                }
+                return _clarify_envelope(
+                    f"I only have {email_rs.count} emails shown right now, "
+                    f"so there is no #{oob} in the displayed list{more}",
+                    decision,
+                )
             if sender_hits:
                 if len(sender_hits) > 1:
                     lines = [
@@ -1408,13 +1688,9 @@ def try_context_short_circuit(
                             f"{i}. {item.get('from') or '?'} — "
                             f"{item.get('subject') or '(no subject)'}"
                         )
-                    return {
-                        "matched": False,
-                        "reply": "context_clarify",
-                        "message": "\n".join(lines),
-                        "candidates": sender_hits,
-                        "tool_decision": decision.log(),
-                    }
+                    return _clarify_envelope(
+                        "\n".join(lines), decision, candidates=sender_hits,
+                    )
                 picked = sender_hits[0]
                 decision.resolved_refs = [str(picked.get("message_id") or "")]
                 if re.search(r"\b(open|read|summar)\b", message or "", re.I):
@@ -1428,7 +1704,7 @@ def try_context_short_circuit(
                         f"{picked.get('subject') or '(no subject)'}."
                     ),
                     "selected_email": picked,
-                    "tool_decision": decision.log(),
+                    "tool_decision": _emit_decision(decision, "context_reuse"),
                 }
             picked = select_from_result_set(message, email_rs)
             if picked and picked.get("message_id"):
@@ -1447,7 +1723,7 @@ def try_context_short_circuit(
                             f"in the list: {frm} — {subj}."
                         ),
                         "selected_email": picked,
-                        "tool_decision": decision.log(),
+                        "tool_decision": _emit_decision(decision, "context_reuse"),
                     }
         return None
 
@@ -1462,9 +1738,11 @@ def try_context_short_circuit(
                 "Please confirm which emails (or ask me to refresh the list) "
                 "before I change anything."
             ),
-            "tool_decision": decision.log(),
+            "tool_decision": _emit_decision(decision, "stale_block"),
         }
 
+    record_routing_metric("passthrough")
+    decision.log()
     return None
 
 

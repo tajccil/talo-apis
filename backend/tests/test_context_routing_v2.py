@@ -433,6 +433,16 @@ def test_tasks_result_set_adapter():
     assert rs.count == 2
 
 
+def test_tasks_adapter_prefers_last_incomplete_tasks():
+    ctx = {
+        "last_incomplete_tasks": [{"id": "t9", "title": "Finish rollout"}],
+        "last_task_results": [{"id": "old", "title": "stale"}],
+    }
+    rs = v2.build_tasks_result_set(ctx)
+    assert rs is not None
+    assert rs.items[0]["id"] == "t9"
+
+
 def test_enrich_stores_total_count():
     blob = v2.enrich_email_context(
         [{"message_id": "m1", "subject": "A", "from": "a@x.com"}],
@@ -442,6 +452,232 @@ def test_enrich_stores_total_count():
     assert blob["total_count"] == 132
     assert blob["complete"] is False
     assert v2.build_email_result_set(blob).total_count == 132
+
+
+# --- PR6 / PR7: ambiguity, cross-source, failure matrix, metrics -------------
+
+def test_reply_to_her_clarifies_when_multiple_emails():
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Reply to her",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] == "context_clarify"
+    assert "which" in env["message"].lower() or "ordinal" in env["message"].lower()
+    assert v2.routing_metrics_snapshot()["clarification"] >= 1
+
+
+def test_delete_those_clarifies_without_selection():
+    env = v2.try_context_short_circuit(
+        "Delete those",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is not None
+    assert env["reply"] == "context_clarify"
+
+
+def test_single_email_reply_to_her_does_not_force_clarify():
+    blob = v2.enrich_email_context(
+        [{"message_id": "m1", "subject": "Hi", "from": "Natalie <n@c.com>"}],
+        complete=True,
+    )
+    env = v2.try_context_short_circuit(
+        "Reply to her",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=blob,
+        calendar_context=None,
+    )
+    # Single-item bind → no ambiguity clarify; may passthrough to legacy action.
+    assert env is None or env.get("reply") != "context_clarify"
+
+
+def test_cross_source_email_deadline_asks_clarify():
+    env = v2.try_context_short_circuit(
+        "Add that deadline from the email to my calendar",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=_calendar_ctx(),
+    )
+    assert env is not None
+    assert env["reply"] == "context_clarify"
+    assert env.get("cross_source_workflow") == "email_to_calendar_deadline"
+    assert "won't invent" in env["message"].lower() or "deadline" in env["message"].lower()
+
+
+def test_go_back_to_emails_restores_from_recent_sets():
+    prior = _email_ctx()
+    # Empty active results, but recent still holds the prior list.
+    hollow = {
+        "schema_version": 2,
+        "results": [],
+        "active_result_set": {"id": "empty", "items": [], "source": "gmail"},
+        "recent_result_sets": [prior.get("active_result_set") or {
+            "id": "old", "source": "gmail", "items": prior["results"],
+            "created_at": v2._utcnow_iso(),
+        }],
+    }
+    env = v2.try_context_short_circuit(
+        "I meant the emails",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=hollow,
+        calendar_context=_calendar_ctx(),
+    )
+    assert env is not None
+    assert env["reply"] in ("context_correction", "email_analysis")
+
+
+def test_malformed_email_context_does_not_crash():
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context="not-a-dict",  # type: ignore[arg-type]
+        calendar_context=None,
+    )
+    assert env is None
+
+
+def test_malformed_results_list_soft_fails():
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context={"results": "oops"},
+        calendar_context=None,
+    )
+    assert env is None
+    assert v2.build_email_result_set({"results": [1, "x", {"message_id": "m1"}]}) is not None
+
+
+def test_stale_destructive_action_blocked():
+    blob = v2.enrich_email_context(
+        [{"message_id": "m1", "subject": "A", "from": "a@x.com"}],
+        complete=True,
+    )
+    blob["created_at"] = "2020-01-01T00:00:00+00:00"
+    blob["active_result_set"]["created_at"] = "2020-01-01T00:00:00+00:00"
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Delete the first one",
+        config={
+            "CONTEXT_AWARE_TOOL_ROUTING_V2": True,
+            "CONTEXT_RESULT_SET_TTL_SECONDS": 3600,
+        },
+        email_context=blob,
+        calendar_context=None,
+    )
+    # Ordinal selection may defer inspect; for bare delete+ordinal may select.
+    # Force pronoun action which is classified as action:
+    env2 = v2.try_context_short_circuit(
+        "Archive it",
+        config={
+            "CONTEXT_AWARE_TOOL_ROUTING_V2": True,
+            "CONTEXT_RESULT_SET_TTL_SECONDS": 3600,
+        },
+        email_context=blob,
+        calendar_context=None,
+    )
+    assert env2 is not None
+    assert env2["reply"] == "context_stale"
+    assert v2.routing_metrics_snapshot()["stale_block"] >= 1
+
+
+def test_metrics_increment_on_context_reuse():
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env["reply"] == "email_analysis"
+    snap = v2.routing_metrics_snapshot()
+    assert snap["context_reuse"] >= 1
+
+
+def test_timeout_in_short_circuit_soft_fails_preserves_caller_state(monkeypatch):
+    """Connector-style TimeoutError must not crash; caller keeps email_context."""
+    blob = _email_ctx()
+    snapshot = dict(blob)
+
+    def _boom(*_a, **_k):
+        raise TimeoutError("gmail search timed out")
+
+    monkeypatch.setattr(v2, "classify_follow_up", _boom)
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=blob,
+        calendar_context=None,
+    )
+    assert env is None
+    assert v2.routing_metrics_snapshot()["failure_soft"] >= 1
+    assert blob == snapshot
+
+
+def test_auth_error_in_short_circuit_soft_fails(monkeypatch):
+    def _boom(*_a, **_k):
+        raise PermissionError("token expired")
+
+    monkeypatch.setattr(v2, "classify_follow_up", _boom)
+    v2.reset_routing_metrics()
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=_email_ctx(),
+        calendar_context=None,
+    )
+    assert env is None
+    assert v2.routing_metrics_snapshot()["failure_soft"] >= 1
+
+
+def test_empty_results_do_not_invent_analysis():
+    env = v2.try_context_short_circuit(
+        "Which ones should I read first?",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context={"results": [], "schema_version": 2},
+        calendar_context=None,
+    )
+    assert env is None
+
+
+def test_missing_stable_id_does_not_fabricate_selection():
+    blob = v2.enrich_email_context(
+        [{"subject": "No id", "from": "a@x.com"}],  # no message_id
+        complete=True,
+    )
+    env = v2.try_context_short_circuit(
+        "Open the first one",
+        config={"CONTEXT_AWARE_TOOL_ROUTING_V2": True},
+        email_context=blob,
+        calendar_context=None,
+    )
+    # Without a stable id, V2 must not invent one for deep-read; defer is OK.
+    if env and env.get("selected_email"):
+        assert not (env["selected_email"].get("message_id") or "").strip()
+    if env and env.get("tool_decision"):
+        for ref in env["tool_decision"].get("resolved_refs") or []:
+            assert not str(ref).strip()
+
+
+def test_duplicate_ids_still_allow_ordinal_pick():
+    blob = v2.enrich_email_context(
+        [
+            {"message_id": "dup", "subject": "A", "from": "a@x.com"},
+            {"message_id": "dup", "subject": "B", "from": "b@x.com"},
+        ],
+        complete=True,
+    )
+    picked = v2.select_from_result_set(
+        "the second one", v2.build_email_result_set(blob),
+    )
+    assert picked is not None
+    assert picked.get("subject") == "B"
 
 
 # --- collect_service integration (mongomock) --------------------------------
