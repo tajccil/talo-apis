@@ -251,3 +251,90 @@ def empty_state_email(message: str) -> str:
     if "unread" in low or gmail_query.is_attention_ask(message):
         return "You don't have any unread emails. You're all caught up."
     return "I couldn't find any emails matching your request. You're all caught up."
+
+
+def _partition_priority(messages: list[dict]) -> tuple[list[dict], list[tuple[str, dict]]]:
+    """Split a cached result set into actionable vs automated-can-wait."""
+    priority: list[dict] = []
+    waiting: list[tuple[str, dict]] = []
+    for m in messages:
+        label = classify_automated(m)
+        if label is None or _needs_attention(m):
+            priority.append(m)
+        else:
+            waiting.append((label, m))
+    return priority, waiting
+
+
+def _bullet_rows(rows: list[dict], limit: int = 8) -> str:
+    return "\n".join(
+        f"• {m.get('from') or m.get('sender') or 'Unknown'} — "
+        f"{(m.get('subject') or '(no subject)').strip()}"
+        for m in rows[:limit]
+    )
+
+
+def analyze_cached_emails(config, question: str, messages: list[dict],
+                          total: int | None = None) -> str:
+    """Analyse an already-retrieved email set — priority / reply / summarise /
+    can-wait. Never searches Gmail; deterministic with optional LLM for set
+    summaries. ``messages`` is the conversation's activeEmailResults cache."""
+    from app.automation import gmail_query  # local: avoid import cycle
+
+    if not messages:
+        return ("I don't have a recent email list to analyse. "
+                "Ask me to show your unread emails first.")
+    low = (question or "").lower()
+    # Attention / reply-needed: reuse the unread summary shape when the ask
+    # is that family (preserves existing follow-up copy).
+    if gmail_query.is_attention_ask(question) and not wants_full_list(question):
+        return summarize_unread_email(
+            config, question, messages,
+            total=total if total is not None else len(messages),
+        )
+    # Plural "summarise them" over the cached set.
+    if re.search(r"\bsummar", low):
+        return summarize_email(config, question, messages, total=total)
+
+    priority, waiting = _partition_priority(messages)
+    want_wait = bool(re.search(r"\bcan\s+wait\b|\bskip\b|\blater\b|\blow\s+priority\b", low))
+
+    if want_wait:
+        if waiting:
+            groups: dict[str, int] = {}
+            for label, _ in waiting:
+                groups[label] = groups.get(label, 0) + 1
+            grouped = ", ".join(
+                f"{c} {label}{'s' if c != 1 else ''}" for label, c in groups.items()
+            )
+            return (f"These can likely wait — automated mail: {grouped}.\n\n"
+                    "Want me to prioritise the ones that need action instead?")
+        if priority:
+            return ("Nothing in this list looks like safe-to-skip automated mail. "
+                    "I'd still glance at:\n" + _bullet_rows(priority))
+        return "I don't see anything clear to deprioritise in this list."
+
+    if priority:
+        lead = ("I'd deal with these first:" if re.search(r"\bdeal\b|\bfirst\b|\bpriorit", low)
+                else "These look most worth attention:")
+        parts = [lead, _bullet_rows(priority)]
+        if waiting:
+            groups = {}
+            for label, _ in waiting:
+                groups[label] = groups.get(label, 0) + 1
+            grouped = ", ".join(
+                f"{c} {label}{'s' if c != 1 else ''}" for label, c in groups.items()
+            )
+            parts.append(f"The rest can wait ({grouped}).")
+        return "\n\n".join(parts)
+
+    if waiting:
+        groups = {}
+        for label, _ in waiting:
+            groups[label] = groups.get(label, 0) + 1
+        grouped = ", ".join(
+            f"{c} {label}{'s' if c != 1 else ''}" for label, c in groups.items()
+        )
+        return ("Nothing here looks urgent — it's mostly automated mail "
+                f"you can likely skip: {grouped}.")
+    return _deterministic_email_summary(messages)

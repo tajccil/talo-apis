@@ -293,6 +293,8 @@ def _carries_new_search_filter(message: str) -> bool:
     search, not a reference to an already-shown result set."""
     from app.automation import gmail_query  # local: avoids any import-order cycle
 
+    if _NEW_RETRIEVAL_RE.search(message or ""):
+        return True
     built = gmail_query.build_gmail_query(message)
     # "in:inbox" is build_gmail_query's EMPTY default (no real filter found) — a
     # bare follow-up like "summarise it" collapses to it, so it must never count
@@ -302,6 +304,85 @@ def _carries_new_search_filter(message: str) -> bool:
     if _NEW_SEARCH_OPERATOR_RE.search(built):
         return True
     return bool(_ATTACHMENT_FILTER_RE.search(message or ""))
+
+
+# Analytical intents over an already-retrieved result set (ranking, priority,
+# reply-likelihood, set summarisation). These must NEVER compile into a fresh
+# Gmail keyword search ("deal", "important", "them", …).
+_ANALYTICAL_FOLLOWUP_RE = re.compile(
+    r"\b(?:which|what)\b.{0,80}\b(?:"
+    r"first|priorit\w*|important|urgent|action(?:able)?|"
+    r"reply|response|attention|"
+    r"deal\s+with|handle\s+first|read\s+first|"
+    r"can\s+wait|should\s+(?:i\s+)?(?:read|deal|handle|open|reply|priorit)"
+    r")\b"
+    r"|\b(?:priorit(?:ize|ise)|rank|triage)\b"
+    r"|\b(?:summar(?:ize|ise))\s+"
+    r"(?:them|these|those|the\s+(?:list|emails?|mails?|ones|results|above))\b"
+    r"|\bmost\s+important\b"
+    r"|\bcan\s+wait\b"
+    r"|\bdeal\s+with\s+first\b"
+    r"|\bneed(?:s)?\s+(?:a\s+)?(?:reply|response)\b"
+    r"|\bneed(?:s)?\s+(?:my\s+)?(?:immediate\s+)?(?:attention|action)\b",
+    re.I,
+)
+# "Open/read the second email" / "summarize it" is a single-item reference, not
+# set analysis — leave those to resolve_referenced_email.
+_SINGLE_ITEM_REF_RE = re.compile(
+    r"\b(?:open|read|show|check|summar(?:ize|ise))\s+"
+    r"(?:the\s+)?(?:(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)\s+)?"
+    r"(?:one|email|mail|message)\b"
+    r"|\b(?:open|read|summar(?:ize|ise))\s+it\b"
+    r"|\bthe\s+one\s+from\b",
+    re.I,
+)
+# Explicit new-retrieval verbs ("search/find emails …") — always a fresh search,
+# even when a remembered sender name coincides.
+_NEW_RETRIEVAL_RE = re.compile(
+    r"\b(?:search|find|look\s+up|look\s+for)\b.{0,40}\b(?:(?:e-?)?mails?|emails?|messages?)\b",
+    re.I,
+)
+
+
+def is_analytical_email_followup(message: str) -> bool:
+    """True when the user is analysing an already-listed email set (priority,
+    reply-needed, summarise them, which can wait) — not requesting a new Gmail
+    search and not opening one remembered row.
+
+    Time words in analytical phrasing ("need action today") must NOT force a
+    fresh search — only hard retrieval criteria (sender, folder flag, attachment
+    filter, explicit search/find) do.
+    """
+    from app.automation import gmail_query  # local: avoid import-order cycle
+
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _SINGLE_ITEM_REF_RE.search(text):
+        return False
+    if _NEW_RETRIEVAL_RE.search(text):
+        return False
+    # Hard retrieval criteria → new search, not cache analysis.
+    if gmail_query.extract_sender_hint(text) or gmail_query.extract_implicit_sender(text)[0]:
+        return False
+    if _ATTACHMENT_FILTER_RE.search(text):
+        return False
+    low = text.lower()
+    if re.search(
+        r"\b(?:starred|spam|junk|trash|deleted|drafts?|promotions?|in\s+sent|sent\s+emails?)\b",
+        low,
+    ):
+        return False
+    # Bare Gmail-flag "important email(s)" is retrieval; opinion "most important" is not.
+    if re.search(
+        r"\bimportant\s+(?:e-?mails?|mails?|messages?)\b"
+        r"|\b(?:e-?mails?|mails?|messages?)\s+(?:that\s+are\s+|marked\s+)?important\b",
+        low,
+    ):
+        return False
+    if gmail_query.is_attention_ask(text):
+        return True
+    return bool(_ANALYTICAL_FOLLOWUP_RE.search(text))
 
 
 def resolve_referenced_email(message: str, email_context: dict | None) -> dict | None:

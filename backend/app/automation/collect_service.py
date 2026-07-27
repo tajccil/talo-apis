@@ -4192,17 +4192,19 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # attached its own new file (handled above) so a fresh upload always wins.
     if not attached_objs:
         email_ctx = _recall_email_context(conversation_id)
-        # "Need attention / a reply today?" after an unread turn: analyse the
-        # remembered set (summary-first), never rebuild a keyword search from
-        # conversational filler that invents empty "matching emails".
-        if gmail_query.is_attention_ask(message) and (email_ctx or {}).get("results"):
+        # Analytical follow-up over activeEmailResults (priority / reply /
+        # summarise them / which first): analyse the remembered set — never
+        # rebuild a keyword search from conversational filler ("deal",
+        # "important", "them") that invents empty "matching emails".
+        if (email_flow.is_analytical_email_followup(message)
+                and (email_ctx or {}).get("results")):
             prior = (email_ctx or {}).get("results") or []
             messages = [
                 {"id": r.get("message_id"), "from": r.get("from"),
                  "subject": r.get("subject"), "date": r.get("date")}
                 for r in prior
             ]
-            answer = read_response.summarize_unread_email(
+            answer = read_response.analyze_cached_emails(
                 config, message, messages, total=len(messages),
             )
             if on_chunk is not None:
@@ -4217,9 +4219,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         prior_email = email_flow.resolve_referenced_email(message, email_ctx)
         if prior_email and prior_email.get("message_id"):
             answer = email_flow.answer_with_content(config, user, message, prior_email["message_id"])
-            if answer:
-                return {"matched": False, "reply": "email_reply", "message": answer,
-                        "referenced_attachment": referenced}
+            if not answer:
+                # Metadata on the remembered row is enough to identify it —
+                # never fall through into a fresh Gmail search for the same item.
+                sender = prior_email.get("from") or "Unknown sender"
+                subject = (prior_email.get("subject") or "(no subject)").strip()
+                answer = f"That's the email from {sender}: {subject}."
+            return {"matched": False, "reply": "email_reply", "message": answer,
+                    "referenced_attachment": referenced}
 
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
