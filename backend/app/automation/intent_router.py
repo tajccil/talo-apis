@@ -223,10 +223,27 @@ _RULES = [
     (("another", "task"), "tasks_create_task"),
     (("pending", "task"), "tasks_list_tasks"),
     (("show", "pending"), "tasks_list_tasks"),
+    # Count/"how many tasks" is a LIST (number from the result), never a
+    # complete — otherwise "how many tasks … not done" matches done+task.
+    (("how", "many", "task"), "tasks_list_tasks"),
+    (("how", "many", "todo"), "tasks_list_tasks"),
+    (("count", "task"), "tasks_list_tasks"),
+    # Bulk complete ("mark everything/all as done", "complete all") before
+    # single-title complete, so "everything" is never treated as a task name.
+    (("mark", "everything", "done"), "tasks_complete_task"),
+    (("mark", "all", "done"), "tasks_complete_task"),
+    (("mark", "everything", "complete"), "tasks_complete_task"),
+    (("mark", "all", "complete"), "tasks_complete_task"),
+    (("complete", "all"), "tasks_complete_task"),
+    (("finish", "all"), "tasks_complete_task"),
+    (("complete", "everything"), "tasks_complete_task"),
+    (("finish", "everything"), "tasks_complete_task"),
     # Task writes must beat the generic ("task",) list rule below.
     (("complete", "task"), "tasks_complete_task"),
     (("mark", "task"), "tasks_complete_task"),
-    (("done", "task"), "tasks_complete_task"),
+    # "not done" / "aren't done" are LIST filters, not complete verbs.
+    (("done", "task"), "tasks_complete_task",
+     ("not done", "aren't done", "arent done", "how many")),
     (("finish", "task"), "tasks_complete_task"),
     (("tick", "task"), "tasks_complete_task"),
     # "mark X as done" / "mark X complete" -- the word "task" is often implied.
@@ -404,22 +421,59 @@ def _extract_params(tool: str, text: str) -> dict:
                 params["title"] = title
             params["newTitle"] = _task_title(m.group(2)) or m.group(2).strip()
     elif tool in ("tasks_complete_task", "tasks_delete_task"):
-        title = _task_title(text)
-        if title:
-            params["title"] = title
+        if tool == "tasks_complete_task" and is_bulk_task_complete(text):
+            params["complete_all"] = True
+        else:
+            title = _task_title(text)
+            if title:
+                params["title"] = title
     return params
+
+
+# "mark everything/all as done", "complete all", "mark them all done".
+_BULK_TASK_COMPLETE_RE = re.compile(
+    r"\b(?:"
+    r"(?:mark|set|tick)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\s+"
+    r"(?:as\s+)?(?:done|complete|completed|finished)|"
+    r"(?:mark|set|tick)\s+all\s+(?:(?:my|the)\s+)?(?:tasks?|to-?dos?)\s+"
+    r"(?:as\s+)?(?:done|complete|completed|finished)|"
+    r"(?:complete|finish|done)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)"
+    r"(?:\s+(?:(?:my|the)\s+)?(?:tasks?|to-?dos?))?"
+    r")\b",
+    re.I,
+)
+
+_BULK_TITLE_TOKENS = frozenset({
+    "all", "everything", "them", "those", "these", "they", "them all",
+    "all of them", "all tasks", "every task", "every",
+})
+
+
+def is_bulk_task_complete(text: str) -> bool:
+    """True for 'mark everything/all as done' / 'complete all' style asks."""
+    return bool(_BULK_TASK_COMPLETE_RE.search(text or ""))
+
+
+def is_bulk_task_title(title: str | None) -> bool:
+    """True when a resolved 'title' is really a bulk quantifier, not a name."""
+    low = " ".join((title or "").lower().split())
+    return bool(low) and low in _BULK_TITLE_TOKENS
 
 
 _TASK_STOPWORDS = re.compile(
     r"\b(complete|completed|finish|finished|mark|tick|done|delete|remove|rename|update|"
-    r"edit|change|task|tasks|the|my|a|an|as|to|please|off|list)\b",
+    r"edit|change|task|tasks|the|my|a|an|as|to|please|off|list|can|you|"
+    r"everything|all|them|those|these|they|of|every)\b",
     re.I,
 )
 
 
 def _task_title(text: str) -> str | None:
     """Strip command/filler words, leaving the task's name (best-effort)."""
-    return " ".join(_TASK_STOPWORDS.sub(" ", text or "").split()).strip() or None
+    if is_bulk_task_complete(text):
+        return None
+    title = " ".join(_TASK_STOPWORDS.sub(" ", text or "").split()).strip() or None
+    return None if is_bulk_task_title(title) else title
 
 
 def route(text: str, limit: int = 3) -> dict:

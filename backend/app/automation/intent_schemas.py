@@ -1020,9 +1020,14 @@ _SCHEMAS: list[IntentSchema] = [
     IntentSchema(
         # `title` names the task to act on; it is resolved to a task_id at collect
         # time (collect_service._resolve_task_payload), like calendar cancel/update.
+        # `complete_all` covers bulk "mark everything/all as done".
         intent="complete_task", tool="tasks_complete_task", mode="write",
-        fields=[Field("title", "Which task should I mark done?", "text", "Buy milk")],
-        requirements=[Requirement("title", ("title", "task_id"),
+        fields=[
+            Field("title", "Which task should I mark done?", "text", "Buy milk"),
+            Field("complete_all", "Mark every incomplete task done?", "bool", "yes"),
+            Field("task_ids", "Task ids to complete", "text", ""),
+        ],
+        requirements=[Requirement("title", ("title", "task_id", "complete_all", "task_ids"),
                                   "Which task should I mark done?", "text", "Buy milk")],
     ),
     IntentSchema(

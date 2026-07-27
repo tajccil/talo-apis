@@ -272,6 +272,9 @@ _CALENDAR_MEMORY_KEYS = (
     "last_change",
     # Most recently created/selected task — "set reminder for 5pm" binds here.
     "last_created_task", "last_selected_task",
+    # Incomplete tasks from the last list/count — "mark everything as done"
+    # binds to this set instead of re-listing.
+    "last_incomplete_tasks",
 )
 
 
@@ -985,6 +988,8 @@ def _is_contacts_list_request(message: str) -> bool:
 
 def _route_task_tool(message: str) -> str:
     """Exact Tasks tool for a message the domain router flagged as Tasks."""
+    if intent_router.is_bulk_task_complete(message):
+        return "tasks_complete_task"
     routed = intent_router.route(message, limit=5)
     for s in routed.get("suggestions", []):
         tool = s.get("tool")
@@ -1093,6 +1098,13 @@ def _detect_tool(config, message: str, history: str | None = None,
 
     # Domain priority: Tasks beat Contacts (so "add a new task" never becomes a
     # people lookup). Contacts / Email beat knowledge + daily-overview.
+    # Bulk "mark everything as done" is claimed here (before LLM) so a prior
+    # task-list turn cannot be re-run as another list_tasks read.
+    if intent_router.is_bulk_task_complete(message):
+        tool = "tasks_complete_task"
+        log.info("detect_tool: bulk_task_complete tool=%s text=%r", tool, (message or "")[:160])
+        return tool
+
     domain = domain_router.classify(message)
     if domain == domain_router.TASKS:
         tool = _route_task_tool(message)
@@ -2036,15 +2048,62 @@ def _pick_task(tasks: list[dict], title: str) -> dict | None:
     return None
 
 
+def _list_provider_tasks(user, provider: str) -> list[dict]:
+    """Live incomplete tasks from the connected provider (empty on failure)."""
+    try:
+        if provider == "microsoft":
+            from app.integrations.microsoft import registry as ms_registry
+            conn = ms_registry.get_connector("microsoft_todo", user)
+        else:
+            from app.integrations.google import registry as google_registry
+            conn = google_registry.get_connector("tasks", user)
+        return list((conn.execute_read_action("list_tasks", {}) or {}).get("tasks") or [])
+    except Exception:  # noqa: BLE001 — resolve falls through to a clear ask
+        log.warning("collect: list tasks for resolve failed", exc_info=True)
+        return []
+
+
+def _has_prior_task_context(message: str, calendar_context: dict | None,
+                            history: str | None = None) -> bool:
+    """True when bulk-complete may bind to the active incomplete task set."""
+    if re.search(r"\btasks?\b|\bto-?dos?\b", message or "", re.I):
+        return True
+    ctx = calendar_context or {}
+    if ctx.get("last_incomplete_tasks") or ctx.get("last_created_task") or ctx.get("last_selected_task"):
+        return True
+    hist = history or ""
+    if re.search(r"\b\d+\s+tasks?\b|\byou have\b.{0,40}\btasks?\b", hist, re.I):
+        return True
+    return False
+
+
+def remember_incomplete_tasks(calendar_context: dict | None, tasks: list | None,
+                              service: str = "tasks") -> dict:
+    """Store the incomplete set from a list/count so bulk-complete can bind."""
+    ctx = dict(calendar_context or {})
+    rows = []
+    for t in tasks or []:
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        status = (t.get("status") or "").lower()
+        if status in ("completed", "complete"):
+            continue
+        rows.append({
+            "id": t["id"],
+            "title": t.get("title"),
+            "task_list_id": t.get("task_list_id") or t.get("list_id") or "@default",
+            "service": service,
+        })
+    if rows:
+        ctx["last_incomplete_tasks"] = rows
+    else:
+        ctx.pop("last_incomplete_tasks", None)
+    return ctx
+
+
 def _resolve_task_by_title(user, provider: str, title: str) -> tuple[str | None, str | None]:
     """Return (task_id, error). Lists the provider's tasks and matches by title."""
-    if provider == "microsoft":
-        from app.integrations.microsoft import registry as ms_registry
-        conn = ms_registry.get_connector("microsoft_todo", user)
-    else:
-        from app.integrations.google import registry as google_registry
-        conn = google_registry.get_connector("tasks", user)
-    tasks = (conn.execute_read_action("list_tasks", {}) or {}).get("tasks") or []
+    tasks = _list_provider_tasks(user, provider)
     match = _pick_task(tasks, title)
     if match:
         return match["id"], None
@@ -2055,11 +2114,45 @@ def _resolve_task_by_title(user, provider: str, title: str) -> tuple[str | None,
     return None, f'I could not find a task matching "{title}". Your tasks: {names}{suffix}.'
 
 
-def _resolve_task_payload(user, tool: str, collected: dict, payload: dict):
-    """Resolve payload's task by title -> task_id. Returns (payload, error)."""
+def _resolve_task_payload(user, tool: str, collected: dict, payload: dict,
+                          message: str = "", calendar_context: dict | None = None,
+                          history: str | None = None):
+    """Resolve payload's task by title -> task_id (or bulk task_ids). Returns (payload, error)."""
     provider = "microsoft" if tool.startswith("microsoft_todo_") else "google"
-    if payload.get("task_id"):
+    if payload.get("task_id") and not collected.get("complete_all"):
         return payload, None
+
+    bulk = (
+        bool(collected.get("complete_all"))
+        or intent_router.is_bulk_task_complete(message)
+        or intent_router.is_bulk_task_title((collected.get("title") or "").strip())
+    )
+    if bulk and tool in ("tasks_complete_task", "microsoft_todo_complete_task"):
+        if not _has_prior_task_context(message, calendar_context, history):
+            return None, (
+                "Which tasks should I mark done — all incomplete ones, or a specific task by name?"
+            )
+        remembered = (calendar_context or {}).get("last_incomplete_tasks") or []
+        if remembered:
+            tasks = list(remembered)
+        else:
+            tasks = _list_provider_tasks(user, provider)
+        if not tasks:
+            return None, "You have no incomplete tasks to mark done."
+        ids = [t["id"] for t in tasks if t.get("id")]
+        if not ids:
+            return None, "You have no incomplete tasks to mark done."
+        resolved = dict(payload)
+        resolved.pop("title", None)
+        resolved.pop("complete_all", None)
+        resolved["task_ids"] = ids
+        resolved["complete_all"] = True
+        resolved["count"] = len(ids)
+        # Keep a single task_id so older clients still see a write shape; the
+        # execute/approve loop prefers task_ids when present.
+        resolved["task_id"] = ids[0]
+        return resolved, None
+
     title = (collected.get("title") or "").strip()
     if not title:
         return None, "Which task did you mean? Please tell me the task name."
@@ -3678,6 +3771,50 @@ def _live_get_event(user, tool: str, event_id: str | None, calendar_id: str | No
     return live if live and live.get("id") else None
 
 
+_BULK_COMPLETE_TOOLS = frozenset({
+    "tasks_complete_task", "microsoft_todo_complete_task",
+})
+
+
+def run_task_complete_writes(user, tool: str, params: dict | None, confirmed: bool = False) -> dict:
+    """Execute one or many task-complete writes.
+
+    Bulk "mark everything as done" rides ``task_ids`` on the payload; each id is
+    completed via the normal single-task connector path. Non-bulk calls pass
+    through to ``execution_policy.run`` unchanged.
+    """
+    params = dict(params or {})
+    task_ids = params.get("task_ids") if tool in _BULK_COMPLETE_TOOLS else None
+    if not (isinstance(task_ids, list) and task_ids and (params.get("complete_all") or len(task_ids) > 1)):
+        clean = {k: v for k, v in params.items() if k not in ("task_ids", "complete_all", "count")}
+        return execution_policy.run(user, tool, clean, confirmed=confirmed)
+
+    completed = []
+    errors = []
+    list_id = params.get("task_list_id") or "@default"
+    for tid in task_ids:
+        if not tid:
+            continue
+        one = {"task_id": tid, "task_list_id": list_id}
+        try:
+            execution_policy.run(user, tool, one, confirmed=confirmed)
+            completed.append(tid)
+        except Exception as exc:  # noqa: BLE001 — keep going; report partial
+            log.warning("collect: bulk complete failed for %s: %s", tid, exc)
+            errors.append(str(getattr(exc, "message", exc) or exc))
+    return {
+        "mode": "write",
+        "tool": tool,
+        "executed": True,
+        "result": {
+            "status": "completed",
+            "completed_count": len(completed),
+            "failed_count": len(errors),
+            "task_ids": completed,
+        },
+    }
+
+
 def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_context: dict) -> dict:
     """Run a fully-collected WRITE against the live service and build the executed
     response — a structured success card plus the prose summary, with the affected
@@ -3707,7 +3844,7 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
     while True:
         attempts += 1
         try:
-            outcome = execution_policy.run(user, schema.tool, payload, confirmed=True)
+            outcome = run_task_complete_writes(user, schema.tool, payload, confirmed=True)
             break
         except UpstreamServiceError as exc:
             # Mirror the orchestrator's one-retry-on-transient-upstream pattern
@@ -3747,6 +3884,11 @@ def _execute_write_now(user, schema, payload: dict, collected: dict, calendar_co
             "task_list_id": result.get("task_list_id") or payload.get("task_list_id") or "@default",
             "service": "microsoft_todo" if "todo" in schema.tool else "tasks",
         }
+        chat_state = {"calendar_context": ctx}
+    if schema.tool in ("tasks_complete_task", "microsoft_todo_complete_task") and (
+        payload.get("complete_all") or payload.get("task_ids")
+    ):
+        ctx.pop("last_incomplete_tasks", None)
         chat_state = {"calendar_context": ctx}
 
     # For an update/cancel, replace the terse summary with a full change summary
@@ -5127,6 +5269,20 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         if _inferred:
             collected["title"] = _inferred
 
+    # Bulk "mark everything/all as done" — satisfy the complete_task requirement
+    # without treating "everything" as a task title (which would re-list on miss).
+    if (
+        schema.tool in ("tasks_complete_task", "microsoft_todo_complete_task")
+        and not collected.get("complete_all")
+        and not collected.get("task_id")
+        and (
+            intent_router.is_bulk_task_complete(message)
+            or intent_router.is_bulk_task_title((collected.get("title") or "").strip())
+        )
+    ):
+        collected["complete_all"] = True
+        collected.pop("title", None)
+
     if not schema.is_complete(collected):
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
@@ -5315,7 +5471,10 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # Resolve a task's title -> id, but only when connected (the list call needs a
     # live connection; an unconnected user just gets the connect prompt instead).
     if schema.tool in _TASK_RESOLVE_TOOLS and base["connected"]:
-        resolved, resolve_error = _resolve_task_payload(user, schema.tool, collected, payload)
+        resolved, resolve_error = _resolve_task_payload(
+            user, schema.tool, collected, payload,
+            message=message, calendar_context=calendar_context, history=history_text,
+        )
         if resolve_error:
             questions = schema.questions_for(collected)
             base.update({
@@ -5332,6 +5491,11 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             return base
         if resolved:
             payload = resolved
+            if resolved.get("complete_all"):
+                collected["complete_all"] = True
+                collected["task_ids"] = list(resolved.get("task_ids") or [])
+                # Satisfy the title requirement without inventing a fake name.
+                collected.pop("title", None)
 
     # "How many unread emails?" / "count my emails" wants a NUMBER, answered
     # now (instead of deferring to /execute, which has no natural-language

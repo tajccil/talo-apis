@@ -453,6 +453,20 @@ def confirm_preview(intent: str | None, payload: dict | None) -> str:
         )
     if intent and "create_task" in intent:
         return f"Ready to add {_quote(title)} to your tasks. Confirm to apply."
+    if intent and "complete_task" in intent:
+        ids = p.get("task_ids") if isinstance(p.get("task_ids"), list) else None
+        n = p.get("count") or (len(ids) if ids else 0)
+        if p.get("complete_all") or (ids and len(ids) > 1) or (isinstance(n, int) and n > 1):
+            count = n if isinstance(n, int) and n > 0 else (len(ids) if ids else 0)
+            if count:
+                return (
+                    f"Ready to mark all {count} incomplete "
+                    f"{'task' if count == 1 else 'tasks'} done. Confirm to apply."
+                )
+            return "Ready to mark all incomplete tasks done. Confirm to apply."
+        if title:
+            return f"Ready to mark {_quote(title)} done. Confirm to apply."
+        return "Ready to mark that task done. Confirm to apply."
     if intent and "create_contact" in intent:
         name = p.get("given_name") or "this contact"
         return f"Ready to save {name} to your contacts. Confirm to apply."
@@ -492,6 +506,19 @@ def describe(intent: str | None, payload: dict | None, result: dict | None = Non
                          "for you")
     if intent == "create_task":
         return _sentence(f"Added {_quote(p.get('title'))} to your tasks")
+    if intent and "complete_task" in intent:
+        n = (r or {}).get("completed_count") or p.get("count")
+        ids = p.get("task_ids") if isinstance(p.get("task_ids"), list) else None
+        if p.get("complete_all") or (isinstance(n, int) and n > 1) or (ids and len(ids) > 1):
+            count = n if isinstance(n, int) and n > 0 else (len(ids) if ids else 0)
+            if count:
+                return _sentence(
+                    f"Marked {count} incomplete {'task' if count == 1 else 'tasks'} done"
+                )
+            return _sentence("Marked your incomplete tasks done")
+        if p.get("title"):
+            return _sentence(f"Marked {_quote(p.get('title'))} done")
+        return _sentence("Marked that task done")
     if intent == "create_contact":
         name = p.get("given_name") or "the contact"
         email = p.get("email")

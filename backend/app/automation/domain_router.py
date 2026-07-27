@@ -35,8 +35,14 @@ _TASK_CREATE_RE = re.compile(
     re.I,
 )
 _TASK_NOUN_ACTION_RE = re.compile(
-    r"\b(?:list|show|complete|finish|delete|remove|update|edit|rename)\b.{0,24}\b(?:tasks?|to-?dos?)\b"
-    r"|\b(?:my|the)\s+(?:tasks?|to-?dos?)\b",
+    r"\b(?:list|show|complete|finish|delete|remove|update|edit|rename|mark|tick)\b"
+    r".{0,24}\b(?:tasks?|to-?dos?)\b"
+    r"|\b(?:my|the)\s+(?:tasks?|to-?dos?)\b"
+    # Bulk complete without repeating "task" ("mark everything as done") still
+    # belongs to Tasks when the verb+quantifier pattern is unambiguous.
+    r"|\b(?:mark|set|tick)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\s+"
+    r"(?:as\s+)?(?:done|complete|completed|finished)\b"
+    r"|\b(?:complete|finish)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\b",
     re.I,
 )
 

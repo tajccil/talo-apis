@@ -448,6 +448,15 @@ def execute():
             collect_service._remember_email_context(
                 conversation_id, email_flow.email_context_results(result["messages"]),
             )
+    # Incomplete tasks from a list read — so "mark everything as done" can bind
+    # to that set instead of re-listing the same inventory.
+    if conversation_id and tool in ("tasks_list_tasks", "microsoft_todo_list_tasks"):
+        result = outcome.get("result")
+        if isinstance(result, dict) and isinstance(result.get("tasks"), list):
+            prior = collect_service._recall_calendar_context(conversation_id) or {}
+            service = "microsoft_todo" if "todo" in tool else "tasks"
+            updated = collect_service.remember_incomplete_tasks(prior, result["tasks"], service)
+            collect_service._remember_calendar_context(conversation_id, updated)
     if trim_mail_list and tool in ("gmail_search_messages", "outlook_mail_search_messages"):
         result = outcome.get("result")
         if isinstance(result, dict) and isinstance(result.get("messages"), list):
@@ -456,6 +465,15 @@ def execute():
     chat_state = calendar_flow.enrich_execute_response(
         tool, params, outcome.get("result"), prior_state,
     )
+    if conversation_id and tool in ("tasks_list_tasks", "microsoft_todo_list_tasks"):
+        # Also surface last_incomplete_tasks on the client-carried chat_state.
+        result = outcome.get("result")
+        if isinstance(result, dict) and isinstance(result.get("tasks"), list):
+            ctx = ((chat_state or {}).get("calendar_context")
+                   or calendar_flow.calendar_context_from_state(prior_state) or {})
+            service = "microsoft_todo" if "todo" in tool else "tasks"
+            ctx = collect_service.remember_incomplete_tasks(ctx, result["tasks"], service)
+            chat_state = {"calendar_context": ctx}
     if chat_state:
         outcome["chat_state"] = chat_state
     return jsonify(outcome)
@@ -488,7 +506,9 @@ def approve():
     prior_state = data.get("state")
     if not tool:
         return jsonify({"error": "bad_request", "message": "'tool' is required."}), 400
-    outcome = execution_policy.run(g.current_user, tool, params, confirmed=True)
+    outcome = collect_service.run_task_complete_writes(
+        g.current_user, tool, params, confirmed=True,
+    )
     summary = action_summary.describe(
         _intent_for(tool, data.get("intent")), params, outcome.get("result"),
     )
@@ -497,6 +517,13 @@ def approve():
     chat_state = calendar_flow.enrich_execute_response(
         tool, params, outcome.get("result"), prior_state,
     )
+    if tool in ("tasks_complete_task", "microsoft_todo_complete_task") and (
+        params.get("complete_all") or params.get("task_ids")
+    ):
+        ctx = ((chat_state or {}).get("calendar_context")
+               or calendar_flow.calendar_context_from_state(prior_state) or {})
+        ctx.pop("last_incomplete_tasks", None)
+        chat_state = {"calendar_context": ctx}
     if chat_state:
         outcome["chat_state"] = chat_state
     # Epic E3 post-write travel enrichment (create/update, including rescheduled times).
