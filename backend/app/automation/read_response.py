@@ -228,7 +228,11 @@ def summarize_email(config, question: str, messages: list[dict],
     """Answer-first NL summary of an email result set (LLM, else deterministic)."""
     if not messages:
         return empty_state_email(question)
-    if _UNREAD_Q_RE.search(question or "") and not wants_full_list(question):
+    from app.automation import gmail_query  # local: avoid import cycle at module load
+    if (
+        (_UNREAD_Q_RE.search(question or "") or gmail_query.is_attention_ask(question))
+        and not wants_full_list(question)
+    ):
         return summarize_unread_email(config, question, messages, total)
     compact = [
         {"from": m.get("from") or m.get("sender"), "subject": m.get("subject"),
@@ -242,6 +246,8 @@ def summarize_email(config, question: str, messages: list[dict],
 
 def empty_state_email(message: str) -> str:
     """Friendly empty-state. Gmail is read-only, so NEVER offer to create mail."""
-    if "unread" in (message or "").lower():
+    from app.automation import gmail_query  # local: avoid import cycle at module load
+    low = (message or "").lower()
+    if "unread" in low or gmail_query.is_attention_ask(message):
         return "You don't have any unread emails. You're all caught up."
     return "I couldn't find any emails matching your request. You're all caught up."

@@ -2647,7 +2647,8 @@ def _is_inline_mail_read(message: str) -> bool:
     if gmail_query.has_filters_beyond_unread(text):
         return False
     return bool(_INLINE_MAIL_READ_RE.search(text) or gmail_query.is_broad_mail_listing(text)
-                or gmail_query.is_broad_unread_listing(text))
+                or gmail_query.is_broad_unread_listing(text)
+                or gmail_query.is_unread_attention_ask(text))
 
 
 def _looks_like_email_query(message: str) -> bool:
@@ -4190,9 +4191,30 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # DB-backed `recent_attachments` lookup). Skipped when THIS message
     # attached its own new file (handled above) so a fresh upload always wins.
     if not attached_objs:
-        prior_email = email_flow.resolve_referenced_email(
-            message, _recall_email_context(conversation_id),
-        )
+        email_ctx = _recall_email_context(conversation_id)
+        # "Need attention / a reply today?" after an unread turn: analyse the
+        # remembered set (summary-first), never rebuild a keyword search from
+        # conversational filler that invents empty "matching emails".
+        if gmail_query.is_attention_ask(message) and (email_ctx or {}).get("results"):
+            prior = (email_ctx or {}).get("results") or []
+            messages = [
+                {"id": r.get("message_id"), "from": r.get("from"),
+                 "subject": r.get("subject"), "date": r.get("date")}
+                for r in prior
+            ]
+            answer = read_response.summarize_unread_email(
+                config, message, messages, total=len(messages),
+            )
+            if on_chunk is not None:
+                for word in answer.split(" "):
+                    on_chunk(word + " ")
+            return {
+                "matched": False, "reply": "email_result", "message": answer,
+                "result": {"messages": messages, "query": gmail_query.inbox_unread_query(),
+                           "count": len(messages), "display": "mail_list"},
+                "referenced_attachment": referenced,
+            }
+        prior_email = email_flow.resolve_referenced_email(message, email_ctx)
         if prior_email and prior_email.get("message_id"):
             answer = email_flow.answer_with_content(config, user, message, prior_email["message_id"])
             if answer:

@@ -356,7 +356,10 @@ def build_gmail_query(text: str, now: datetime | None = None, user=None) -> str:
     raw = (text or "").strip()
     if not raw:
         return ""
-    if is_broad_unread_listing(raw):
+    # Attention/reply analysis over mail ("need my immediate attention or a
+    # reply today") is unread-set analysis, not a keyword search — never let
+    # "today"/"important"/conversational filler compile into operators.
+    if is_broad_unread_listing(raw) or is_unread_attention_ask(raw):
         return inbox_unread_query()
     # Already Gmail syntax → trust the caller.
     if _OPERATOR_RE.search(raw):
@@ -494,6 +497,10 @@ def has_filters_beyond_unread(message: str) -> bool:
     category. Used to promote "unread emails from Taj" / "unread from yesterday"
     from ``gmail_list_unread`` (which ignores everything but the unread flag) to a
     full ``gmail_search_messages`` so the sender/date survive."""
+    # "Need attention today" / "important or require a response" is analysis of
+    # the unread set — "today" and "important" here are NOT search filters.
+    if is_unread_attention_ask(message):
+        return False
     low = (message or "").lower()
     if extract_sender_hint(message):
         return True
@@ -544,6 +551,33 @@ _UNREAD_CUE_RE = re.compile(
 )
 _MAIL_NOUN_RE = re.compile(r"\b(?:(?:e-?)?mails?|messages?|inbox|gmail)\b", re.I)
 
+# "Need attention / a reply / a response" is analysis of the current unread
+# set (or prior result set), not a Gmail keyword search. Bare "important
+# email" still maps to is:important via _FOLDER_OPERATORS; only the
+# attention/reply phrasing (or important+reply/response) takes this path.
+_ATTENTION_ASK_RE = re.compile(
+    r"\b(?:need(?:s)?|require(?:s)?)\s+(?:my\s+)?"
+    r"(?:immediate\s+)?(?:attention|a\s+reply|a\s+response|reply|response)\b"
+    r"|\bimmediate\s+attention\b"
+    r"|\b(?:important|actionable).{0,50}\b(?:reply|response|attention)\b"
+    r"|\b(?:reply|response|attention).{0,50}\b(?:important|actionable)\b",
+    re.I,
+)
+
+
+def is_attention_ask(message: str) -> bool:
+    """True when the user wants actionable / reply-needed mail highlighted."""
+    return bool(_ATTENTION_ASK_RE.search(message or ""))
+
+
+def is_unread_attention_ask(message: str) -> bool:
+    """Attention/reply analysis over mail — compile as inbox unread, never as
+    leftover conversational keywords ("thanks", "matching", "attention")."""
+    if not is_attention_ask(message):
+        return False
+    low = (message or "").lower()
+    return bool(_MAIL_NOUN_RE.search(low) or _UNREAD_CUE_RE.search(low))
+
 
 def is_broad_unread_listing(message: str) -> bool:
     """True for a bare unread-mail listing ("what are my unread mails?") — an
@@ -552,6 +586,8 @@ def is_broad_unread_listing(message: str) -> bool:
     :func:`has_filters_beyond_unread` signals the tool router keys off). Count
     phrasings ("how many unread") never reach the caller's check: they route to
     the dedicated count tool first (see intent_router.py)."""
+    if is_unread_attention_ask(message):
+        return True
     low = (message or "").lower()
     if not (_UNREAD_CUE_RE.search(low) and _MAIL_NOUN_RE.search(low)):
         return False

@@ -126,10 +126,74 @@ def test_broad_unread_listing_detection():
         assert gmail_query.is_broad_unread_listing(q) is False, q
 
 
+_ATTENTION_PHRASES = (
+    "That's much better. Thanks. Could you also tell me if there are any "
+    "emails that need my immediate attention or a reply today?",
+    "do any of my unread emails need attention today",
+    "need attention today",
+    "emails that need my immediate attention",
+    "which unread emails require a response",
+    "look through my unread emails and tell me which ones need a reply",
+    "Could you look through my unread emails and tell me which ones, if any, "
+    "are important or require a response?",
+)
+
+
+def test_attention_ask_detection():
+    for q in _ATTENTION_PHRASES:
+        assert gmail_query.is_attention_ask(q) is True, q
+    # Bare Gmail "important" flag — not attention analysis.
+    assert gmail_query.is_attention_ask("any important email") is False
+
+
+def test_attention_ask_compiles_to_inbox_unread_not_keyword_search():
+    """Never leak conversational filler / 'today' / 'important' into a search."""
+    for q in _ATTENTION_PHRASES:
+        if not gmail_query.is_unread_attention_ask(q):
+            continue  # bare "need attention today" needs mail context, not a query
+        assert gmail_query.build_gmail_query(q, NOW) == "in:inbox is:unread", q
+        assert gmail_query.has_filters_beyond_unread(q) is False, q
+        built = gmail_query.build_gmail_query(q, NOW)
+        assert "matching" not in built and "attention" not in built
+        assert "thanks" not in built and "better" not in built
+    # Exact failing phone phrase.
+    exact = (
+        "That's much better. Thanks. Could you also tell me if there are any "
+        "emails that need my immediate attention or a reply today?"
+    )
+    assert gmail_query.build_gmail_query(exact, NOW) == "in:inbox is:unread"
+    assert gmail_query.is_broad_unread_listing(exact) is True
+    assert collect_service._is_inline_mail_read(exact) is True
+    # Bare important flag is unchanged.
+    assert gmail_query.build_gmail_query("any important email", NOW) == "is:important"
+
+def test_attention_ask_empty_state_is_unread_not_matching():
+    msg = read_response.empty_state_email(
+        "emails that need my immediate attention or a reply today"
+    )
+    assert "caught up" in msg.lower()
+    assert "matching" not in msg.lower()
+
+
+def test_attention_ask_uses_unread_summary_shape():
+    msg = read_response.summarize_email(
+        CFG,
+        "Could you also tell me if there are any emails that need my "
+        "immediate attention or a reply today?",
+        MIXED,
+        total=5,
+    )
+    assert msg.startswith("You have 5 unread emails.")
+    assert "• Prakash Mamidi" in msg
+    assert "matching" not in msg.lower()
+
+
 def test_inline_mail_read_now_covers_unread():
     assert collect_service._is_inline_mail_read("Can you tell me what are my unread mails?")
     assert not collect_service._is_inline_mail_read("unread emails from Taj")
-
+    assert collect_service._is_inline_mail_read(
+        "emails that need my immediate attention or a reply today"
+    )
 
 # --- end-to-end: collect answers unread asks with the summary ----------------
 
@@ -201,3 +265,68 @@ def test_collect_unread_empty_state(app, make_user, connect_account, monkeypatch
                                 state={}, conversation_id=str(conv.id), now=NOW)
     assert r["reply"] == "email_result"
     assert "caught up" in r["message"].lower()
+
+
+def test_collect_attention_ask_answers_unread_summary_not_matching(
+    app, make_user, connect_account, monkeypatch,
+):
+    """Exact phone failure: follow-up attention ask must not invent a keyword
+    search that returns empty 'matching emails'."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    _mock_gmail(monkeypatch, MIXED, total=5)
+    conv = Conversation(user_id=str(user.id)).save()
+    phrase = (
+        "That's much better. Thanks. Could you also tell me if there are any "
+        "emails that need my immediate attention or a reply today?"
+    )
+    r = collect_service.collect(
+        user, app.config, phrase, state={}, conversation_id=str(conv.id), now=NOW,
+    )
+    assert r["reply"] == "email_result"
+    assert "matching" not in r["message"].lower()
+    assert r["message"].startswith("You have 5 unread emails.")
+    assert "• Prakash Mamidi" in r["message"]
+
+
+def test_attention_followup_uses_remembered_unread_set(
+    app, make_user, connect_account, monkeypatch,
+):
+    """After an unread turn, attention/reply follow-up analyses memory — no
+    re-search that could invent empty matching results."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    search_calls = []
+
+    def fake_exec(self, action, params):
+        search_calls.append((action, params.get("query")))
+        if action in ("search_messages", "list_unread"):
+            return {"query": params.get("query"), "count": len(MIXED),
+                    "messages": [{**m, "id": f"m{i}", "thread_id": f"t{i}"}
+                                 for i, m in enumerate(MIXED)]}
+        if action == "count_messages":
+            return {"query": params.get("query"), "count": len(MIXED)}
+        return {"messages": []}
+
+    monkeypatch.setattr(GmailConnector, "execute_read_action", fake_exec)
+    conv = Conversation(user_id=str(user.id)).save()
+
+    r1 = collect_service.collect(
+        user, app.config, "what are my unread mails?",
+        state={}, conversation_id=str(conv.id), now=NOW,
+    )
+    assert r1["reply"] == "email_result"
+    assert search_calls  # first turn fetched
+
+    search_calls.clear()
+    r2 = collect_service.collect(
+        user, app.config,
+        "Could you also tell me if there are any emails that need my "
+        "immediate attention or a reply today?",
+        state={}, conversation_id=str(conv.id), now=NOW,
+    )
+    assert r2["reply"] == "email_result"
+    assert search_calls == []  # analysed remembered set; no re-search
+    assert "matching" not in r2["message"].lower()
+    assert "• Prakash Mamidi" in r2["message"]
+    assert r2["message"].startswith("You have")
