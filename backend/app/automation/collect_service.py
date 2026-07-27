@@ -5,7 +5,7 @@ import logging
 import queue
 import re
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from flask import current_app
@@ -275,6 +275,10 @@ _CALENDAR_MEMORY_KEYS = (
     # Incomplete tasks from the last list/count — "mark everything as done"
     # binds to this set instead of re-listing.
     "last_incomplete_tasks",
+    # Active day/week from a prior schedule read ("tomorrow's tasks") so a bare
+    # follow-up ("what about meetings?") reuses that window — same key the
+    # list-events enrich path already writes.
+    "lastWindow",
 )
 
 
@@ -2734,15 +2738,27 @@ def _event_attendee_phrase(event: dict) -> str:
     return ", ".join(names[:-1]) + f", and {names[-1]}"
 
 
-def _meeting_read_answer(user, message: str, now: datetime, referenced, on_chunk):
+def _meeting_read_answer(user, message: str, now: datetime, referenced, on_chunk,
+                         calendar_context: dict | None = None):
     """Inline answer for a meeting-READ question ("who am I meeting today?", "do I
     have meetings today?"): the day's events with who + when, and a friendly
     empty-state. Returns ``None`` (fall back to the client-rendered calendar list)
     when no calendar is connected. Reuses the same provider-aware read primitives
-    as ``daily_overview`` -- it does not enter the create/availability flow."""
+    as ``daily_overview`` -- it does not enter the create/availability flow.
+
+    Reuses ``lastWindow`` when the message names no day (e.g. "any meetings?"
+    after "tomorrow's tasks").
+    """
     if not (pp.has_service(user, "calendar") or pp.has_service(user, "outlook_calendar")):
         return None
-    target = daily_overview.resolve_overview_date(message, now)
+    calendar_context = calendar_context if isinstance(calendar_context, dict) else {}
+    iso = calendar_flow.resolve_schedule_date(message, now, calendar_context)
+    try:
+        target = date.fromisoformat(iso)
+    except ValueError:
+        target = now.date()
+        iso = target.isoformat()
+    calendar_flow.remember_time_window(calendar_context, iso, "day")
     time_min, time_max = _day_bounds(target, now)
     payload = {"time_min": time_min, "time_max": time_max, "max_results": 25}
     rows: list[tuple[str, str]] = []
@@ -2777,8 +2793,13 @@ def _meeting_read_answer(user, message: str, now: datetime, referenced, on_chunk
         noun = "meeting" if len(rows) == 1 else "meetings"
         msg = f"{lead} {len(rows)} {noun}:\n" + "\n".join(f"• {text}" for _, text in rows)
     _stream_words(msg, on_chunk)
-    return {"matched": False, "reply": "calendar_read", "message": msg,
-            "referenced_attachment": referenced}
+    return {
+        "matched": False, "reply": "calendar_read", "message": msg,
+        "referenced_attachment": referenced,
+        "state": calendar_flow.state_with_calendar_context(
+            "list_events", {"startDate": iso}, [], calendar_context,
+        ),
+    }
 
 
 # Address-book entries that are NOT real people — automated senders, notification
@@ -3572,9 +3593,21 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     ):
         return _mail_bulk_unsupported_reply(referenced)
     if tool == "daily_overview":
-        answer = daily_overview.build_answer(user, now, daily_overview.resolve_overview_date(message, now))
-        return {"matched": False, "reply": "daily_overview", "message": answer,
-                "referenced_attachment": referenced}
+        iso = calendar_flow.resolve_schedule_date(message, now, calendar_context)
+        try:
+            target = date.fromisoformat(iso)
+        except ValueError:
+            target = now.date()
+            iso = target.isoformat()
+        calendar_flow.remember_time_window(calendar_context, iso, "day")
+        answer = daily_overview.build_answer(user, now, target)
+        return {
+            "matched": False, "reply": "daily_overview", "message": answer,
+            "referenced_attachment": referenced,
+            "state": calendar_flow.state_with_calendar_context(
+                None, {"startDate": iso}, [], calendar_context,
+            ),
+        }
     if tool == intent_plan.CLARIFY_DOMAIN:
         msg = intent_plan.CLARIFY_DOMAIN_MESSAGE
         _stream_words(msg, on_chunk)
@@ -3596,7 +3629,9 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
     # empty-state, instead of the client-rendered card list. Gated on the exact
     # read-question phrasing so a plain "what's on my calendar" list is untouched.
     if tool == "calendar_list_events" and calendar_flow.is_calendar_read_query(message):
-        env = _meeting_read_answer(user, message, now, referenced, on_chunk)
+        env = _meeting_read_answer(
+            user, message, now, referenced, on_chunk, calendar_context=calendar_context,
+        )
         if env is not None:
             return env
     # "List/show my contacts", "get me the contact list" -> the whole address
@@ -5120,6 +5155,14 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                 collected, updates, message=reply_for_extract, stage=stage,
             )
         collected = _merge(collected, updates)
+
+    # Schedule reads (list events/tasks, free-busy): message date wins; else
+    # reuse lastWindow from a prior turn ("tomorrow's tasks" → "any meetings?").
+    if getattr(schema, "tool", None) in calendar_flow._SCHEDULE_WINDOW_TOOLS:
+        collected = calendar_flow.apply_schedule_window(
+            reply_for_extract if not _skip_reply_extract else message,
+            collected, calendar_context, now,
+        )
 
     # WAIT_INVITE: "no" / "don't invite" / "skip attendees" is a boolean skip —
     # never treat it as a contact-search query.

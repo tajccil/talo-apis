@@ -72,6 +72,18 @@ _CALENDAR_READ_PATTERNS = (
     re.compile(r"\bdo\s+(?:i|we)\s+have\b.*\b" + _MEETING_NOUN + r"\b", re.I),
     re.compile(r"\bany\s+" + _MEETING_NOUN + r"\b", re.I),
     re.compile(r"\bhow\s+many\s+" + _MEETING_NOUN + r"\b", re.I),
+    # Bare "my meetings" / "what about meetings" after a day was established —
+    # must list, never create (intent_router's bare "meeting" → create).
+    re.compile(r"\b(?:my|the)\s+" + _MEETING_NOUN + r"\b", re.I),
+    re.compile(r"\bwhat\s+(?:about|of)\s+(?:my\s+)?" + _MEETING_NOUN + r"\b", re.I),
+    re.compile(r"\bwhat\s+do\s+i\s+have\s+on\s+" + _MEETING_NOUN + r"\b", re.I),
+    # "today's meetings" / "tomorrow's events" — day-possessive agenda reads.
+    re.compile(
+        r"\b(?:today'?s|tomorrow'?s|tonight'?s|"
+        r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)'?s)\s+"
+        + _MEETING_NOUN + r"\b",
+        re.I,
+    ),
 )
 
 
@@ -311,16 +323,88 @@ def calendar_context_from_state(state: dict | None) -> dict:
     return dict(ctx) if isinstance(ctx, dict) else {}
 
 
+# Tools that read a day/week window (tasks, calendar list, free-busy). Bare
+# follow-ups ("what about meetings?") reuse ``lastWindow`` from a prior turn.
+_SCHEDULE_WINDOW_TOOLS = frozenset({
+    "calendar_list_events", "outlook_calendar_list_events",
+    "calendar_find_free_time", "outlook_calendar_find_free_time",
+    "tasks_list_tasks", "microsoft_todo_list_tasks",
+})
+
+
+def remember_time_window(
+    calendar_context: dict | None, start_date: str | None, range_: str | None = "day",
+) -> None:
+    """Persist the active day/week so a bare schedule follow-up reuses it.
+
+    ponytail: one key (``lastWindow``), same shape as list-events enrichment.
+    """
+    if not isinstance(calendar_context, dict):
+        return
+    iso = (start_date or "").strip()
+    if not iso:
+        return
+    calendar_context["lastWindow"] = {"startDate": iso, "range": range_ or "day"}
+
+
+def resolve_schedule_date(
+    message: str, now: datetime, calendar_context: dict | None = None,
+) -> str:
+    """ISO day for a schedule read: message cue wins, else ``lastWindow``, else today."""
+    iso = slot_filler.resolve_date(message, now)
+    if iso:
+        return iso
+    remembered = ((calendar_context or {}).get("lastWindow") or {}).get("startDate")
+    if remembered:
+        resolved = slot_filler.resolve_date(str(remembered), now) or str(remembered)[:10]
+        if len(resolved) >= 10 and resolved[4] == "-":
+            return resolved[:10]
+    return (now.date() if now else datetime.now().date()).isoformat()
+
+
+def apply_schedule_window(
+    message: str, collected: dict | None, calendar_context: dict | None, now: datetime,
+) -> dict:
+    """Fill ``startDate``/``range`` for a schedule read and remember the window.
+
+    Explicit time cues in ``message`` ("today", "Friday", "next week") always
+    override a carried ``lastWindow``. No cue → reuse the prior window.
+    """
+    out = dict(collected or {})
+    msg_date = slot_filler.resolve_date(message, now)
+    if msg_date:
+        out["startDate"] = msg_date
+    elif not out.get("startDate"):
+        window = (calendar_context or {}).get("lastWindow") or {}
+        if window.get("startDate"):
+            out["startDate"] = window["startDate"]
+        if not out.get("range") and window.get("range"):
+            out["range"] = window["range"]
+    low = (message or "").lower()
+    if not out.get("range") and re.search(
+        r"\b(this week|next week|the week|whole week|upcoming|week)\b", low,
+    ):
+        out["range"] = "week"
+    if out.get("startDate"):
+        remember_time_window(calendar_context, out["startDate"], out.get("range") or "day")
+    return out
+
+
 def seed_from_calendar_context(collected: dict, calendar_context: dict, tool: str) -> dict:
-    """Pre-fill date/title/event_id from conversation memory for cancel/update.
+    """Pre-fill date/title/event_id from conversation memory for cancel/update
+    and bare schedule reads (list events/tasks, free-busy).
 
     Only seeds ``event_id`` when the collected title is empty or a contextual
     pronoun ("it", "that meeting") — never when the user named a different
     event ("delete swimming"), so resolve_event's live search still wins.
     """
     out = dict(collected or {})
-    if tool not in ("calendar_cancel_event", "calendar_update_event",
-                    "outlook_calendar_cancel_event", "outlook_calendar_update_event"):
+    is_resolve = tool in (
+        "calendar_cancel_event", "calendar_update_event",
+        "outlook_calendar_cancel_event", "outlook_calendar_update_event",
+    )
+    is_schedule = tool in _SCHEDULE_WINDOW_TOOLS
+    if not is_resolve and not is_schedule:
         return out
 
     window = calendar_context.get("lastWindow") or {}
@@ -329,7 +413,7 @@ def seed_from_calendar_context(collected: dict, calendar_context: dict, tool: st
     if not out.get("range") and window.get("range"):
         out["range"] = window["range"]
 
-    if not out.get("event_id"):
+    if is_resolve and not out.get("event_id"):
         from app.automation import event_resolution
         ref = event_resolution.single_referenced_event(calendar_context or {})
         title = (out.get("title") or "").strip()
