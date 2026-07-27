@@ -58,6 +58,11 @@ class Conversation(Document):
     # ``state.calendar_context`` still takes precedence when present (it's freshest).
     # See collect_service._recall_calendar_context / _remember_calendar_context.
     calendar_context = DictField()
+    # Versioned typed ConversationState (ActiveResultSet + pending + calendar
+    # scalars). Written alongside ``email_context`` / ``calendar_context`` when
+    # CONTEXT_AWARE_TOOL_ROUTING_V2 is on; legacy fields remain source of truth
+    # when the flag is off. See app.automation.conversation_state.
+    conversation_state_v1 = DictField()
     created_at = DateTimeField(default=utcnow)
     updated_at = DateTimeField(default=utcnow)
 

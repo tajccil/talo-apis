@@ -24,6 +24,7 @@ from app.automation import (
     confirmation,
     conflict_check,
     conversation_context,
+    conversation_state,
     daily_overview,
     destination_travel,
     domain_router,
@@ -232,14 +233,60 @@ def _recall_email_context(conversation_id) -> dict | None:
     """The Gmail search/read results most recently shown in this conversation
     (``{"results": [...], "total"?, "query"?}``), or ``None``. Read-only; never
     raises. See ``app.automation.email_flow`` for why this lives server-side on
-    the Conversation document rather than the client-carried ``state`` dict."""
+    the Conversation document rather than the client-carried ``state`` dict.
+
+    When ``CONTEXT_AWARE_TOOL_ROUTING_V2`` is on, prefer ``conversation_state_v1``
+    (email ActiveResultSet) and fall back to legacy ``email_context``.
+    """
     if not conversation_id:
         return None
     try:
-        conv = Conversation.objects(id=conversation_id).only("email_context").first()
-        return conv.email_context if conv and conv.email_context else None
+        fields = ["email_context"]
+        if conversation_state.routing_v2_enabled():
+            fields.append("conversation_state_v1")
+        conv = Conversation.objects(id=conversation_id).only(*fields).first()
+        if not conv:
+            return None
+        if conversation_state.routing_v2_enabled() and conv.conversation_state_v1:
+            typed = conversation_state.ConversationState.from_dict(
+                conv.conversation_state_v1,
+            )
+            from_v1 = conversation_state.email_context_from_state(typed)
+            if from_v1:
+                return from_v1
+        return conv.email_context if conv.email_context else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def _persist_conversation_state_v1(conversation_id, *, email_ctx=None,
+                                   calendar_ctx=None) -> None:
+    """Best-effort dual-write of typed ConversationState. No-op when flag off."""
+    if not conversation_id or not conversation_state.routing_v2_enabled():
+        return
+    try:
+        conv = Conversation.objects(id=conversation_id).only(
+            "conversation_state_v1", "email_context", "calendar_context",
+            "pending_action",
+        ).first()
+        if not conv:
+            return
+        existing = conversation_state.ConversationState.from_dict(
+            conv.conversation_state_v1,
+        )
+        built = conversation_state.build_state_from_legacy(
+            email_ctx=email_ctx if email_ctx is not None else conv.email_context,
+            calendar_ctx=(
+                calendar_ctx if calendar_ctx is not None else conv.calendar_context
+            ),
+            pending_action=conv.pending_action,
+            existing=existing,
+        )
+        Conversation.objects(id=conversation_id).update_one(
+            set__conversation_state_v1=built.to_dict(),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _remember_email_context(conversation_id, results: list[dict],
@@ -248,7 +295,11 @@ def _remember_email_context(conversation_id, results: list[dict],
     """Persist the compact result list a Gmail search/read just showed, so a
     later "open the latest one" / "summarise the attachment" resolves without
     re-asking which email is meant. Optional ``total`` (mailbox/match count)
-    and ``query`` support pagination honesty. Best-effort; never raises."""
+    and ``query`` support pagination honesty. Best-effort; never raises.
+
+    When ``CONTEXT_AWARE_TOOL_ROUTING_V2`` is on, also dual-writes the typed
+    ``conversation_state_v1`` ActiveResultSet(kind=email_list).
+    """
     if not conversation_id or not results:
         return
     payload: dict = {"results": results}
@@ -262,6 +313,7 @@ def _remember_email_context(conversation_id, results: list[dict],
         )
     except Exception:  # noqa: BLE001
         pass
+    _persist_conversation_state_v1(conversation_id, email_ctx=payload)
 
 
 def _email_ctx_messages(email_ctx: dict | None) -> list[dict]:
@@ -291,8 +343,10 @@ def _cached_email_followup_reply(config, user, message: str, email_ctx: dict,
     else:
         total = len(messages)
 
+    decision_why = None
     if email_flow.is_show_more_emails(message):
         answer = email_flow.pagination_honesty_message(len(messages), total)
+        decision_why = "pagination_honesty"
     elif email_flow.is_email_cache_refinement(message):
         filtered, desc = email_flow.filter_cached_emails(message, messages)
         if not filtered:
@@ -307,6 +361,7 @@ def _cached_email_followup_reply(config, user, message: str, email_ctx: dict,
                 f"From the {len(messages)} displayed emails, "
                 f"{len(filtered)} match {desc}:\n{bullets}"
             )
+        decision_why = "refinement_over_active_email_set"
     elif (email_flow.is_analytical_email_followup(message)
           or email_flow.is_email_list_correction(message)):
         # Correction ("I meant the emails") re-summarises the active list;
@@ -315,8 +370,24 @@ def _cached_email_followup_reply(config, user, message: str, email_ctx: dict,
         answer = read_response.analyze_cached_emails(
             config, q, messages, total=total,
         )
+        decision_why = (
+            "analysis_over_active_email_set"
+            if email_flow.is_analytical_email_followup(message)
+            else "correction_restore_active_email_set"
+        )
     else:
         return None
+
+    if conversation_state.routing_v2_enabled(config):
+        conversation_state.log_tool_decision(conversation_state.ToolDecision(
+            intent="email_cache_followup",
+            source="gmail",
+            why_tool_required=decision_why,
+            active_result_set_id=None,
+            resolved_entity_ids=[
+                m.get("id") for m in messages if m.get("id")
+            ][:20],
+        ))
 
     if on_chunk is not None:
         for word in answer.split(" "):
@@ -357,12 +428,35 @@ _CALENDAR_MEMORY_KEYS = (
 
 def _recall_calendar_context(conversation_id) -> dict | None:
     """The calendar conversation memory stashed server-side, or ``None``.
-    Read-only; never raises — mirrors ``_recall_email_context``."""
+    Read-only; never raises — mirrors ``_recall_email_context``.
+
+    When ``CONTEXT_AWARE_TOOL_ROUTING_V2`` is on and ``conversation_state_v1``
+    has calendar/task ActiveResultSets, merge them over legacy so dual-written
+    list memory stays reachable even if only v1 was updated.
+    """
     if not conversation_id:
         return None
     try:
-        conv = Conversation.objects(id=conversation_id).only("calendar_context").first()
-        return conv.calendar_context if conv and conv.calendar_context else None
+        fields = ["calendar_context"]
+        if conversation_state.routing_v2_enabled():
+            fields.append("conversation_state_v1")
+        conv = Conversation.objects(id=conversation_id).only(*fields).first()
+        if not conv:
+            return None
+        legacy = dict(conv.calendar_context or {}) if conv.calendar_context else {}
+        if conversation_state.routing_v2_enabled() and conv.conversation_state_v1:
+            typed = conversation_state.ConversationState.from_dict(
+                conv.conversation_state_v1,
+            )
+            from_v1 = conversation_state.calendar_context_from_state(typed) or {}
+            # Legacy wins on overlapping scalar keys (freshest client path);
+            # v1 fills list slots when legacy is empty.
+            merged = {**from_v1, **legacy}
+            for list_key in ("last_search_results", "last_incomplete_tasks"):
+                if not legacy.get(list_key) and from_v1.get(list_key):
+                    merged[list_key] = from_v1[list_key]
+            return merged or None
+        return legacy or None
     except Exception:  # noqa: BLE001
         return None
 
@@ -372,7 +466,11 @@ def _remember_calendar_context(conversation_id, calendar_context: dict) -> None:
     follow-up resolves the same event even if the client dropped ``state``.
     Transient keys (pending_* prompts) are deliberately NOT persisted — those
     ride the client ``state`` and are recovered separately via pending_confirm.
-    Best-effort; never raises."""
+    Best-effort; never raises.
+
+    When ``CONTEXT_AWARE_TOOL_ROUTING_V2`` is on, also dual-writes typed
+    calendar/task ActiveResultSets into ``conversation_state_v1``.
+    """
     if not conversation_id or not isinstance(calendar_context, dict):
         return
     memory = {k: calendar_context[k] for k in _CALENDAR_MEMORY_KEYS if calendar_context.get(k)}
@@ -383,6 +481,8 @@ def _remember_calendar_context(conversation_id, calendar_context: dict) -> None:
             Conversation.objects(id=conversation_id).update_one(unset__calendar_context=1)
     except Exception:  # noqa: BLE001
         pass
+    if memory:
+        _persist_conversation_state_v1(conversation_id, calendar_ctx=memory)
 
 
 # --- pending-action persistence (G1) -----------------------------------------
