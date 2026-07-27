@@ -443,6 +443,29 @@ _BULK_TASK_COMPLETE_RE = re.compile(
     re.I,
 )
 
+# Mark-all-read / archive-all-mail — no write capability exists (Gmail is
+# read-only; Outlook Mail has send only). Detected so we refuse clearly
+# instead of re-running list_unread.
+_BULK_MAIL_MUTATE_RE = re.compile(
+    r"\b(?:"
+    r"(?:mark|set)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\s+(?:as\s+)?(?:read|seen)|"
+    r"(?:mark|set)\s+all\s+(?:(?:my|the)\s+)?(?:e-?mails?|mails?|messages?|unread)\s+"
+    r"(?:as\s+)?(?:read|seen)|"
+    r"(?:archive|clear|dismiss)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)"
+    r"\s+(?:(?:my|the)\s+)?(?:e-?mails?|mails?|messages?|unread)|"
+    r"(?:archive|clear|dismiss)\s+(?:(?:my|the)\s+)?(?:all\s+)?(?:unread\s+)?"
+    r"(?:e-?mails?|mails?|messages?)"
+    r")\b",
+    re.I,
+)
+
+# "archive/clear/dismiss all" with no mail noun — only claim with prior mail
+# context (see collect_service), never steal calendar/task clears.
+_BULK_MAIL_AMBIGUOUS_RE = re.compile(
+    r"\b(?:archive|clear|dismiss)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\b",
+    re.I,
+)
+
 _BULK_TITLE_TOKENS = frozenset({
     "all", "everything", "them", "those", "these", "they", "them all",
     "all of them", "all tasks", "every task", "every",
@@ -452,6 +475,31 @@ _BULK_TITLE_TOKENS = frozenset({
 def is_bulk_task_complete(text: str) -> bool:
     """True for 'mark everything/all as done' / 'complete all' style asks."""
     return bool(_BULK_TASK_COMPLETE_RE.search(text or ""))
+
+
+def is_bulk_mail_mutate(text: str) -> bool:
+    """True for 'mark all as read' / 'archive all emails' style asks."""
+    return bool(_BULK_MAIL_MUTATE_RE.search(text or ""))
+
+
+def is_bulk_mail_ambiguous(text: str) -> bool:
+    """True for bare 'archive/clear/dismiss all' (needs prior mail context)."""
+    if is_bulk_task_complete(text) or is_bulk_mail_mutate(text):
+        return False
+    return bool(_BULK_MAIL_AMBIGUOUS_RE.search(text or ""))
+
+
+def classify_bulk_followup(text: str) -> str | None:
+    """Domain-agnostic bulk follow-up: ``task_complete``, ``mail_mutate``, or None.
+
+    Callers bind to a prior result set / refuse unsupported writes — never
+    fall through to the same list/count reply.
+    """
+    if is_bulk_task_complete(text):
+        return "task_complete"
+    if is_bulk_mail_mutate(text):
+        return "mail_mutate"
+    return None
 
 
 def is_bulk_task_title(title: str | None) -> bool:

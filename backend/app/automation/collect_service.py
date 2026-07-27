@@ -1098,12 +1098,18 @@ def _detect_tool(config, message: str, history: str | None = None,
 
     # Domain priority: Tasks beat Contacts (so "add a new task" never becomes a
     # people lookup). Contacts / Email beat knowledge + daily-overview.
-    # Bulk "mark everything as done" is claimed here (before LLM) so a prior
-    # task-list turn cannot be re-run as another list_tasks read.
-    if intent_router.is_bulk_task_complete(message):
+    # Bulk follow-ups ("mark everything as done" / "mark all as read") are
+    # claimed here (before LLM) so a prior list/count turn cannot be re-run.
+    bulk = intent_router.classify_bulk_followup(message)
+    if bulk == "task_complete":
         tool = "tasks_complete_task"
         log.info("detect_tool: bulk_task_complete tool=%s text=%r", tool, (message or "")[:160])
         return tool
+    if bulk == "mail_mutate" or (
+        intent_router.is_bulk_mail_ambiguous(message) and _history_suggests_mail(history)
+    ):
+        log.info("detect_tool: bulk_mail_unsupported text=%r", (message or "")[:160])
+        return "mail_bulk_unsupported"
 
     domain = domain_router.classify(message)
     if domain == domain_router.TASKS:
@@ -2077,6 +2083,49 @@ def _has_prior_task_context(message: str, calendar_context: dict | None,
     return False
 
 
+_MAIL_HISTORY_RE = re.compile(
+    r"\b(?:e-?mails?|mails?|inbox|unread|messages?)\b", re.I,
+)
+
+_MAIL_BULK_UNSUPPORTED_MSG = (
+    "I can search and summarise your mail, but I can't mark messages as "
+    "read, archive, or clear them from here."
+)
+
+
+def _history_suggests_mail(history: str | None) -> bool:
+    """True when recent turns talked about inbox/unread mail."""
+    return bool(history and _MAIL_HISTORY_RE.search(history))
+
+
+def _should_refuse_bulk_mail(message: str, history: str | None = None,
+                             conversation_id: str | None = None) -> bool:
+    """True when a bulk mail write is asked but no mark-read/archive API exists.
+
+    Explicit mark-all-read / archive-all-emails always refuse. Bare
+    archive/clear/dismiss-all only when prior mail context is present — so we
+    never steal a calendar/task clear, and never re-list the same unread set.
+    """
+    if intent_router.is_bulk_task_complete(message):
+        return False
+    if intent_router.is_bulk_mail_mutate(message):
+        return True
+    if not intent_router.is_bulk_mail_ambiguous(message):
+        return False
+    if _history_suggests_mail(history):
+        return True
+    return bool(_recall_email_context(conversation_id))
+
+
+def _mail_bulk_unsupported_reply(referenced=None) -> dict:
+    return {
+        "matched": False,
+        "reply": "mail_bulk_unsupported",
+        "message": _MAIL_BULK_UNSUPPORTED_MSG,
+        "referenced_attachment": referenced,
+    }
+
+
 def remember_incomplete_tasks(calendar_context: dict | None, tasks: list | None,
                               service: str = "tasks") -> dict:
     """Store the incomplete set from a list/count so bulk-complete can bind."""
@@ -2443,6 +2492,10 @@ _KIND_HUMAN_COPY = {
     ),
     "attendee_email": "What's the email address for that attendee?",
     "gmail_read_only": "Gmail is read-only here, so I can't send mail.",
+    "mail_bulk_unsupported": (
+        "I can search and summarise your mail, but I can't mark messages as "
+        "read, archive, or clear them from here."
+    ),
     "contacts_search": "Here's what I found in Contacts:",
     "contacts_list": "Here are your contacts:",
     "schedule_conflict": "That time conflicts with something on your calendar.",
@@ -3512,6 +3565,12 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         # recall-shaped request ("emails from Taj") still does a live search
         # instead of dead-ending on an empty answer.
         tool = _detect_tool(config, message, history=history_text, now=now, skip_knowledge=True)
+    # Bulk mark-read / archive / clear — no mail write API (Gmail read-only;
+    # Outlook send-only). Refuse clearly instead of re-listing unread.
+    if tool == "mail_bulk_unsupported" or _should_refuse_bulk_mail(
+        message, history_text, conversation_id,
+    ):
+        return _mail_bulk_unsupported_reply(referenced)
     if tool == "daily_overview":
         answer = daily_overview.build_answer(user, now, daily_overview.resolve_overview_date(message, now))
         return {"matched": False, "reply": "daily_overview", "message": answer,
@@ -4404,6 +4463,13 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             if details:
                 return {"matched": False, "reply": "event_details",
                         "message": details, "referenced_attachment": referenced}
+
+    # Bulk mail writes (mark-all-read / archive-all) are unsupported — refuse
+    # before list_unread / LLM can re-dump the same inbox. Tasks bulk-complete
+    # is claimed inside _detect_tool instead.
+    if not mid_collection and not resuming_provider and not resuming_contact_write:
+        if _should_refuse_bulk_mail(message, history_text, conversation_id):
+            return _mail_bulk_unsupported_reply(referenced)
 
     # If the user is asking about a file they uploaded (e.g. "what's in this?"),
     # read it with Gemini and answer — instead of falling through to intent
