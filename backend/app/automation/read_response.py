@@ -123,18 +123,41 @@ def _needs_attention(m: dict) -> bool:
 
 _UNREAD_SYSTEM = (
     "You summarise a user's UNREAD emails, summary-first, like a helpful assistant. "
-    "First sentence: the total unread count. Then bullet ONLY the emails that look "
-    "like they need the user's attention (a real person writing to them, a security/"
-    "verification code, a failed delivery, an invoice) as '• Sender — Subject'. Fold "
-    "the automated rest (LinkedIn, DMARC reports, newsletters, no-reply notifications) "
-    "into ONE short line with counts per source (e.g. '5 from LinkedIn, 3 DMARC "
-    "reports') — do NOT bullet them individually. If nothing needs attention, say so "
-    "plainly. End by offering the full list. Use ONLY the emails provided — never "
-    "invent senders, subjects, or counts. Be concise; no preamble."
+    "The user prompt gives Total unread count — that number is AUTHORITATIVE. Open "
+    "with exactly 'You have N unread emails.' (or 'at least N' when told the count "
+    "is approximate). The JSON list is only a sample page — its length is NOT the "
+    "mailbox total; never report the page size when Total unread count differs. "
+    "Then bullet ONLY the emails that look like they need the user's attention "
+    "(a real person writing to them, a security/verification code, a failed "
+    "delivery, an invoice) as '• Sender — Subject'. Fold the automated rest "
+    "(LinkedIn, DMARC reports, newsletters, no-reply notifications) into ONE short "
+    "line with counts per source (e.g. '5 from LinkedIn, 3 DMARC reports') — do "
+    "NOT bullet them individually. If nothing needs attention, say so plainly. "
+    "End by offering the full list. Use ONLY the emails provided for senders and "
+    "subjects — never invent those. Be concise; no preamble."
+)
+
+_LEADING_UNREAD_COUNT_RE = re.compile(
+    r"^\s*you have (?:at least )?\d+ unread emails?[.!]?\s*",
+    re.I,
 )
 
 
-def _deterministic_unread_summary(messages: list[dict], total: int) -> str:
+def _unread_count_lead(n: int, *, exact: bool) -> str:
+    """Authoritative first sentence — never derived from page length alone."""
+    if exact:
+        return f"You have {n} unread email{'s' if n != 1 else ''}."
+    return f"You have at least {n} unread email{'s' if n != 1 else ''}."
+
+
+def _force_unread_lead(text: str, lead: str) -> str:
+    """Replace any model-invented count lead with the authoritative one."""
+    rest = _LEADING_UNREAD_COUNT_RE.sub("", (text or "").strip(), count=1).lstrip("\n")
+    return f"{lead}\n\n{rest}" if rest else lead
+
+
+def _deterministic_unread_summary(messages: list[dict], total: int,
+                                  *, exact: bool = True) -> str:
     attention: list[dict] = []
     groups: dict[str, int] = {}
     for m in messages:
@@ -143,7 +166,7 @@ def _deterministic_unread_summary(messages: list[dict], total: int) -> str:
             attention.append(m)
         else:
             groups[label] = groups.get(label, 0) + 1
-    parts = [f"You have {total} unread email{'s' if total != 1 else ''}."]
+    parts = [_unread_count_lead(total, exact=exact)]
     if attention:
         bullets = "\n".join(
             f"• {m.get('from') or m.get('sender') or 'Unknown'} — "
@@ -166,20 +189,39 @@ def summarize_unread_email(config, question: str, messages: list[dict],
                            total: int | None = None) -> str:
     """Summary-first unread reply: total count first, actionable emails
     bulleted, automated mail grouped to one line with counts, full list only
-    on explicit request (LLM, else deterministic)."""
+    on explicit request (LLM, else deterministic).
+
+    ``total`` is the mailbox unread count (e.g. Gmail ``threadsUnread``). The
+    ``messages`` list is only a listing page — never treat ``len(messages)`` as
+    the full unread total. When ``total`` is missing, say "at least N" from the
+    page rather than implying the page size is the whole mailbox.
+    """
     if not messages:
         return empty_state_email(question or "unread")
-    n = max(total or 0, len(messages))
+    page_n = len(messages)
+    if total is not None:
+        n = max(int(total), page_n)
+        exact = True
+    else:
+        n = page_n
+        exact = False
+    lead = _unread_count_lead(n, exact=exact)
     compact = [
         {"from": m.get("from") or m.get("sender"), "subject": m.get("subject"),
          "date": m.get("date")}
         for m in messages
     ]
-    prompt = (f"User asked: {question!r}\nTotal unread count: {n}\n\n"
-              f"Emails (JSON):\n{json.dumps(compact, ensure_ascii=False)}")
-    return (llm_extractor.summarize(config, _UNREAD_SYSTEM, prompt)
-            or _deterministic_unread_summary(messages, n))
-
+    approx = "" if exact else " (approximate — say 'at least'; JSON length is only a page)"
+    prompt = (
+        f"User asked: {question!r}\n"
+        f"Total unread count (AUTHORITATIVE): {n}{approx}\n\n"
+        f"Emails sample page (JSON — NOT the full mailbox):\n"
+        f"{json.dumps(compact, ensure_ascii=False)}"
+    )
+    llm = llm_extractor.summarize(config, _UNREAD_SYSTEM, prompt)
+    if llm:
+        return _force_unread_lead(llm, lead)
+    return _deterministic_unread_summary(messages, n, exact=exact)
 
 def summarize_email(config, question: str, messages: list[dict],
                     total: int | None = None) -> str:

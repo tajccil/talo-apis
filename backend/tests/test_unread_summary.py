@@ -34,8 +34,9 @@ ALL_AUTOMATED = [LINKEDIN_1, LINKEDIN_2, DMARC, NEWSLETTER]
 # --- deterministic summary shape ---------------------------------------------
 
 def test_mixed_unread_gets_summary_not_raw_list():
+    # No total → "at least N" from the page (page size is not the mailbox).
     msg = read_response.summarize_email(CFG, "what are my unread mails?", MIXED)
-    assert msg.startswith("You have 5 unread emails.")
+    assert msg.startswith("You have at least 5 unread emails.")
     # Actionable (personal) mail is bulleted; automated mail is NOT.
     assert "• Prakash Mamidi" in msg
     assert "• LinkedIn" not in msg and "You appeared in 9 searches" not in msg
@@ -48,7 +49,7 @@ def test_mixed_unread_gets_summary_not_raw_list():
 
 def test_all_automated_says_nothing_needs_action():
     msg = read_response.summarize_email(CFG, "any unread emails?", ALL_AUTOMATED)
-    assert msg.startswith("You have 4 unread emails.")
+    assert msg.startswith("You have at least 4 unread emails.")
     assert "needs action" in msg
     assert "•" not in msg  # nothing itemised
     assert "2 LinkedIn notifications" in msg and "1 DMARC report" in msg
@@ -70,6 +71,41 @@ def test_empty_unread_says_caught_up():
 def test_true_total_wins_over_page_length():
     msg = read_response.summarize_email(CFG, "unread emails?", MIXED, total=15)
     assert msg.startswith("You have 15 unread emails.")
+
+
+def test_page_of_ten_with_total_116_leads_with_116():
+    """Regression: listing page is max_results=10; badge total is threadsUnread."""
+    page = [{"from": f"Sender {i} <s{i}@ex.com>", "subject": f"Subj {i}",
+             "date": "2026-07-19"} for i in range(10)]
+    msg = read_response.summarize_email(
+        CFG, "can you tell me what are my unread emails are", page, total=116,
+    )
+    assert msg.startswith("You have 116 unread emails.")
+    assert not msg.split("\n", 1)[0].startswith("You have 10 ")
+
+
+def test_missing_total_says_at_least_page_size():
+    page = [{"from": f"s{i}", "subject": f"t{i}"} for i in range(10)]
+    msg = read_response.summarize_email(CFG, "unread emails?", page, total=None)
+    assert msg.startswith("You have at least 10 unread emails.")
+
+
+def test_llm_invented_page_count_is_rewritten(monkeypatch):
+    """LLM often echoes len(JSON) as '10'; we force the authoritative lead."""
+    page = [{"from": f"s{i}", "subject": f"t{i}"} for i in range(10)]
+    monkeypatch.setattr(
+        "app.automation.llm_extractor.summarize",
+        lambda *a, **k: (
+            "You have 10 unread emails.\n\n"
+            "Worth a look:\n• s0 — t0\n\nWant the full list?"
+        ),
+    )
+    msg = read_response.summarize_unread_email(
+        CFG, "what are my unread emails?", page, total=116,
+    )
+    assert msg.startswith("You have 116 unread emails.")
+    assert "• s0 — t0" in msg
+    assert "You have 10 unread" not in msg
 
 
 def test_otp_from_automated_sender_still_highlighted():
