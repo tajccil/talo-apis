@@ -779,11 +779,15 @@ def _handle_connect(state: dict, tokens: dict, granted: list[str]):
     connected_sub = (claims or {}).get("sub")
     sub = connected_sub or user.google_subject_id
 
+    scopes_to_store = [gauth.normalize_google_scope(s) for s in granted if s]
+    if not scopes_to_store:
+        scopes_to_store = gauth.resolve_granted_scopes(tokens)
+
     token_manager.save_connection(
         user=user,
         provider_account_id=sub,
         refresh_token=tokens.get("refresh_token"),
-        scopes=granted,
+        scopes=scopes_to_store,
         access_token=tokens.get("access_token"),
         expires_in=tokens.get("expires_in"),
     )

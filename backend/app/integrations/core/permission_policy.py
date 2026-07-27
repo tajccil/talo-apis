@@ -7,7 +7,30 @@ confirmation flag enforced at the call sites (API / automation / MCP).
 from __future__ import annotations
 
 from app.integrations.core import scope_registry
+from app.integrations.google import auth as gauth
 from app.models import CONNECTION_ACTIVE, ConnectedAccount
+
+# Mirror microsoft.auth qualification (avoid importing msauth — circular).
+_MS_OIDC_SCOPES = frozenset({"openid", "profile", "email", "offline_access"})
+_MS_GRAPH_RESOURCE = "https://graph.microsoft.com/"
+
+
+def _normalize_scope(scope: str, provider: str) -> str:
+    if provider == "google":
+        return gauth.normalize_google_scope(scope)
+    if provider == "microsoft":
+        if not scope or scope in _MS_OIDC_SCOPES or "://" in scope:
+            return scope
+        return _MS_GRAPH_RESOURCE + scope
+    return scope
+
+
+def _granted_scope_set(account: ConnectedAccount) -> set[str]:
+    return {
+        _normalize_scope(s, account.provider)
+        for s in (account.granted_scopes or [])
+        if s
+    }
 
 
 class IntegrationError(Exception):
@@ -85,7 +108,12 @@ def has_service(user, service_key: str) -> bool:
     account = get_connected_account(user, provider=svc.provider)
     if not account or account.connection_status != CONNECTION_ACTIVE:
         return False
-    return account.has_scopes(scope_registry.required_scopes_for(service_key))
+    granted = _granted_scope_set(account)
+    required = [
+        _normalize_scope(s, svc.provider)
+        for s in scope_registry.required_scopes_for(service_key)
+    ]
+    return all(s in granted for s in required)
 
 
 def require_connected_service(user, service_key: str) -> ConnectedAccount | None:
@@ -97,9 +125,13 @@ def require_connected_service(user, service_key: str) -> ConnectedAccount | None
     account = get_connected_account(user, provider=svc.provider)
     if not account or account.connection_status != CONNECTION_ACTIVE:
         raise NotConnectedError(f"{svc.label} is not connected.", service=service_key)
-    required = scope_registry.required_scopes_for(service_key)
-    if not account.has_scopes(required):
-        missing = [s for s in required if s not in set(account.granted_scopes or [])]
+    granted = _granted_scope_set(account)
+    required = [
+        _normalize_scope(s, svc.provider)
+        for s in scope_registry.required_scopes_for(service_key)
+    ]
+    if not all(s in granted for s in required):
+        missing = [s for s in required if s not in granted]
         raise MissingScopeError(
             f"{svc.label} is connected but missing required permissions. Reconnect to grant them.",
             service=service_key,
@@ -129,8 +161,10 @@ def require_scopes(user, service_key: str, scopes: list[str]) -> ConnectedAccoun
     account = get_connected_account(user, provider=svc.provider)
     if not account or account.connection_status != CONNECTION_ACTIVE:
         raise NotConnectedError(f"{svc.label} is not connected.", service=service_key)
-    if not account.has_scopes(scopes):
-        missing = [s for s in scopes if s not in set(account.granted_scopes or [])]
+    granted = _granted_scope_set(account)
+    required = [_normalize_scope(s, svc.provider) for s in scopes]
+    if not all(s in granted for s in required):
+        missing = [s for s in required if s not in granted]
         raise MissingScopeError(
             f"{svc.label} is connected, but you haven't granted permission for this specific "
             "action yet. Reconnect and approve the additional permission to continue.",

@@ -51,9 +51,13 @@ def save_connection(
 
     if refresh_token:
         account.encrypted_refresh_token = crypto.encrypt(refresh_token)
-
-    merged = sorted(set(account.granted_scopes or []) | set(scopes or []))
-    account.granted_scopes = merged
+        # A new refresh token is authoritative for the grant. Merging with prior
+        # Mongo scopes caused phantom "connected" services after incremental
+        # native Link replaced the RT with a narrower scope set.
+        account.granted_scopes = sorted(set(scopes or []))
+    else:
+        # Access-token-only update (no new RT): keep accumulating scopes.
+        account.granted_scopes = sorted(set(account.granted_scopes or []) | set(scopes or []))
     account.connection_status = CONNECTION_ACTIVE
 
     expiry = None

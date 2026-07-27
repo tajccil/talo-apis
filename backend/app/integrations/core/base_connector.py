@@ -331,15 +331,23 @@ class GoogleConnector(BaseConnector):
         except Exception:
             detail = None
 
-        # A safety net for any scope gap the per-action pre-flight check in
-        # `validate_permissions` didn't anticipate: Google's 403 for a missing
-        # OAuth scope always uses this exact wording, regardless of which API
-        # it's for. Translate it into an actionable "reconnect" message
-        # instead of leaking Google's raw error text to the user.
+        # Google's 403 for a missing OAuth scope. Drop only this service's
+        # scopes (not the whole grant from tokeninfo — access tokens can be a
+        # subset and a full replace was wiping Gmail after a Calendar 403).
         if status == 403 and detail and "insufficient authentication scopes" in detail.lower():
+            account = self.account()
+            if account is not None:
+                try:
+                    token_manager.forget_service_scopes(account, self.service_key)
+                except Exception:
+                    log.warning(
+                        "connector: failed to drop scopes for %s after 403",
+                        self.service_key,
+                        exc_info=True,
+                    )
             return pp.MissingScopeError(
-                f"{self.label} is connected, but you haven't granted the permission this action "
-                "needs yet. Please reconnect and approve the additional permission to continue.",
+                f"{self.label} needs a fresh Link in Connect Apps — the current Google token "
+                "is missing the permission this action needs. Tap Link again and approve access.",
                 service=self.service_key,
             )
 

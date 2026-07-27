@@ -30,9 +30,13 @@ from app.integrations.core import crypto
 
 AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
+TOKENINFO_URI = "https://oauth2.googleapis.com/tokeninfo"
 
 FLOW_SIGNIN = "signin"
 FLOW_CONNECT = "connect"
+
+_GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/"
+_OIDC_SCOPES = frozenset({"openid", "email", "profile", "offline_access"})
 
 # Personal Google accounts — do not set OAuth ``hd`` (hosted-domain) for these.
 _CONSUMER_EMAIL_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
@@ -229,5 +233,49 @@ def verify_id_token(token: str) -> dict:
     raise ValueError("Invalid Google id_token.") from last_error
 
 
+def normalize_google_scope(scope: str) -> str:
+    """Canonical Google scope URL (accepts bare ``gmail.readonly`` too)."""
+    s = (scope or "").strip()
+    if not s or s in _OIDC_SCOPES or "://" in s:
+        return s
+    return _GOOGLE_SCOPE_PREFIX + s.removeprefix(_GOOGLE_SCOPE_PREFIX)
+
+
 def granted_scope_list(token_response: dict) -> list[str]:
-    return [s for s in token_response.get("scope", "").split(" ") if s]
+    return [
+        normalize_google_scope(s)
+        for s in (token_response.get("scope") or "").split(" ")
+        if s
+    ]
+
+
+def scopes_from_access_token(access_token: str) -> list[str]:
+    """Resolve granted scopes via tokeninfo when the token response omits ``scope``."""
+    if not access_token:
+        return []
+    resp = requests.get(
+        TOKENINFO_URI,
+        params={"access_token": access_token},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return [
+        normalize_google_scope(s)
+        for s in (data.get("scope") or "").split(" ")
+        if s
+    ]
+
+
+def resolve_granted_scopes(token_response: dict) -> list[str]:
+    """Scopes actually on the grant — never invent service scopes client-side."""
+    granted = granted_scope_list(token_response)
+    if granted:
+        return sorted(set(granted))
+    access = token_response.get("access_token")
+    if not access:
+        return []
+    try:
+        return sorted(set(scopes_from_access_token(access)))
+    except Exception:
+        return []

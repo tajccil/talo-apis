@@ -212,10 +212,33 @@ def connect_native(service: str):
                 "message": "Pick the same Google account you use to sign in to Talo.",
             }), 409
 
-    granted = gauth.granted_scope_list(tokens)
-    # Ensure the service scopes we asked for are recorded even if Google omits
-    # some from the token response scope string (still in the grant).
-    granted = sorted(set(granted) | set(svc.scopes))
+    # Only persist scopes Google actually issued. Inventing svc.scopes here made
+    # has_service() true while the access token lacked them → chat false
+    # "connected but you haven't granted…".
+    granted = gauth.resolve_granted_scopes(tokens)
+    required = [
+        gauth.normalize_google_scope(s)
+        for s in scope_registry.required_scopes_for(service)
+    ]
+    granted_set = set(granted)
+    if required and not all(r in granted_set for r in required):
+        missing = [r for r in required if r not in granted_set]
+        current_app.logger.warning(
+            "google native connect: service=%s missing scopes=%s granted=%s",
+            service,
+            missing,
+            granted,
+        )
+        return jsonify({
+            "error": "missing_scope",
+            "message": (
+                f"{svc.label} authorization finished, but Google did not grant "
+                "the required permission. Tap Link again and approve all requested access."
+            ),
+            "missing": missing,
+            "granted": granted,
+        }), 409
+
     sub = (claims or {}).get("sub") or g.current_user.google_subject_id
     if not sub:
         return jsonify({
@@ -225,6 +248,8 @@ def connect_native(service: str):
 
     from app.integrations.core import token_manager
 
+    # Persist scopes Google returned on this code exchange. A new refresh_token
+    # replaces prior granted_scopes (see token_manager.save_connection).
     token_manager.save_connection(
         user=g.current_user,
         provider_account_id=sub,

@@ -705,3 +705,114 @@ def test_native_connect_rejects_account_mismatch(
     assert r.status_code == 409
     assert r.get_json()["error"] == "google_account_mismatch"
     assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
+
+
+def test_save_connection_new_refresh_token_replaces_scopes_not_merge(
+    app, make_user, connect_account
+):
+    """New RT must not keep phantom scopes from a prior narrower grant merge."""
+    from app.integrations.core import token_manager
+
+    user = make_user()
+    gmail = "https://www.googleapis.com/auth/gmail.readonly"
+    calendar = "https://www.googleapis.com/auth/calendar.events"
+    connect_account(user, [gmail, calendar])
+
+    token_manager.save_connection(
+        user=user,
+        provider_account_id=user.google_subject_id,
+        refresh_token="rt-new-narrow",
+        scopes=[calendar],
+        access_token="at",
+        expires_in=3600,
+    )
+    account = ConnectedAccount.objects(user_id=str(user.id)).first()
+    assert account.granted_scopes == [calendar]
+    assert gmail not in account.granted_scopes
+
+
+def test_native_connect_second_service_keeps_only_token_scopes(
+    client, app, make_user, auth_headers, monkeypatch, connect_account
+):
+    """Gmail Link after Calendar must persist the token's full scope list."""
+    user = make_user(email="taj@cortexcraft.com", sub="sub-talo")
+    cal = "https://www.googleapis.com/auth/calendar.events"
+    gmail = "https://www.googleapis.com/auth/gmail.readonly"
+    connect_account(user, [cal])
+
+    monkeypatch.setattr(gauth, "exchange_server_auth_code", lambda code: {
+        "access_token": "at",
+        "refresh_token": "rt-gmail",
+        "expires_in": 3600,
+        "scope": f"{cal} {gmail} openid email",
+        "id_token": "idtok",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-talo",
+        "email": "taj@cortexcraft.com",
+        "hd": "cortexcraft.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.post(
+        "/api/connections/gmail/connect/native",
+        headers=auth_headers(user),
+        json={"server_auth_code": "server-code", "id_token": "idtok"},
+    )
+    assert r.status_code == 200
+    account = ConnectedAccount.objects(user_id=str(user.id)).first()
+    assert cal in account.granted_scopes
+    assert gmail in account.granted_scopes
+
+
+def test_native_connect_does_not_invent_scopes_when_token_lacks_them(
+    client, app, make_user, auth_headers, monkeypatch
+):
+    """Regression: false 'connected but haven't granted' after Gmail Link.
+
+    Inventing registry scopes into granted_scopes made has_service(gmail) true
+    while the access token only had openid/email — chat then hit Google 403.
+    """
+    user = make_user(email="taj@cortexcraft.com", sub="sub-talo")
+    monkeypatch.setattr(gauth, "exchange_server_auth_code", lambda code: {
+        "access_token": "at",
+        "refresh_token": "rt-native",
+        "expires_in": 3600,
+        "scope": "openid email profile",
+        "id_token": "idtok",
+    })
+    monkeypatch.setattr(gauth, "verify_id_token", lambda t: {
+        "sub": "sub-talo",
+        "email": "taj@cortexcraft.com",
+        "hd": "cortexcraft.com",
+        "iss": "https://accounts.google.com",
+    })
+
+    r = client.post(
+        "/api/connections/gmail/connect/native",
+        headers=auth_headers(user),
+        json={"server_auth_code": "server-code", "id_token": "idtok"},
+    )
+    assert r.status_code == 409
+    assert r.get_json()["error"] == "missing_scope"
+    assert ConnectedAccount.objects(user_id=str(user.id)).first() is None
+
+
+def test_gmail_connected_with_scopes_allows_service_and_triage_preflight(
+    app, make_user, connect_account
+):
+    """connected + gmail.readonly ⇒ has_service and require_connected succeed."""
+    from app.integrations.core import permission_policy as pp
+
+    user = make_user()
+    gmail_scope = "https://www.googleapis.com/auth/gmail.readonly"
+    connect_account(user, [gmail_scope])
+
+    assert pp.has_service(user, "gmail") is True
+    account = pp.require_connected_service(user, "gmail")
+    assert account is not None
+    # Short-form scope strings must not false-negative.
+    account.granted_scopes = ["gmail.readonly"]
+    account.save()
+    assert pp.has_service(user, "gmail") is True
+    pp.require_connected_service(user, "gmail")
