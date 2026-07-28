@@ -20,17 +20,21 @@ from app.automation import (
     attachment_qa,
     attendee_resolution,
     calendar_flow,
+    calendar_followup,
     chat_reply,
     confirmation,
     conflict_check,
+    context_metrics,
     conversation_context,
     conversation_state,
     daily_overview,
     destination_travel,
     domain_router,
+    email_calendar_bridge,
     email_flow,
     event_resolution,
     execution_policy,
+    follow_up_classifier,
     free_time,
     gmail_query,
     intent_plan,
@@ -4369,6 +4373,57 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # attached its own new file (handled above) so a fresh upload always wins.
     if not attached_objs:
         email_ctx = _recall_email_context(conversation_id)
+        calendar_ctx_early = _recall_calendar_context(conversation_id) or {}
+
+        # PR3: classify follow-up when V2 on (drives metrics + shadow); never
+        # sole-gates the legacy short-circuit — email cache path stays authoritative.
+        if conversation_state.routing_v2_enabled(config):
+            has_email = bool((email_ctx or {}).get("results"))
+            has_cal = bool(
+                calendar_followup.events_from_calendar_context(calendar_ctx_early)
+            )
+            active_src = (
+                "gmail" if has_email else ("calendar" if has_cal else None)
+            )
+            decision = follow_up_classifier.classify(
+                message,
+                active_source=active_src,
+                has_active_result_set=has_email or has_cal,
+            )
+            conversation_state.log_tool_decision(conversation_state.ToolDecision(
+                intent=decision.intent,
+                source=decision.source_hint,
+                why_tool_required=decision.reason,
+            ))
+
+        # PR6: email → calendar (explicit workflow). Seed create HITL; no invented times.
+        if email_calendar_bridge.is_email_to_calendar_ask(message) and email_ctx:
+            source = email_calendar_bridge.resolve_source_email(message, email_ctx)
+            if source is None:
+                context_metrics.incr("context.clarification", kind="email_to_calendar")
+                msg = email_calendar_bridge.ambiguity_message(email_ctx)
+                return {
+                    "matched": False, "reply": "clarify_email_for_calendar",
+                    "message": msg, "referenced_attachment": referenced,
+                }
+            collected, cal_ctx, ask = email_calendar_bridge.seed_create_event_state(
+                source, calendar_context=calendar_ctx_early,
+            )
+            context_metrics.incr(
+                "context.email_to_calendar",
+                message_id=collected.get("source_email_id"),
+            )
+            env = email_calendar_bridge.build_collect_envelope(
+                collected=collected, calendar_context=cal_ctx, ask=ask,
+                referenced=referenced,
+            )
+            if conversation_id:
+                try:
+                    _remember_calendar_context(conversation_id, cal_ctx)
+                except Exception:  # noqa: BLE001
+                    pass
+            return env
+
         # Analytical / correction / refinement / show-more over activeEmailResults:
         # reuse the remembered set — never rebuild a keyword search from
         # conversational filler ("deal", "important", "matter", "listed", "them").
@@ -4376,6 +4431,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             config, user, message, email_ctx or {}, referenced, on_chunk,
         ) if email_ctx else None
         if cached is not None:
+            context_metrics.incr("context.reuse", source="gmail")
+            if conversation_state.routing_v2_enabled(config):
+                follow_up_classifier.shadow_compare(
+                    follow_up_classifier.classify(
+                        message, active_source="gmail", has_active_result_set=True,
+                    ),
+                    follow_up_classifier.legacy_route_label(used_email_cache=True),
+                    config=config,
+                )
             return cached
         prior_email = email_flow.resolve_referenced_email(message, email_ctx)
         if prior_email and prior_email.get("message_id"):
@@ -4390,8 +4454,29 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
                     answer = f"From {sender} — {subject}\n\n{snippet}"
                 else:
                     answer = f"That's the email from {sender}: {subject}."
+            context_metrics.incr("context.reuse", source="gmail", kind="inspection")
             return {"matched": False, "reply": "email_reply", "message": answer,
                     "referenced_attachment": referenced}
+
+        # PR4: calendar list analysis / show-more over last_search_results.
+        cal_events = calendar_followup.events_from_calendar_context(calendar_ctx_early)
+        if cal_events and calendar_followup.is_show_more_events(message):
+            context_metrics.incr("context.reuse", source="calendar", kind="pagination")
+            return {
+                "matched": False, "reply": "calendar_result",
+                "message": calendar_followup.pagination_honesty(len(cal_events)),
+                "referenced_attachment": referenced,
+            }
+        if cal_events and calendar_followup.is_analytical_calendar_followup(message):
+            answer = calendar_followup.analyze_cached_events(message, cal_events)
+            context_metrics.incr("context.reuse", source="calendar", kind="analysis")
+            if on_chunk is not None:
+                for word in answer.split(" "):
+                    on_chunk(word + " ")
+            return {
+                "matched": False, "reply": "calendar_result", "message": answer,
+                "referenced_attachment": referenced,
+            }
 
     carried_schema = intent_schemas.for_intent(state["intent"]) if state.get("intent") else None
     carried_collected = dict(state.get("collected") or {})
