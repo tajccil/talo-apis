@@ -4623,6 +4623,36 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
              or resuming_attendee_confirm or resuming_attendee_email or resuming_delete_scope)
     )
 
+    # Email→calendar HITL: user rejects "from that email" or starts an explicit
+    # fresh create — drop the email seed before classify_turn treats "No,…" as a
+    # slot correction (which would keep the email subject as title).
+    if (
+        mid_collection
+        and carried_schema
+        and carried_schema.intent == "create_calendar_event"
+        and email_calendar_bridge.should_abandon_email_calendar_bridge(
+            message,
+            collected=carried_collected,
+            calendar_context=calendar_context,
+        )
+    ):
+        context_metrics.incr("context.email_to_calendar", outcome="abandoned")
+        _, calendar_context = email_calendar_bridge.clear_email_calendar_seed(
+            carried_collected, calendar_context,
+        )
+        _remember_pending_action(
+            conversation_id, carried_schema.intent, carried_collected,
+            list(state.get("asked") or []),
+        )
+        _clear_pending_confirm(conversation_id)
+        carried_schema, carried_collected = None, {}
+        mid_collection = False
+        if conversation_id:
+            try:
+                _remember_calendar_context(conversation_id, calendar_context)
+            except Exception:  # noqa: BLE001
+                pass
+
     # Conversation decision layer: re-evaluate every message before cancel /
     # resume / tool routing. Classifies only — existing handlers still execute.
     if resuming_conflict:

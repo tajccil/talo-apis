@@ -5,6 +5,11 @@ meeting to the calendar, seed ``create_calendar_event`` from **supported**
 fields only (subject → title; never invent date/time/attendees from subject
 guesses). Missing critical slots are asked via the existing HITL collect path.
 Preserves ``source_email`` on calendar memory / collected for later linking.
+
+Fresh ``create a (new) calendar event called … tomorrow from …`` must **not**
+enter this bridge just because email_context is active — that is a normal
+calendar create. Bridge only when the user references the email (or uses a
+bare add-to-calendar phrase without their own title/time).
 """
 from __future__ import annotations
 
@@ -21,6 +26,46 @@ _ADD_TO_CALENDAR_RE = re.compile(
     re.I,
 )
 
+# Explicit link to a remembered email ("from that email", "add this email…").
+_EMAIL_SOURCE_REF_RE = re.compile(
+    r"\b(?:from|via)\s+(?:that|this|the|an?\s+)?e-?mails?\b"
+    r"|\b(?:that|this|the)\s+e-?mail\b"
+    r"|\badd\s+(?:that|this|the)\s+(?:e-?mail|one)\b"
+    r"|\bschedule\s+(?:that|this|the)\s+e-?mail\b",
+    re.I,
+)
+
+# Fresh create with the user's own title and/or when+time — not email subject.
+_CREATE_EVENT_NOUN_RE = re.compile(
+    r"\b(?:create|add|schedule|book)\s+(?:a\s+)?(?:new\s+)?"
+    r"(?:calendar\s+)?(?:event|meeting|appointment)\b",
+    re.I,
+)
+_CALLED_OR_QUOTED_TITLE_RE = re.compile(
+    r"(?:called|titled|named|title(?:d)?)\s+[\"'\u201c\u201d]?[^\n\"']{2,80}"
+    r"|[\"'\u201c\u201d][^\n\"']{2,80}[\"'\u201c\u201d]",
+    re.I,
+)
+_WHEN_CUE_RE = re.compile(
+    r"\b(?:tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday|next\s+week|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\b",
+    re.I,
+)
+_TIME_CUE_RE = re.compile(
+    r"\b(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|"
+    r"from\s+\d{1,2}|at\s+\d{1,2}|noon|midnight)\b",
+    re.I,
+)
+
+# User rejects seeding from email mid-HITL ("No, I don't want … from an email").
+_BRIDGE_REJECT_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|not)\s+want\b.{0,60}\bfrom\s+(?:an?\s+|that\s+|the\s+|this\s+)?e-?mail\b"
+    r"|\bnot\s+from\s+(?:an?\s+|that\s+|the\s+|this\s+)?e-?mail\b"
+    r"|\b(?:ignore|skip|forget)\s+(?:the\s+|that\s+|this\s+)?e-?mail\b"
+    r"|\bno[,.]?\s+.{0,40}\bfrom\s+(?:an?\s+|that\s+|the\s+)?e-?mail\b",
+    re.I,
+)
+
 # Subject patterns that look like a meeting invite — still do NOT invent times.
 _MEETINGISH_SUBJ_RE = re.compile(
     r"\b(?:meeting|invite|invitation|sync|call|standup|deadline|due)\b",
@@ -28,12 +73,78 @@ _MEETINGISH_SUBJ_RE = re.compile(
 )
 
 
+def references_source_email(message: str) -> bool:
+    """True when the user explicitly ties the ask to a remembered email."""
+    return bool(_EMAIL_SOURCE_REF_RE.search((message or "").strip()))
+
+
+def is_explicit_fresh_calendar_create(message: str) -> bool:
+    """True for a brand-new event create with the user's title and/or when+time.
+
+    ``create a new calendar event called "X" tomorrow from 3–4 PM`` must beat
+    the email→calendar bridge when email_context is merely active.
+    """
+    text = (message or "").strip()
+    if not text or not _CREATE_EVENT_NOUN_RE.search(text):
+        return False
+    has_title = bool(_CALLED_OR_QUOTED_TITLE_RE.search(text))
+    has_when_time = bool(_WHEN_CUE_RE.search(text) and _TIME_CUE_RE.search(text))
+    return has_title or has_when_time
+
+
+def is_email_calendar_bridge_rejection(message: str) -> bool:
+    """True when the user abandons email-seeded create HITL."""
+    return bool(_BRIDGE_REJECT_RE.search((message or "").strip()))
+
+
 def is_email_to_calendar_ask(message: str) -> bool:
     text = (message or "").strip()
     if not text:
         return False
+    # Rejecting a prior email-seeded ask is never a new bridge engage.
+    if is_email_calendar_bridge_rejection(text):
+        return False
+    # Explicit fresh create with title/times wins over ambient email_context,
+    # unless the user also says "from that email" / "this email".
+    if is_explicit_fresh_calendar_create(text) and not references_source_email(text):
+        return False
     return bool(_ADD_TO_CALENDAR_RE.search(text))
 
+
+def should_abandon_email_calendar_bridge(
+    message: str,
+    *,
+    collected: dict | None = None,
+    calendar_context: dict | None = None,
+) -> bool:
+    """Drop email seed when user rejects bridge or starts a fresh create."""
+    has_seed = bool(
+        (collected or {}).get("source_email")
+        or (collected or {}).get("source_email_id")
+        or (calendar_context or {}).get("source_email")
+    )
+    if not has_seed:
+        return False
+    if is_email_calendar_bridge_rejection(message):
+        return True
+    return is_explicit_fresh_calendar_create(message) and not references_source_email(message)
+
+
+def clear_email_calendar_seed(
+    collected: dict | None,
+    calendar_context: dict | None,
+) -> tuple[dict, dict]:
+    """Strip source_email / email-subject title so a fresh create can proceed."""
+    out_c = dict(collected or {})
+    out_ctx = dict(calendar_context or {})
+    out_c.pop("source_email", None)
+    out_c.pop("source_email_id", None)
+    # Description attribution was bridge-only; drop so it doesn't leak.
+    desc = (out_c.get("description") or "")
+    if isinstance(desc, str) and desc.startswith("From email:"):
+        out_c.pop("description", None)
+    out_ctx.pop("source_email", None)
+    return out_c, out_ctx
 
 def resolve_source_email(
     message: str,
