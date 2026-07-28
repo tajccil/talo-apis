@@ -274,6 +274,8 @@ class Config:
     # taj-dev stay on the legacy email_context / calendar_context path until
     # explicitly enabled. TestConfig turns this on for parity coverage.
     CONTEXT_AWARE_TOOL_ROUTING_V2 = _bool("CONTEXT_AWARE_TOOL_ROUTING_V2", False)
+    # Log classifier vs legacy route without executing an alternate path (PR3).
+    CONTEXT_ROUTING_SHADOW = _bool("CONTEXT_ROUTING_SHADOW", False)
 
     # --- App session (httpOnly cookie; NOT a Google token) ---
     APP_JWT_SECRET = os.getenv("APP_JWT_SECRET") or SECRET_KEY
@@ -393,6 +395,7 @@ class TestConfig(Config):
     GEMINI_API_KEY = ""
     # Dual-read/write ConversationState parity tests exercise the V2 adapters.
     CONTEXT_AWARE_TOOL_ROUTING_V2 = True
+    CONTEXT_ROUTING_SHADOW = True
     # Never hit the live HIBP API from the test suite.
     PASSWORD_BREACH_CHECK_ENABLED = False
     # mongo_client_class is resolved at test time to avoid importing mongomock in production.
