@@ -325,3 +325,100 @@ def test_unread_list_then_open_from_sender_deep_reads_remembered_id(
     assert "matching senders" not in (r.get("message") or "").lower()
     assert read_ids == ["m_rizwan"]
     assert "TALO" in r["message"] or "Friday" in r["message"]
+
+
+def _urgent_unread_ctx():
+    """Phone regression shape: GCP verification + AWS maintenance highlighted
+    as urgent; GCP is newest (results[0])."""
+    return {"results": [
+        {"message_id": "m_gcp", "thread_id": "t_gcp",
+         "subject": "[Action required] More information is needed to verify your account",
+         "from": "Google Cloud Platform <CloudPlatform-noreply@google.com>",
+         "date": "Mon"},
+        {"message_id": "m_aws", "thread_id": "t_aws",
+         "subject": "Fwd: [Action may be Required] Amazon EC2 Maintenance",
+         "from": "Prakash ME <prakash.mamidi@cortexcraft.com>",
+         "date": "Mon"},
+        {"message_id": "m_other", "thread_id": "t3",
+         "subject": "Post App Go Live tidy up", "from": "dbdaveg <dbdaveg@gmail.com>",
+         "date": "Sun"},
+    ]}
+
+
+@pytest.mark.parametrize("message", [
+    "open the Google Cloud verification email",
+    "summarize the Google Cloud verification email",
+    "open that Google Cloud verification email",
+    "Could you summarize the Google Cloud email as well?",
+    # Narrative names the already-explained AWS item AND asks for the other —
+    # "the AWS one" must not steal resolve from the Google Cloud ask.
+    "You previously said there were two urgent emails: the Google Cloud "
+    "verification email and the AWS maintenance email. You explained the AWS "
+    "one, but you didn't explain why the Google Cloud email is urgent. Could "
+    "you summarize that one as well?",
+    "open that email instead of saying it isn't available",
+    "Could you open that email instead of saying it isn't available?",
+    "open that one",
+    "summarize that one as well",
+])
+def test_google_cloud_verification_resolves_from_urgent_unread_list(message):
+    r = email_flow.resolve_referenced_email(message, _urgent_unread_ctx())
+    assert r and r["message_id"] == "m_gcp", (message, r)
+
+
+def test_aws_summarize_still_resolves_when_inspect_clause_names_it():
+    msg = ("Could you briefly explain why those two are urgent, and after that, "
+           "summarize the AWS maintenance email from Prakash ME?")
+    r = email_flow.resolve_referenced_email(msg, _urgent_unread_ctx())
+    assert r and r["message_id"] == "m_aws", r
+
+
+def test_unread_then_open_google_cloud_verification_reads_by_id(
+    client, app, make_user, auth_headers, connect_account, monkeypatch,
+):
+    """Unread list caches GCP row; descriptive open deep-reads that message_id
+    — never claims 'not available' / 'no access' or falls into a fresh search."""
+    user = make_user()
+    connect_account(user, scope_registry.scopes_for("gmail"))
+    monkeypatch.setitem(app.config, "KNOWLEDGE_SYNC_ENABLED", False)
+    monkeypatch.setitem(app.config, "LLM_ASSIST_ENABLED", True)
+    monkeypatch.setitem(app.config, "GEMINI_API_KEY", "test-key")
+    headers = auth_headers(user)
+    conv = Conversation(user_id=str(user.id)).save()
+    cid = str(conv.id)
+
+    collect_service._remember_email_context(cid, _urgent_unread_ctx()["results"])
+
+    read_ids: list[str] = []
+
+    def fake_execute(self, action, params):
+        if action == "search_messages":
+            return {"query": params.get("query"), "count": 0, "messages": []}
+        assert action == "read_message"
+        read_ids.append(params["message_id"])
+        return {
+            "id": params["message_id"],
+            "from": "Google Cloud Platform <CloudPlatform-noreply@google.com>",
+            "subject": "[Action required] More information is needed to verify your account",
+            "date": "Mon",
+            "body": "Please verify your Google Cloud account by submitting more info.",
+            "attachments": [],
+        }
+
+    monkeypatch.setattr(GmailConnector, "execute_read_action", fake_execute)
+    _fake_gemini(monkeypatch, "Google Cloud needs more information to verify the account.")
+
+    for followup in (
+        "open the Google Cloud verification email",
+        "You explained the AWS one. Could you summarize that Google Cloud "
+        "verification email as well?",
+        "Could you open that email instead of saying it isn't available?",
+    ):
+        read_ids.clear()
+        r = _collect(client, headers, followup, cid)
+        assert r.get("reply") == "email_reply", (followup, r)
+        low = (r.get("message") or "").lower()
+        assert "not available" not in low and "don't have access" not in low
+        assert "do not have access" not in low
+        assert "matching senders" not in low
+        assert read_ids == ["m_gcp"], (followup, read_ids)

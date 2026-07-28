@@ -45,10 +45,14 @@ _SYSTEM = (
     "asked, using the body and attachment content together -- don't just "
     "repeat the subject line back at them. Be concise and specific; quote "
     "relevant details (dates, amounts, names, action items) rather than being "
-    "vague. Never suggest sending, replying to, forwarding, or deleting an "
-    "email, or adding a contact -- you are strictly read-only and the user "
-    "hasn't asked for any of that. Plain conversational prose, no "
-    "markdown/JSON/headings."
+    "vague. The email(s) below ARE available to you for this turn — never say "
+    "you don't have access, that an email isn't available, or that it wasn't "
+    "included, when it appears in the provided context. If the user also asks "
+    "about a different email you were not given, summarise what you have and "
+    "offer to open the other one next. Never suggest sending, replying to, "
+    "forwarding, or deleting an email, or adding a contact -- you are strictly "
+    "read-only and the user hasn't asked for any of that. Plain conversational "
+    "prose, no markdown/JSON/headings."
 )
 
 # Hint words for "the email/attachment we were just discussing" style
@@ -122,6 +126,15 @@ _REFERENCE_STOPWORDS = {
     "are", "was", "were", "be", "been", "am", "do", "did", "how", "why", "when",
     "who", "which", "there", "here", "want", "need", "get", "got", "see", "look",
     "any", "all", "some", "out", "with", "have", "has", "had", "at", "or",
+    # Conversational filler in long follow-ups ("summarize that one as well",
+    # "open that email instead of saying it isn't available") — never a
+    # subject/sender keyword. Without these, _semantic_match returns False and
+    # aborts a bare "that one"/"that email" resolve against the active list.
+    "well", "also", "too", "could", "would", "should", "instead", "saying",
+    "available", "isnt", "isn", "briefly", "though", "previously", "helpful",
+    "thanks", "thank", "just", "still", "again", "thing", "things", "kind",
+    "looking", "after", "those", "these", "both", "two", "urgent", "urgency",
+    "attention", "explain", "explained", "summary", "summaries",
 }
 
 
@@ -174,6 +187,27 @@ def _is_listed_item_sender_ref(message: str) -> bool:
     return bool(_LISTED_SENDER_REF_RE.search(message or ""))
 
 
+_INSPECT_VERB_RE = re.compile(
+    r"\b(?:open|read|show|check|summar(?:ize|ise)|explain|elaborate)\b",
+    re.I,
+)
+
+
+def _last_inspect_clause(message: str) -> str:
+    """Text from the last open/read/summarize/… verb to the end.
+
+    Long correction turns name several emails ("you explained the AWS one…
+    summarize the Google Cloud one as well"). Matching "the X one" / "from X"
+    against the whole utterance lets an already-discussed item steal the
+    resolve. The clause after the last inspect verb is the ask that matters.
+    """
+    text = message or ""
+    hits = list(_INSPECT_VERB_RE.finditer(text))
+    if not hits:
+        return text
+    return text[hits[-1].start():]
+
+
 def _remembered_sender_hint(message: str) -> str | None:
     """Sender name the follow-up points at ("from Sheik Rizwan", "the Rizwan one")."""
     from app.automation import gmail_query  # local: avoid import-order cycle
@@ -215,6 +249,22 @@ def _match_remembered_by_sender(hint: str, results: list[dict]) -> dict | None:
     return None
 
 
+def _term_in_hay(term: str, hay: str) -> bool:
+    """True when ``term`` appears in ``hay``, with a small stem soften so
+    "verification" hits subject "verify your account" (and vice versa)."""
+    if term in hay:
+        return True
+    # Shared prefix ≥5 chars covers verify/verification, confirm/confirmation.
+    if len(term) >= 5:
+        stem = term[:5]
+        if stem in hay:
+            return True
+        for w in re.findall(r"[a-z0-9]{5,}", hay):
+            if w.startswith(stem) or term.startswith(w[:5]):
+                return True
+    return False
+
+
 def _semantic_match(low: str, results: list[dict]) -> dict | None | bool:
     """Match a follow-up's distinguishing words ("the Gemini email", "the one from
     Taj", "the invoice") against the remembered results' subject/sender.
@@ -245,7 +295,7 @@ def _semantic_match(low: str, results: list[dict]) -> dict | None | bool:
         return None
     for r in results:
         hay = f"{r.get('subject') or ''} {r.get('from') or ''}".lower()
-        if any(t in hay for t in terms):
+        if any(_term_in_hay(t, hay) for t in terms):
             return r
     return False
 
@@ -336,6 +386,9 @@ _ANALYTICAL_FOLLOWUP_RE = re.compile(
 )
 # "I meant the emails" / "use the list you showed" — restore active result set;
 # never compile "listed"/"showed" into a Gmail keyword search.
+# Deliberately excludes open/summarize asks ("open that email instead of saying
+# it isn't available") — those must resolve to a row and deep-read, not
+# re-summarise the whole list.
 _EMAIL_LIST_CORRECTION_RE = re.compile(
     r"\b(?:i\s+)?meant\s+the\s+(?:e-?mails?|mails?|list|ones)\b"
     r"|\b(?:use|from)\s+the\s+list\s+you\s+(?:showed|listed|gave)\b"
@@ -519,6 +572,11 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     if not results:
         return None
     low = (message or "").lower().strip()
+    # Resolve sender/ordinal/semantic against the last inspect clause so a
+    # narrative "you explained the AWS one" cannot steal "summarize that one
+    # as well" / "open the Google Cloud verification email".
+    focus = _last_inspect_clause(message)
+    focus_low = focus.lower().strip()
     # A follow-up that names another domain ("read my calendar") isn't an email
     # reference, even though it carries a read verb — let it route normally.
     if _OTHER_DOMAIN_RE.search(low):
@@ -538,8 +596,8 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     # that isn't in the remembered set must NOT fall through to "newest" — but
     # a descriptive "the HR one" (subject token, not a person) still matches
     # subject/from before we give up to a fresh search.
-    if _is_listed_item_sender_ref(message):
-        hint = _remembered_sender_hint(message)
+    if _is_listed_item_sender_ref(focus):
+        hint = _remembered_sender_hint(focus)
         if hint:
             hit = _match_remembered_by_sender(hint, results)
             if hit:
@@ -550,15 +608,18 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
                 if tokens and any(t in hay for t in tokens):
                     return r
             return None
-    has_reference = any(hint in low for hint in _REFERENCE_HINTS)
+    has_reference = any(hint in focus_low for hint in _REFERENCE_HINTS) or any(
+        hint in low for hint in _REFERENCE_HINTS
+    )
     # Also treat a bare mail-noun reference as a follow-up: "the invoice email",
     # "the one from Taj", "what does the Gemini email say". A distinguishing term
     # that matches nothing still resolves to None below (fresh search), so this
     # broad trigger never mis-answers.
     mail_ref = bool(
-        re.search(r"\b(e-?mails?|mails?|messages?|thread)\b", low)
+        re.search(r"\b(e-?mails?|mails?|messages?|thread)\b", focus_low)
         or re.search(r"\b(the|that|this|first|second|third|fourth|fifth|"
-                     r"last|latest|newest|oldest|next)\s+one\b", low)
+                     r"last|latest|newest|oldest|next)\s+one\b", focus_low)
+        or _is_listed_item_sender_ref(focus)
         or _is_listed_item_sender_ref(message)
     )
     if not has_reference and not wants_deep_read(message) and not mail_ref:
@@ -575,11 +636,20 @@ def resolve_referenced_email(message: str, email_context: dict | None) -> dict |
     if _carries_new_search_filter(message):
         return None
     # A positional pick next ("the second one", "the last email").
-    idx = _selected_index(low, len(results))
+    idx = _selected_index(focus_low, len(results))
     if idx is not None:
         return results[idx]
     # Then a content/sender match ("the Gemini email", "the one from Taj").
-    match = _semantic_match(low, results)
+    # Prefer the inspect-clause match; fall back to the full message so a
+    # descriptive name earlier in a correction turn ("Google Cloud verification")
+    # still hits when the clause itself is a bare "that one as well".
+    match = _semantic_match(focus_low, results)
+    if not match:
+        full_match = _semantic_match(low, results)
+        # Only use the full-message hit when the focus clause had no
+        # distinguishing miss (None), not when it explicitly missed (False).
+        if match is None and full_match:
+            match = full_match
     if match is False:
         # A distinguishing term was given but matches nothing remembered — this
         # refers to an email not in the current list, so don't guess the newest.
