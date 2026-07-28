@@ -6,21 +6,25 @@ gated by ``CONTEXT_AWARE_TOOL_ROUTING_V2`` (default off): flag off leaves the
 legacy path untouched; flag on writes both stores and prefers v1 on read when
 present, falling back to legacy.
 
-Orchestration only — no connector or LLM changes. PR3+ will classify follow-ups
-against this state; this module only provides the typed store + adapters +
-``ToolDecision`` debug logging.
+Orchestration only — no connector or LLM changes. Follow-up classification
+lives in ``follow_up_classifier``; this module is the typed store + adapters +
+``ToolDecision`` debug logging + recentResultSets TTL.
 """
 from __future__ import annotations
 
 import logging
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 log = logging.getLogger("app.automation.conversation_state")
 
 STATE_VERSION = 1
+# Bounded recent history: max sets + age. Stale sets OK for analysis; callers
+# must revalidate before destructive writes.
+RECENT_RESULT_SETS_MAX = 5
+RECENT_RESULT_SETS_TTL = timedelta(hours=6)
 
 Kind = Literal[
     "email_list",
@@ -41,6 +45,8 @@ _CALENDAR_SCALAR_KEYS = (
     "last_change",
     "last_created_task", "last_selected_task",
     "lastWindow",
+    # Email → calendar link (PR6): source message preserved across create HITL.
+    "source_email",
 )
 
 
@@ -50,6 +56,15 @@ def _utcnow_iso() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
 
 
 def routing_v2_enabled(config: Any | None = None) -> bool:
@@ -147,6 +162,27 @@ class ActiveResultSet:
                 data.get("lastReferencedAt") or data.get("last_referenced_at")
             ),
         )
+
+
+def prune_recent_result_sets(
+    sets: list[ActiveResultSet],
+    *,
+    now: datetime | None = None,
+    max_n: int = RECENT_RESULT_SETS_MAX,
+    ttl: timedelta = RECENT_RESULT_SETS_TTL,
+) -> list[ActiveResultSet]:
+    """Drop expired recent sets; keep at most ``max_n`` (newest first)."""
+    now = now or datetime.now(timezone.utc)
+    kept: list[ActiveResultSet] = []
+    for rs in sets or []:
+        stamp = _parse_iso(rs.last_referenced_at) or _parse_iso(rs.created_at)
+        if stamp is not None:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if now - stamp > ttl:
+                continue
+        kept.append(rs)
+    return kept[:max_n]
 
 
 @dataclass
@@ -459,6 +495,85 @@ def active_result_set_to_incomplete_tasks(ars: ActiveResultSet | None) -> list[d
     return out
 
 
+# --- last_contact_results ↔ contact_list -----------------------------------
+
+def contact_results_to_active_result_set(
+    calendar_ctx: dict | None,
+    *,
+    result_set_id: str | None = None,
+    created_at: str | None = None,
+) -> ActiveResultSet | None:
+    """``last_contact_results`` → typed contact list set."""
+    if not isinstance(calendar_ctx, dict):
+        return None
+    rows = calendar_ctx.get("last_contact_results") or []
+    if not rows:
+        # Single last_contact still forms a one-item set for follow-ups.
+        one = calendar_ctx.get("last_contact")
+        rows = [one] if isinstance(one, dict) and one.get("id") else []
+    if not rows:
+        return None
+    items: list[ConversationEntity] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cid = row.get("id") or row.get("resourceName") or row.get("email")
+        if not cid:
+            continue
+        items.append(ConversationEntity(
+            id=str(cid),
+            kind="contact",
+            source=row.get("source") or "contacts",
+            summary=row.get("display_name") or row.get("name") or row.get("email"),
+            metadata=dict(row),
+        ))
+    if not items:
+        return None
+    return ActiveResultSet(
+        id=result_set_id or _new_id("ars_contact"),
+        source="contacts",
+        kind="contact_list",
+        items=items,
+        complete=True,
+        total=len(items),
+        created_at=created_at or _utcnow_iso(),
+        last_referenced_at=created_at or _utcnow_iso(),
+    )
+
+
+def active_result_set_to_contact_results(ars: ActiveResultSet | None) -> list[dict]:
+    if ars is None or ars.kind != "contact_list":
+        return []
+    out = []
+    for ent in ars.items:
+        row = dict(ent.metadata or {})
+        row.setdefault("id", ent.id)
+        if ent.summary and not row.get("display_name") and not row.get("name"):
+            row["display_name"] = ent.summary
+        out.append(row)
+    return out
+
+
+def contact_ambiguity_message(contacts: list[dict], name_hint: str | None = None) -> str:
+    """Clarification when multiple contacts match (e.g. several Prakash)."""
+    label = (name_hint or "that name").strip() or "that name"
+    if not contacts:
+        return f"I couldn't find a contact matching {label}. What's their email?"
+    if len(contacts) == 1:
+        c = contacts[0]
+        nm = c.get("display_name") or c.get("name") or c.get("email") or "that contact"
+        return f"Did you mean {nm}?"
+    lines = []
+    for i, c in enumerate(contacts[:5], 1):
+        nm = c.get("display_name") or c.get("name") or "Unknown"
+        em = c.get("email") or (c.get("emails") or [None])[0] or ""
+        lines.append(f"{i}. {nm}" + (f" <{em}>" if em else ""))
+    return (
+        f"I found a few contacts matching {label} — which one did you mean?\n"
+        + "\n".join(lines)
+    )
+
+
 def calendar_memory_scalars(calendar_ctx: dict | None) -> dict:
     """Non-list calendar_context slots preserved across dual-write."""
     if not isinstance(calendar_ctx, dict):
@@ -505,11 +620,19 @@ def build_state_from_legacy(
         ),
         created_at=now,
     )
+    contact_ars = contact_results_to_active_result_set(
+        calendar_ctx,
+        result_set_id=(
+            state.result_set_by_kind("contact_list").id
+            if state.result_set_by_kind("contact_list") else None
+        ),
+        created_at=now,
+    )
 
     # Active = most recently written list; prefer email when both updated this turn.
-    active = email_ars or cal_ars or task_ars or state.active_result_set
+    active = email_ars or cal_ars or task_ars or contact_ars or state.active_result_set
     recent: list[ActiveResultSet] = []
-    for candidate in (email_ars, cal_ars, task_ars):
+    for candidate in (email_ars, cal_ars, task_ars, contact_ars):
         if candidate and (active is None or candidate.id != active.id):
             recent.append(candidate)
     # Keep prior recent sets of other kinds not rebuilt this turn.
@@ -527,6 +650,8 @@ def build_state_from_legacy(
         active_source = "calendar"
     elif task_ars:
         active_source = "tasks"
+    elif contact_ars:
+        active_source = "contacts"
     else:
         active_source = state.active_source
 
@@ -534,7 +659,7 @@ def build_state_from_legacy(
         version=STATE_VERSION,
         active_source=active_source,
         active_result_set=active,
-        recent_result_sets=recent[:5],  # ponytail: hard cap; PR6 adds TTL
+        recent_result_sets=prune_recent_result_sets(recent),
         pending_action=(
             PendingAction.from_dict(pending_action)
             if pending_action is not None else state.pending_action
@@ -563,4 +688,7 @@ def calendar_context_from_state(state: ConversationState | None) -> dict | None:
     tasks = state.result_set_by_kind("task_list")
     if tasks:
         out["last_incomplete_tasks"] = active_result_set_to_incomplete_tasks(tasks)
+    contacts = state.result_set_by_kind("contact_list")
+    if contacts:
+        out["last_contact_results"] = active_result_set_to_contact_results(contacts)
     return out or None
