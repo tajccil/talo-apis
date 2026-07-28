@@ -48,9 +48,15 @@ _INTEGRATION_SWITCH_RE = re.compile(
     r"\b(?:actually|instead)\b.{0,40}\b(?:check|look\s+at|use|switch\s+to)\b"
     r".{0,40}\b(?:calendar|emails?|mails?|tasks?|contacts?|linkedin)\b"
     r"|\b(?:check|look\s+at|use)\s+(?:my\s+)?(?:calendar|emails?|tasks?|contacts?)\s+instead\b"
-    r"|\bswitch\s+to\s+(?:my\s+)?(?:calendar|emails?|tasks?|contacts?)\b",
+    r"|\bswitch\s+to\s+(?:my\s+)?(?:calendar|emails?|tasks?|contacts?)\b"
+    # Wrong-domain correction after calendar listed events for a tasks ask.
+    r"|\b(?:asking\s+about|i\s+(?:meant|mean)|meant)\s+(?:tasks?|to-?dos?)\b"
+    r"|\b(?:these|those)\s+are\s+events?\b.{0,60}\b(?:tasks?|to-?dos?)\b"
+    r"|\bnot\s+(?:events?|meetings?)\b.{0,40}\b(?:tasks?|to-?dos?)\b",
     re.I,
 )
+
+_TASK_SOURCE_RE = re.compile(r"\b(?:tasks?|to-?dos?)\b", re.I)
 
 _SELECTION_RE = re.compile(
     r"\b(?:open|show|pick|select|choose|use)\s+"
@@ -116,7 +122,8 @@ def classify(
         return FollowUpDecision("unrelated", "empty")
 
     if _INTEGRATION_SWITCH_RE.search(text):
-        return FollowUpDecision("integration_switch", "explicit_switch_phrase", active_source)
+        source = "tasks" if _TASK_SOURCE_RE.search(text) else active_source
+        return FollowUpDecision("integration_switch", "explicit_switch_phrase", source)
 
     if email_flow.is_email_list_correction(text):
         return FollowUpDecision("correction", "email_list_correction", "gmail")

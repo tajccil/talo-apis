@@ -45,6 +45,24 @@ _TASK_NOUN_ACTION_RE = re.compile(
     r"|\b(?:complete|finish)\s+(?:(?:them|they|those|these)\s+)?(?:all|everything)\b",
     re.I,
 )
+# Inventory / count asks and workload idioms. Must beat calendar "today" cues
+# so "how many tasks … on table today" never becomes list_events. Kept
+# ask-shaped so "email Bob about the task" / "meeting about tasks" stay out.
+_TASK_LIST_ASK_RE = re.compile(
+    r"\b(?:how\s+many|count|number\s+of|list|show|what|which|any|pending|"
+    r"incomplete|open)\b.{0,48}\b(?:tasks?|to-?dos?)\b"
+    r"|\b(?:tasks?|to-?dos?)\b.{0,48}\b(?:do\s+i\s+have|i\s+have|have\s+i|"
+    r"today|tomorrow|tonight|pending|incomplete|not\s+done|due)\b"
+    r"|\bon\s+(?:my|the)\s+(?:table|plate)\b",
+    re.I,
+)
+# Correction after a wrong calendar reply: "these are events — asking about tasks".
+_TASK_CORRECTION_RE = re.compile(
+    r"\b(?:asking\s+about|i\s+(?:meant|mean)|meant|mean)\s+(?:tasks?|to-?dos?)\b"
+    r"|\b(?:these|those)\s+are\s+events?\b.{0,60}\b(?:tasks?|to-?dos?)\b"
+    r"|\bnot\s+(?:events?|meetings?|calendar)\b.{0,40}\b(?:tasks?|to-?dos?)\b",
+    re.I,
+)
 
 # --- Contacts signals -------------------------------------------------------
 # An explicit contacts noun. "contact" as a noun ("the Rizwan contact", "my
@@ -140,7 +158,12 @@ def _without_email_addresses(message: str) -> str:
 
 def is_tasks(message: str) -> bool:
     low = message or ""
-    return bool(_TASK_CREATE_RE.search(low) or _TASK_NOUN_ACTION_RE.search(low))
+    return bool(
+        _TASK_CREATE_RE.search(low)
+        or _TASK_NOUN_ACTION_RE.search(low)
+        or _TASK_LIST_ASK_RE.search(low)
+        or _TASK_CORRECTION_RE.search(low)
+    )
 
 
 def is_contacts(message: str) -> bool:

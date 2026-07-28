@@ -48,10 +48,12 @@ _RULES = [
     (("my", "schedule"), "calendar_list_events"),
     (("schedule", "today"), "calendar_list_events"),
     # "what do I have today" lists the calendar, but must NOT steal a message
-    # that names another domain ("what tasks do I have", "any new email").
+    # that names another domain ("what tasks do I have", "any new email",
+    # "what todos …", "on my plate/table").
     (("what", "have"), "calendar_list_events",
-     ("task", "tasks", "email", "mail", "weather", "forecast", "temperature", "note", "notes",
-      "contact", "contacts")),
+     ("task", "tasks", "todo", "todos", "to-do", "to-dos", "to do",
+      "email", "mail", "weather", "forecast", "temperature", "note", "notes",
+      "contact", "contacts", "plate", "table")),
     (("list", "event"), "calendar_list_events"),
     (("show", "event"), "calendar_list_events"),
     (("on", "my", "calendar"), "calendar_list_events"),
@@ -228,6 +230,12 @@ _RULES = [
     (("how", "many", "task"), "tasks_list_tasks"),
     (("how", "many", "todo"), "tasks_list_tasks"),
     (("count", "task"), "tasks_list_tasks"),
+    (("count", "todo"), "tasks_list_tasks"),
+    # Workload idioms → Tasks (not calendar), even when "today" is present.
+    (("on", "my", "table"), "tasks_list_tasks"),
+    (("on", "the", "table"), "tasks_list_tasks"),
+    (("on", "my", "plate"), "tasks_list_tasks"),
+    (("on", "the", "plate"), "tasks_list_tasks"),
     # Bulk complete ("mark everything/all as done", "complete all") before
     # single-title complete, so "everything" is never treated as a task name.
     (("mark", "everything", "done"), "tasks_complete_task"),

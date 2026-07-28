@@ -29,7 +29,8 @@ _OVERVIEW_CUES = (
 # existing intent (calendar-only, tasks-only, contacts, or mail), not the
 # merged day overview.
 _CALENDAR_SCOPE = ("calendar", "schedule", "agenda", "meetings", "events")
-_TASK_SCOPE = ("task", "tasks", "to-do", "to do", "todo")
+_TASK_SCOPE = ("task", "tasks", "to-do", "to do", "todo", "todos",
+               "on my table", "on the table", "on my plate", "on the plate")
 _CONTACTS_SCOPE = ("contact", "contacts", "address book", "phone", "mobile", "cell")
 _MAIL_SCOPE = ("email", "emails", "e-mail", "e-mails", "mail", "mails", "inbox",
                "gmail", "unread", "draft", "drafts")

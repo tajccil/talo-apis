@@ -197,7 +197,11 @@ def classify_calendar_intent(message: str) -> str | None:
 
     # "delete/complete/update ... task" is the Tasks domain, not calendar. Let the
     # cancel/update branches below skip it so the router's task rules can win.
-    task_context = "task" in low
+    # Also workload idioms ("on my table/plate") — never list_events for those.
+    task_context = bool(
+        re.search(r"\b(?:tasks?|to-?dos?)\b", low)
+        or re.search(r"\bon\s+(?:my|the)\s+(?:table|plate)\b", low)
+    )
 
     # "send an email / a mail" (or draft one) is an email action even when it is
     # *about* a meeting ("email Bob about the client sync scheduled for today").
@@ -299,20 +303,24 @@ def classify_calendar_intent(message: str) -> str | None:
     if not email_context and looks_like_casual_scheduling(low):
         return "calendar_create_event"
 
-    if any(
-        phrase in low
-        for phrase in (
-            "what do i have", "what do we have",
-            "what's on my calendar", "whats on my calendar",
-            "on my calendar", "my schedule", "my agenda", "list events",
-            "show events", "upcoming events",
-            # "anything planned tomorrow?" / "anything scheduled" / "what's
-            # planned" — natural ways to ask for the agenda with no explicit
-            # calendar noun.
-            "anything planned", "anything scheduled",
-            "what's planned", "whats planned", "do i have anything planned",
-        )
-    ) or (any(w in low for w in LIST_WORDS) and "calendar" in low):
+    # Task noun / plate-table idiom already claimed above as task_context —
+    # never steal "what do I have on my plate/table" into list_events.
+    if not task_context and (
+        any(
+            phrase in low
+            for phrase in (
+                "what do i have", "what do we have",
+                "what's on my calendar", "whats on my calendar",
+                "on my calendar", "my schedule", "my agenda", "list events",
+                "show events", "upcoming events",
+                # "anything planned tomorrow?" / "anything scheduled" / "what's
+                # planned" — natural ways to ask for the agenda with no explicit
+                # calendar noun.
+                "anything planned", "anything scheduled",
+                "what's planned", "whats planned", "do i have anything planned",
+            )
+        ) or (any(w in low for w in LIST_WORDS) and "calendar" in low)
+    ):
         return "calendar_list_events"
 
     return None

@@ -1356,7 +1356,28 @@ def _detect_tool(config, message: str, history: str | None = None,
         if knowledge_enabled and llm and llm.get("tool") == "knowledge_query":
             return "knowledge_query"
         if llm and llm.get("tool") and tool_registry.get_spec(llm["tool"]):
-            tool = llm["tool"]
+            llm_tool = llm["tool"]
+            # Task noun / plate-table idiom beats calendar day bias in history —
+            # never let the LLM demote an explicit tasks ask to list_events.
+            if (
+                tool
+                and str(tool).startswith(("tasks_", "microsoft_todo_"))
+                and str(llm_tool).startswith(("calendar_", "outlook_calendar_", "meet_"))
+                and (
+                    domain_router.is_tasks(message)
+                    or re.search(
+                        r"\b(?:tasks?|to-?dos?)\b|\bon\s+(?:my|the)\s+(?:table|plate)\b",
+                        message or "",
+                        re.I,
+                    )
+                )
+            ):
+                log.info(
+                    "detect_tool: keep_tasks_over_llm_calendar keyword=%s llm=%s text=%r",
+                    tool, llm_tool, (message or "")[:160],
+                )
+            else:
+                tool = llm_tool
 
     override = calendar_flow.classify_calendar_intent(message)
     if override:
