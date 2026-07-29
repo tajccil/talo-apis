@@ -122,6 +122,8 @@ def test_clean_place_rejects_time_phrases_and_empty_location():
     assert clean_place_text("an empty location") is None
     assert clean_place_text("Bengaluru") == "Bengaluru"
     assert clean_place_text("mid-morning tomorrow") is None
+    assert clean_place_text("How is the") is None
+    assert clean_place_text("Can you tell me the") is None
 
 
 def test_confirm_preview_not_past_tense():

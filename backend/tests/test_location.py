@@ -174,6 +174,301 @@ def test_bare_weather_without_any_location_asks_for_a_city(app, user):
     assert r.get("questions") or r.get("ask")
 
 
+# --- weather location extraction / context / repair (E0 chat quality) -------
+@pytest.mark.parametrize("message", [
+    "How is the weather today",
+    "How is the weather today?",
+    "Can you tell me the weather",
+    "Weather today",
+    "what's the weather",
+])
+def test_weather_never_parses_sentence_fragment_as_city(app, user, message):
+    """Regression: "How is the" / "Can you tell me the" must never reach geocode."""
+    r = _collect(user, app, message, user_location=MUMBAI)
+    assert r["tool"] == "weather_current"
+    loc = (r.get("collected") or {}).get("location") or ""
+    assert "how is" not in loc.lower()
+    assert "tell me" not in loc.lower()
+    assert "can you" not in loc.lower()
+    # With device location available → CURRENT_LOCATION (coords), not ask/junk.
+    assert r["complete"] is True
+    assert loc == "19.076,72.8777"
+
+
+def test_weather_in_sweden_uses_sweden(app, user):
+    r = _collect(user, app, "Weather in Sweden", user_location=MUMBAI)
+    assert r["tool"] == "weather_current"
+    assert "Sweden" in (r["collected"].get("location") or "")
+    assert r["complete"] is True
+
+
+def test_weather_followup_reuses_sweden(app, user):
+    first = _collect(user, app, "Weather in Sweden")
+    assert "Sweden" in (first["collected"].get("location") or "")
+    state = first["state"]
+    # Simulate memory that survives a dropped client state.
+    ctx = (state or {}).get("calendar_context") or {}
+    assert ctx.get("active_weather_location")
+    second = cs.collect(
+        user, app.config, "How about tomorrow?", state=state,
+    )
+    assert second["tool"] == "weather_forecast"
+    assert second["collected"].get("scope") == "tomorrow"
+    assert "Sweden" in (second["collected"].get("location") or "")
+
+
+def test_my_location_overrides_previous_sweden(app, user):
+    first = _collect(user, app, "Weather in Sweden")
+    second = cs.collect(
+        user, app.config, "What's the weather in my location?",
+        state=first["state"], user_location=MUMBAI,
+    )
+    assert second["tool"] == "weather_current"
+    loc = second["collected"].get("location") or ""
+    assert "Sweden" not in loc
+    assert loc == "19.076,72.8777"
+
+
+def test_location_repair_retries_auto_lookup(app, user):
+    """After needs_location, 'I already enabled location' retries CURRENT_LOCATION."""
+    # Force a here-token weather ask with no coords → needs_location + repair stash.
+    first = _collect(user, app, "what is the weather near me")
+    assert first.get("reply") == "needs_location"
+    ctx = ((first.get("state") or {}).get("calendar_context") or {})
+    assert ctx.get("pending_location_repair")
+
+    second = cs.collect(
+        user, app.config, "I already enabled location.",
+        state=first["state"], user_location=MUMBAI,
+    )
+    assert second.get("reply") != "needs_location"
+    assert second["tool"] == "weather_current"
+    assert second["collected"].get("location") == "19.076,72.8777"
+    assert second["complete"] is True
+
+
+def test_cant_you_detect_location_explains_without_city_loop(app, user):
+    r = _collect(user, app, "Can't you detect my location?")
+    assert r.get("reply") == "location_capability"
+    assert r.get("matched") is False
+    msg = (r.get("message") or "").lower()
+    assert "location" in msg
+    # Must not invent a city ask-loop or route to reverse-geocode as a place search.
+    assert r.get("tool") != "maps_reverse_geocode"
+    assert "which city" not in msg
+    assert "which place" not in msg
+
+
+def test_clean_place_rejects_sentence_fragments():
+    assert loc.clean_place_text("How is the") is None
+    assert loc.clean_place_text("Can you tell me the") is None
+    assert loc.clean_place_text("What is the") is None
+    assert loc.clean_place_text("Sweden") == "Sweden"
+    assert loc.is_weather_followup("How about tomorrow?")
+    assert loc.is_location_repair("I already enabled location.")
+    assert loc.is_location_detect_question("Can't you detect my location?")
+    assert loc.message_wants_current_location("What's the weather in my location?")
+    assert loc.message_wants_current_location("Use my current location")
+    assert loc.is_location_affirmation("Exactly")
+    assert loc.is_location_affirmation("That's my location")
+    assert loc.is_location_affirmation("J.P. Nagar IS my location")
+    assert loc.is_bare_weather_demand("Just tell me the weather")
+
+
+# --- weather clarification policy (P1: no GPS → "Which area?" loop) ---------
+JP_NAGAR = {"lat": 12.9039388, "lng": 77.6011482}
+
+
+def test_weather_today_with_gps_no_clarification(app, user):
+    r = _collect(user, app, "What's the weather like today?", user_location=JP_NAGAR)
+    assert r["tool"] == "weather_current"
+    assert r["complete"] is True
+    assert r["collected"]["location"] == "12.9039388,77.6011482"
+    assert not r.get("questions")
+    ctx = ((r.get("state") or {}).get("calendar_context") or {})
+    assert ctx.get("weather_clarification_resolved") is True
+
+
+def test_weather_here_uses_gps_no_clarification(app, user):
+    r = _collect(user, app, "What's the weather here?", user_location=JP_NAGAR)
+    assert r["tool"] == "weather_current"
+    assert r["complete"] is True
+    assert r["collected"]["location"] == "12.9039388,77.6011482"
+
+
+def test_use_my_current_location_after_weather_stays_on_weather(app, user):
+    first = _collect(user, app, "What's the weather like today?", user_location=JP_NAGAR)
+    assert first["complete"] is True
+    second = cs.collect(
+        user, app.config, "Use my current location",
+        state=first["state"], user_location=JP_NAGAR,
+    )
+    assert second["tool"] == "weather_current"
+    assert second.get("tool") != "maps_reverse_geocode"
+    assert second["complete"] is True
+    assert second["collected"]["location"] == "12.9039388,77.6011482"
+
+
+@pytest.mark.parametrize("reply", [
+    "That's my location",
+    "Exactly",
+    "J.P. Nagar IS my location",
+])
+def test_location_affirmation_after_weather_continues(app, user, reply):
+    first = _collect(user, app, "What's the weather like today?", user_location=JP_NAGAR)
+    second = cs.collect(
+        user, app.config, reply, state=first["state"], user_location=JP_NAGAR,
+    )
+    assert second["tool"] == "weather_current"
+    assert second.get("tool") != "maps_reverse_geocode"
+    assert second["complete"] is True
+    # Must not regress to asking for a city / area again.
+    assert not second.get("questions")
+    assert second["collected"].get("location")
+
+
+def test_just_tell_me_the_weather_returns_weather(app, user):
+    first = _collect(user, app, "What's the weather like today?", user_location=JP_NAGAR)
+    second = cs.collect(
+        user, app.config, "Just tell me the weather",
+        state=first["state"], user_location=JP_NAGAR,
+    )
+    assert second["tool"] == "weather_current"
+    assert second["complete"] is True
+    assert second["collected"]["location"] == "12.9039388,77.6011482"
+
+
+# --- weather temporal follow-ups (P1: later today → hourly, not 5-day) -------
+def _weather_then(app, user, followup: str, first="What's the weather like today?"):
+    first_r = _collect(user, app, first, user_location=JP_NAGAR)
+    assert first_r["complete"] is True
+    return cs.collect(
+        user, app.config, followup, state=first_r["state"], user_location=JP_NAGAR,
+    )
+
+
+def test_weather_later_today_routes_hourly_not_5day(app, user):
+    r = _weather_then(app, user, "Will it rain later today?")
+    assert r["tool"] == "weather_hourly"
+    assert r["tool"] != "weather_forecast"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+    assert int(r["collected"].get("hours") or 0) >= 6
+    assert r["collected"].get("focus") == "rain"
+    ctx = ((r.get("state") or {}).get("calendar_context") or {})
+    assert ctx.get("weather_forecast_granularity") == "hourly"
+    assert ctx.get("active_weather_location")
+
+
+def test_weather_tonight_routes_hourly(app, user):
+    r = _weather_then(app, user, "Tonight?")
+    assert r["tool"] == "weather_hourly"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_tomorrow_same_location(app, user):
+    r = _weather_then(app, user, "Tomorrow?")
+    assert r["tool"] == "weather_forecast"
+    assert r["collected"].get("scope") == "tomorrow"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_weekend_daily(app, user):
+    r = _weather_then(app, user, "Weekend?")
+    assert r["tool"] == "weather_forecast"
+    assert r["collected"].get("scope") == "weekend"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_umbrella_remaining_today(app, user):
+    r = _weather_then(app, user, "Should I carry an umbrella?")
+    assert r["tool"] == "weather_hourly"
+    assert r["collected"].get("focus") == "rain"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_stop_raining_near_term(app, user):
+    r = _weather_then(app, user, "Will it stop raining?")
+    assert r["tool"] == "weather_hourly"
+    assert r["collected"].get("focus") == "rain"
+    assert int(r["collected"].get("hours") or 0) <= 12
+
+
+def test_weather_at_6pm_hourly(app, user):
+    r = _weather_then(app, user, "How hot will it be at 6 PM?")
+    assert r["tool"] == "weather_hourly"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_and_tomorrow_keeps_location(app, user):
+    r = _weather_then(app, user, "And tomorrow?")
+    assert r["tool"] == "weather_forecast"
+    assert r["collected"].get("scope") == "tomorrow"
+    assert r["collected"].get("location") == "12.9039388,77.6011482"
+
+
+def test_weather_time_scope_helpers():
+    assert loc.weather_tool_for("Will it rain later today?") == "weather_hourly"
+    assert loc.weather_tool_for("Tonight?") == "weather_hourly"
+    assert loc.weather_tool_for("Tomorrow?") == "weather_forecast"
+    assert loc.weather_tool_for("Weekend?") == "weather_forecast"
+    assert loc.weather_tool_for("next 5 days") == "weather_forecast"
+    assert loc.weather_tool_for("right now") == "weather_current"
+    assert loc.is_weather_followup("Will it rain later today?")
+    assert loc.is_weather_followup("Should I carry an umbrella?")
+    assert loc.is_weather_followup("And tomorrow?")
+
+
+def test_coords_resolve_uses_reverse_geocode_label_only(app, user, monkeypatch):
+    """GPS coords hit weather directly; reverse-geocode is display label only."""
+    from app.integrations.google.weather_connector import WeatherConnector
+
+    calls = {"geocode": 0, "places": 0}
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kwargs):
+        if "geocode" in url:
+            calls["geocode"] += 1
+            return _Resp({
+                "status": "OK",
+                "results": [{
+                    "address_components": [
+                        {"long_name": "J.P. Nagar", "types": ["sublocality", "sublocality_level_1"]},
+                        {"long_name": "Bengaluru", "types": ["locality"]},
+                    ],
+                    "formatted_address": "J.P. Nagar, Bengaluru, Karnataka, India",
+                }],
+            })
+        raise AssertionError(f"unexpected GET {url}")
+
+    def fake_post(url, **kwargs):
+        calls["places"] += 1
+        raise AssertionError("coords must not Places-search")
+
+    monkeypatch.setattr(
+        "app.integrations.google.weather_connector.requests.get", fake_get,
+    )
+    monkeypatch.setattr(
+        "app.integrations.google.weather_connector.requests.post", fake_post,
+    )
+    monkeypatch.setattr(
+        WeatherConnector, "_api_key", lambda self: "test-key",
+    )
+    lat, lng, label = WeatherConnector(user)._resolve_location("12.9039388,77.6011482")
+    assert (lat, lng) == (12.9039388, 77.6011482)
+    assert label == "J.P. Nagar"
+    assert calls["geocode"] == 1
+    assert calls["places"] == 0
+
+
 # --- a non-location query never triggers the location path ------------------
 def test_non_location_query_ignores_user_location(app, user):
     r = _collect(user, app, "what's on my calendar today", user_location=MUMBAI)
