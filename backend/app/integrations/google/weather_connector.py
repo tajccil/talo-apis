@@ -11,6 +11,8 @@ project as the Maps key.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import requests
 from flask import current_app
 
@@ -18,8 +20,10 @@ from app.integrations.core.base_connector import READ, GoogleConnector
 from app.integrations.core.permission_policy import IntegrationError, MapsNotConfiguredError
 
 PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 CURRENT_URL = "https://weather.googleapis.com/v1/currentConditions:lookup"
 FORECAST_URL = "https://weather.googleapis.com/v1/forecast/days:lookup"
+HOURLY_URL = "https://weather.googleapis.com/v1/forecast/hours:lookup"
 
 # Weather (unlike most connectors) isn't per-user data -- two users asking about
 # the same place should share one cached answer, both to stay well under the
@@ -70,9 +74,9 @@ def summarize_current(r: dict) -> str:
         extras.append(f"UV index {round(uv)}")
 
     base = f"{lead} ({', '.join(extras)})" if extras else lead
-    # A gentle prompt to refine to a specific area (only when we know the place).
-    follow_up = f" Which area of {loc} are you looking for specifically?" if r.get("location") else ""
-    return f"{base}.{follow_up}"
+    # ponytail: never append "Which area of …?" — GPS/reverse-geocode/city
+    # answers are already resolved; fake clarify caused the weather loop.
+    return f"{base}."
 
 
 def summarize_forecast(r: dict) -> str:
@@ -81,12 +85,13 @@ def summarize_forecast(r: dict) -> str:
     days = r.get("days") or []
     if not days:
         return f"I couldn't find a forecast for {loc}."
+    scope = (r.get("scope") or "").strip().lower()
     parts: list[str] = []
     for day in days:
-        date = day.get("date") or "—"
+        date_s = day.get("date") or "—"
         hi, lo = _deg(day.get("temp_max_c")), _deg(day.get("temp_min_c"))
         cond = (day.get("condition") or "").strip().lower()
-        seg = date
+        seg = date_s
         if hi and lo:
             seg += f": {lo}–{hi}"
         elif hi:
@@ -94,7 +99,77 @@ def summarize_forecast(r: dict) -> str:
         if cond:
             seg += f", {cond}"
         parts.append(seg)
+    if scope == "tomorrow" and len(days) == 1:
+        return f"Tomorrow in {loc}: " + parts[0].split(": ", 1)[-1] + "."
+    if scope == "weekend":
+        return f"Weekend forecast for {loc}: " + "; ".join(parts) + "."
     return f"{len(days)}-day forecast for {loc}: " + "; ".join(parts) + "."
+
+
+def summarize_hourly(r: dict) -> str:
+    """Plain-English hourly / remaining-today summary (focus-aware when trivial)."""
+    loc = r.get("location") or "that location"
+    hours = r.get("hours") or []
+    if not hours:
+        return f"I couldn't find an hourly forecast for {loc}."
+    focus = (r.get("focus") or "").strip().lower()
+    n = len(hours)
+
+    def _hour_label(h: dict) -> str:
+        return h.get("time_label") or h.get("hour") or "later"
+
+    if focus == "rain":
+        wet = [
+            h for h in hours
+            if isinstance(h.get("precipitation_chance_percent"), (int, float))
+            and h["precipitation_chance_percent"] >= 30
+        ]
+        if not wet:
+            return f"No meaningful rain expected in {loc} over the next {n} hours."
+        peak = max(wet, key=lambda h: h["precipitation_chance_percent"])
+        return (
+            f"Rain possible later in {loc}: up to "
+            f"{round(peak['precipitation_chance_percent'])}% around {_hour_label(peak)} "
+            f"(next {n} hours)."
+        )
+    if focus == "temp":
+        temps = [h["temperature_c"] for h in hours if isinstance(h.get("temperature_c"), (int, float))]
+        if temps:
+            return (
+                f"In {loc} over the next {n} hours: about "
+                f"{round(min(temps))}–{round(max(temps))}°C."
+            )
+    if focus == "humidity":
+        hum = [h["humidity_percent"] for h in hours if isinstance(h.get("humidity_percent"), (int, float))]
+        if hum:
+            return (
+                f"Humidity in {loc} over the next {n} hours: about "
+                f"{round(min(hum))}–{round(max(hum))}%."
+            )
+    if focus == "wind":
+        winds = [h["wind_kph"] for h in hours if isinstance(h.get("wind_kph"), (int, float))]
+        if winds:
+            return (
+                f"Wind in {loc} over the next {n} hours: up to "
+                f"{round(max(winds))} km/h."
+            )
+
+    # General remaining-today sketch: a few sample hours.
+    samples = hours[:: max(1, n // 3)][:4]
+    parts = []
+    for h in samples:
+        temp = _deg(h.get("temperature_c"))
+        cond = (h.get("condition") or "").strip().lower()
+        rain = h.get("precipitation_chance_percent")
+        seg = _hour_label(h)
+        if temp:
+            seg += f" {temp}"
+        if cond:
+            seg += f", {cond}"
+        if isinstance(rain, (int, float)):
+            seg += f", {round(rain)}% rain"
+        parts.append(seg)
+    return f"Hourly for {loc} (next {n} h): " + "; ".join(parts) + "."
 
 
 class WeatherConnector(GoogleConnector):
@@ -106,9 +181,20 @@ class WeatherConnector(GoogleConnector):
         {"name": "current", "mode": READ,
          "description": "Current weather conditions for a place (a city name or 'lat,lng').",
          "params": {"location": "city/place name or 'lat,lng'"}},
+        {"name": "hourly", "mode": READ,
+         "description": "Hourly weather forecast for the remaining hours today (or near-term).",
+         "params": {
+             "location": "city/place name or 'lat,lng'",
+             "hours": "int 1..48",
+             "focus": "optional rain|temp|wind|humidity",
+         }},
         {"name": "forecast", "mode": READ,
          "description": "Daily weather forecast (up to 10 days) for a place.",
-         "params": {"location": "city/place name or 'lat,lng'", "days": "int <= 10"}},
+         "params": {
+             "location": "city/place name or 'lat,lng'",
+             "days": "int <= 10",
+             "scope": "optional tomorrow|weekend|weekday",
+         }},
     ]
 
     # Weather has no OAuth -- it uses a server API key. Prefers its own
@@ -146,14 +232,52 @@ class WeatherConnector(GoogleConnector):
                 "message": "Weather uses a server API key; there is nothing per-user to disconnect."}
 
     # --- helpers ---
+    def _label_for_coords(self, lat: float, lng: float) -> str | None:
+        """Reverse-geocode for a short display label only (weather still uses lat/lng)."""
+        try:
+            resp = requests.get(
+                GEOCODE_URL,
+                params={"latlng": f"{lat},{lng}", "key": self._api_key()},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results") or []
+        except Exception:  # noqa: BLE001 — display label is advisory
+            return None
+        if not results:
+            return None
+        for result in results:
+            by_type: dict[str, str] = {}
+            for c in result.get("address_components") or []:
+                name = c.get("long_name")
+                if not name:
+                    continue
+                for t in c.get("types") or []:
+                    by_type.setdefault(t, name)
+            for key in (
+                "neighborhood", "sublocality", "sublocality_level_1",
+                "locality", "administrative_area_level_2",
+            ):
+                if by_type.get(key):
+                    return by_type[key]
+        addr = (results[0].get("formatted_address") or "").strip()
+        return addr.split(",")[0].strip() or None
+
     def _resolve_location(self, value: str):
-        """Return (lat, lng, label) from a 'lat,lng' string or a place name."""
+        """Return (lat, lng, label) from a 'lat,lng' string or a place name.
+
+        Coordinates call Weather directly; reverse-geocode is display-only.
+        A place name is resolved once via Places (single best match) — never
+        treated as a "which area?" clarification loop.
+        """
         if not value:
             raise IntegrationError("'location' is required.")
         parts = value.split(",")
         if len(parts) == 2:
             try:
-                return float(parts[0]), float(parts[1]), value
+                lat, lng = float(parts[0]), float(parts[1])
+                label = self._label_for_coords(lat, lng) or value
+                return lat, lng, label
             except ValueError:
                 pass
         # Geocode the name via Places text search (same key as Maps).
@@ -225,12 +349,105 @@ class WeatherConnector(GoogleConnector):
         brief_cache.cache_set(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key, result, ttl)
         return result
 
+    @staticmethod
+    def _filter_forecast_days(days: list[dict], scope: str | None) -> list[dict]:
+        """Narrow a multi-day list to tomorrow / weekend / named weekday."""
+        if not scope or not days:
+            return days
+        scope = scope.strip().lower()
+        today = date.today()
+        if scope == "tomorrow":
+            want = (today + timedelta(days=1)).isoformat()
+            matched = [d for d in days if d.get("date") == want]
+            return matched or (days[1:2] if len(days) > 1 else days[:1])
+        if scope == "weekend":
+            out = []
+            for d in days:
+                try:
+                    wd = date.fromisoformat(d["date"]).weekday()
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if wd >= 5:
+                    out.append(d)
+            return out or days
+        # Named weekday ("friday") — keep matching day(s) in the window.
+        weekdays = (
+            "monday", "tuesday", "wednesday", "thursday",
+            "friday", "saturday", "sunday",
+        )
+        if scope in weekdays:
+            want = weekdays.index(scope)
+            out = []
+            for d in days:
+                try:
+                    if date.fromisoformat(d["date"]).weekday() == want:
+                        out.append(d)
+                except (TypeError, ValueError, KeyError):
+                    continue
+            return out or days
+        return days
+
+    def read_hourly(self, params: dict) -> dict:
+        from app.models import CACHE_WEATHER, brief_cache
+
+        location = (params.get("location") or "").strip()
+        hours = min(max(int(params.get("hours", 18) or 18), 1), 48)
+        focus = (params.get("focus") or "").strip().lower() or None
+        cache_key = f"hourly:{location.lower()}:{hours}:{focus or '-'}"
+        cached = brief_cache.cache_get(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key)
+        if cached is not None:
+            return cached
+
+        lat, lng, label = self._resolve_location(location)
+        resp = requests.get(
+            HOURLY_URL,
+            params={
+                "key": self._api_key(),
+                "location.latitude": lat,
+                "location.longitude": lng,
+                "hours": hours,
+                "pageSize": min(hours, 24),
+                "unitsSystem": "METRIC",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        out = []
+        for h in resp.json().get("forecastHours", []):
+            dt = h.get("displayDateTime") or {}
+            hour = dt.get("hours")
+            time_label = None
+            if hour is not None:
+                h12 = int(hour) % 12 or 12
+                time_label = f"{h12} {'AM' if int(hour) < 12 else 'PM'}"
+            wind = h.get("wind") or {}
+            out.append({
+                "hour": hour,
+                "time_label": time_label,
+                "temperature_c": (h.get("temperature") or {}).get("degrees"),
+                "humidity_percent": h.get("relativeHumidity"),
+                "condition": self._condition(h.get("weatherCondition")),
+                "wind_kph": (wind.get("speed") or {}).get("value"),
+                "precipitation_chance_percent": (
+                    ((h.get("precipitation") or {}).get("probability") or {}).get("percent")
+                ),
+            })
+        result = {
+            "location": label, "hours": out, "count": len(out),
+            "focus": focus, "granularity": "hourly",
+        }
+        result["summary"] = summarize_hourly(result)
+        ttl = current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900)
+        brief_cache.cache_set(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key, result, ttl)
+        return result
+
     def read_forecast(self, params: dict) -> dict:
         from app.models import CACHE_WEATHER, brief_cache
 
         location = (params.get("location") or "").strip()
         days = min(int(params.get("days", 5) or 5), 10)
-        cache_key = f"forecast:{location.lower()}:{days}"
+        scope = (params.get("scope") or "").strip().lower() or None
+        cache_key = f"forecast:{location.lower()}:{days}:{scope or '-'}"
         cached = brief_cache.cache_get(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key)
         if cached is not None:
             return cached
@@ -260,7 +477,11 @@ class WeatherConnector(GoogleConnector):
                 "temp_min_c": (day.get("minTemperature") or {}).get("degrees"),
                 "condition": self._condition(daytime.get("weatherCondition")),
             })
-        result = {"location": label, "days": out, "count": len(out)}
+        out = self._filter_forecast_days(out, scope)
+        result = {
+            "location": label, "days": out, "count": len(out),
+            "scope": scope, "granularity": "daily" if scope else "extended",
+        }
         result["summary"] = summarize_forecast(result)
         ttl = current_app.config.get("BRIEF_CACHE_TTL_SECONDS", 900)
         brief_cache.cache_set(_SHARED_CACHE_SCOPE, CACHE_WEATHER, cache_key, result, ttl)
