@@ -75,7 +75,7 @@ _TASK_TOOLS = frozenset({
     "microsoft_todo_delete_task",
 })
 
-_WEATHER_TOOLS = frozenset({"weather_current", "weather_forecast"})
+_WEATHER_TOOLS = frozenset({"weather_current", "weather_hourly", "weather_forecast"})
 _MAPS_TOOLS = frozenset({
     "maps_search_places", "maps_get_directions", "travel_plan_trip",
 })
@@ -313,6 +313,10 @@ _TOOL_SUGGESTIONS: dict[str, list[str]] = {
     # --- Weather / maps (executable reads) ---
     "weather_current": [
         "Show the forecast",
+    ],
+    "weather_hourly": [
+        "Show the forecast",
+        "Show current weather",
     ],
     "weather_forecast": [
         "Show current weather",

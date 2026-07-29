@@ -1202,8 +1202,22 @@ _SCHEMAS: list[IntentSchema] = [
         requirements=[Requirement("location", ("location",), "Which city or place should I check?", "text", "Bengaluru")],
     ),
     IntentSchema(
+        intent="weather_hourly", tool="weather_hourly", mode="read",
+        fields=[
+            Field("location", "Which city or place should I check?", "text", "Bengaluru"),
+            Field("hours", "How many hours ahead?", "text", "18"),
+            Field("focus", "Rain, temperature, wind, or humidity?", "text", "rain"),
+        ],
+        requirements=[Requirement("location", ("location",), "Which city or place should I check?", "text", "Bengaluru")],
+    ),
+    IntentSchema(
         intent="weather_forecast", tool="weather_forecast", mode="read",
-        fields=[Field("location", "Which city or place should I forecast?", "text", "Bengaluru")],
+        fields=[
+            Field("location", "Which city or place should I forecast?", "text", "Bengaluru"),
+            Field("days", "How many days?", "text", "5"),
+            Field("scope", "Tomorrow, weekend, or a weekday?", "text", "tomorrow"),
+            Field("focus", "Rain, temperature, wind, or humidity?", "text", "rain"),
+        ],
         requirements=[Requirement("location", ("location",), "Which city or place should I forecast?", "text", "Bengaluru")],
     ),
     IntentSchema(

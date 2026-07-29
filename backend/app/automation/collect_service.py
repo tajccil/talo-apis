@@ -427,7 +427,21 @@ _CALENDAR_MEMORY_KEYS = (
     # follow-up ("what about meetings?") reuses that window — same key the
     # list-events enrich path already writes.
     "lastWindow",
+    # Last successful weather place — "How about tomorrow?" / "Will it rain?"
+    # reuse it; "my location" overrides (see weather location priority).
+    "active_weather_location",
+    # True once weather has a high-confidence place — never re-ask "which area?".
+    "weather_clarification_resolved",
+    # How many times we asked for a weather city this turn-chain (loop brake).
+    "weather_location_ask_count",
+    # Last weather temporal cue (today_remaining / tomorrow / weekend / …).
+    "weather_time_scope",
+    "weather_forecast_granularity",
+    # After needs_location / location-resolution fail: repair turns retry here.
+    "pending_location_repair",
 )
+
+_WEATHER_TOOLS = frozenset({"weather_current", "weather_hourly", "weather_forecast"})
 
 
 def _recall_calendar_context(conversation_id) -> dict | None:
@@ -1389,6 +1403,13 @@ def _detect_tool(config, message: str, history: str | None = None,
     # compiled query still carries is:unread — see build_gmail_query).
     if tool in ("gmail_list_unread", "outlook_mail_list_unread") and gmail_query.has_filters_beyond_unread(message):
         return "gmail_search_messages" if tool == "gmail_list_unread" else "outlook_mail_search_messages"
+
+    # Weather: temporal cue beats keyword/LLM default (e.g. "later today" must
+    # not stay on bare 5-day forecast or current-only).
+    if tool in _WEATHER_TOOLS:
+        remapped = location_mod.weather_tool_for(message)
+        if remapped:
+            tool = remapped
 
     return tool
 
@@ -2431,6 +2452,7 @@ _LOCATION_FIELDS = {
     "maps_distance_matrix": ("origins", "destinations"),
     "maps_reverse_geocode": ("location",),
     "weather_current": ("location",),
+    "weather_hourly": ("location",),
     "weather_forecast": ("location",),
     "travel_plan_trip": ("origin", "destination"),
 }
@@ -2445,7 +2467,7 @@ _HERE_WHEN_BLANK = {"maps_reverse_geocode", "travel_plan_trip"}
 # fresh device location answers for here (like every weather assistant); with NO
 # location it falls through to a normal "which city?" question rather than a
 # permission prompt — so we infer when we can and ask when we can't, never guess.
-_DEFAULT_TO_HERE_IF_AVAILABLE = {"weather_current", "weather_forecast"}
+_DEFAULT_TO_HERE_IF_AVAILABLE = {"weather_current", "weather_hourly", "weather_forecast"}
 
 
 def _resolve_here(schema, collected: dict, message: str, user_location: dict | None,
@@ -2534,6 +2556,81 @@ def _resolve_here(schema, collected: dict, message: str, user_location: dict | N
                 needs_location = True
 
     return "needs_location" if needs_location else None
+
+
+def _apply_weather_location_context(schema, collected: dict, message: str,
+                                    calendar_context: dict | None) -> None:
+    """Weather location priority (mutates ``collected``):
+
+    1. Explicit city (already in collected)
+    2. "My location" / here override / affirmation of resolved place
+    3. Current device location (left blank → ``_resolve_here`` fills when available)
+    4. Previous weather location (true follow-ups only)
+    5–6. Profile / ask — handled downstream when still blank
+    """
+    if schema.tool not in _WEATHER_TOOLS:
+        return
+    ctx = calendar_context if isinstance(calendar_context, dict) else {}
+    if location_mod.message_wants_current_location(message):
+        collected["location"] = "my location"
+        return
+    if location_mod.is_location_affirmation(message) or location_mod.is_bare_weather_demand(message):
+        # Affirm / "just tell me the weather" → keep resolved place or GPS (blank→here).
+        prev = ctx.get("active_weather_location")
+        if prev:
+            collected["location"] = prev
+        elif not collected.get("location"):
+            collected["location"] = "my location"
+        return
+    if collected.get("location"):
+        return
+    prev = ctx.get("active_weather_location")
+    if prev and (
+        location_mod.is_weather_followup(message)
+        or ctx.get("weather_clarification_resolved")
+    ):
+        collected["location"] = prev
+
+
+def _apply_weather_time_scope(schema, collected: dict, message: str,
+                              calendar_context: dict | None):
+    """Remap weather tool + params from temporal cues (later today → hourly).
+
+    Returns possibly-replaced schema. Mutates ``collected`` and calendar_context.
+    """
+    if schema is None or schema.tool not in _WEATHER_TOOLS:
+        return schema
+    scope = location_mod.weather_time_scope(message)
+    tool = scope.get("tool")
+    if not tool:
+        return schema
+    new_schema = intent_schemas.for_tool(tool) or schema
+    for key in ("hours", "days", "scope", "focus"):
+        if scope.get(key) is not None:
+            collected[key] = scope[key]
+    # Drop params that don't belong on the chosen tool.
+    if tool == "weather_current":
+        for k in ("hours", "days", "scope"):
+            collected.pop(k, None)
+    elif tool == "weather_hourly":
+        collected.pop("days", None)
+        collected.pop("scope", None)
+    elif tool == "weather_forecast":
+        collected.pop("hours", None)
+    ctx = calendar_context if isinstance(calendar_context, dict) else None
+    if ctx is not None:
+        if scope.get("time_scope"):
+            ctx["weather_time_scope"] = scope["time_scope"]
+        if scope.get("granularity"):
+            ctx["weather_forecast_granularity"] = scope["granularity"]
+    return new_schema
+
+
+_LOCATION_DETECT_EXPLAIN = (
+    "I can use your current location when the app has location permission and a "
+    "recent device fix (or an approximate network location for weather). I can't "
+    "invent a place — please allow location access, or tell me a city to check."
+)
 
 
 # Verbs/phrasings that mean "tell me what this file contains" — used only when a
@@ -4033,7 +4130,16 @@ def _route_detected_tool(user, config, message: str, tool: str | None, conversat
         and _is_create_family_continuation(carried_schema, tool)
     )
     if same_intent:
-        collected, asked = carried_collected, carried_asked
+        collected, asked = dict(carried_collected or {}), carried_asked
+        # Weather: a new message that names a place or "my location" must override
+        # the previous city — same_intent used to keep Sweden forever.
+        if schema.tool in _WEATHER_TOOLS:
+            seeded = _seed_from_router(message, tool, schema)
+            new_loc = (seeded or {}).get("location")
+            if new_loc:
+                collected["location"] = new_loc
+            elif location_mod.message_wants_current_location(message):
+                collected["location"] = "my location"
     elif create_cont:
         schema, collected = _apply_create_family_continuation(
             carried_schema, dict(carried_collected or {}), tool, message,
@@ -4349,6 +4455,38 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         for _k in _CALENDAR_MEMORY_KEYS:
             if _k not in calendar_context and _stashed_ctx.get(_k):
                 calendar_context[_k] = _stashed_ctx[_k]
+
+    # Location capability question — explain availability; never invent GPS or
+    # loop on "which city?" / reverse-geocode.
+    if location_mod.is_location_detect_question(message):
+        has_fix = bool(user_location)
+        msg = _LOCATION_DETECT_EXPLAIN
+        if has_fix:
+            msg = (
+                "Yes — I have a recent device location I can use for weather and "
+                "directions. Ask for the weather (or say \"near me\") and I'll use it."
+            )
+        return {
+            "matched": False, "reply": "location_capability",
+            "message": msg,
+            "state": calendar_flow.state_with_calendar_context(None, {}, [], calendar_context),
+        }
+
+    # Weather follow-up with no weather keyword ("How about tomorrow?") — reuse
+    # active_weather_location instead of falling through to smalltalk.
+    _location_repair = calendar_context.get("pending_location_repair")
+    _active_wx = calendar_context.get("active_weather_location")
+    if location_mod.is_weather_followup(message) and _active_wx:
+        # Prefer conversation memory; fall back to carried weather location.
+        _wx_intents = ("weather_current", "weather_hourly", "weather_forecast")
+        carried_loc = (state.get("collected") or {}).get("location") if state.get("intent") in _wx_intents else None
+        _wx_intent = location_mod.weather_tool_for(message) or "weather_current"
+        state = {
+            "intent": _wx_intent,
+            "collected": {"location": carried_loc or _active_wx},
+            "asked": [],
+            "calendar_context": calendar_context,
+        }
 
     # Per-conversation context (empty when no conversation_id / no history).
     # Scoped to (user, conversation_id) so nothing leaks between conversations.
@@ -4934,7 +5072,80 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # re-extract it from the raw text (which would rename the event).
     _follow_up_update = False
 
-    if resuming_provider:
+    # Location-permission repair: retry the pending weather/maps tool with
+    # CURRENT_LOCATION — never re-parse "I enabled location" as a city name.
+    _forced_location_resume = False
+    if (
+        not mid_collection
+        and not resuming_provider
+        and isinstance(_location_repair, dict)
+        and _location_repair.get("tool")
+        and (
+            location_mod.is_location_repair(message)
+            or location_mod.message_wants_current_location(message)
+        )
+    ):
+        repair_schema = (
+            intent_schemas.for_tool(_location_repair["tool"])
+            or intent_schemas.for_intent(_location_repair.get("intent") or "")
+        )
+        if repair_schema is not None:
+            schema = repair_schema
+            collected = {"location": "my location"}
+            asked = []
+            _skip_reply_extract = True
+            calendar_context.pop("pending_location_repair", None)
+            _forced_location_resume = True
+    elif (
+        not mid_collection
+        and not resuming_provider
+        and location_mod.is_weather_followup(message)
+        and (calendar_context.get("active_weather_location") or (state.get("collected") or {}).get("location"))
+    ):
+        # "How about tomorrow?" / "Will it rain later today?" after a weather answer.
+        _wx_tool = location_mod.weather_tool_for(message) or "weather_current"
+        schema = intent_schemas.for_tool(_wx_tool) or intent_schemas.for_tool("weather_current")
+        loc = (
+            (state.get("collected") or {}).get("location")
+            or calendar_context.get("active_weather_location")
+        )
+        collected = {"location": loc}
+        asked = []
+        _skip_reply_extract = True
+        _forced_location_resume = True
+    elif (
+        not mid_collection
+        and not resuming_provider
+        and (
+            location_mod.is_location_affirmation(message)
+            or (
+                location_mod.message_wants_current_location(message)
+                and calendar_context.get("active_weather_location")
+            )
+            or (
+                location_mod.is_bare_weather_demand(message)
+                and (calendar_context.get("active_weather_location") or user_location)
+            )
+        )
+    ):
+        # After weather (or a near-miss), "Exactly" / "that's my location" /
+        # "use my current location" must resume weather — never maps_reverse_geocode
+        # via the bare "my location" / "current location" keyword rules.
+        schema = intent_schemas.for_tool("weather_current")
+        if location_mod.message_wants_current_location(message) and user_location:
+            collected = {"location": "my location"}
+        else:
+            loc = (
+                calendar_context.get("active_weather_location")
+                or ("my location" if user_location else None)
+            )
+            collected = {"location": loc} if loc else {"location": "my location"}
+        asked = []
+        _skip_reply_extract = True
+        _forced_location_resume = True
+        calendar_context["weather_clarification_resolved"] = True
+
+    if resuming_provider or _forced_location_resume:
         pass  # schema/collected/asked already built above
     elif mid_collection:
         schema, collected, asked = carried_schema, carried_collected, list(state.get("asked") or [])
@@ -5647,11 +5858,39 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
             now=now, tzinfo=now.tzinfo,
         )
 
+    _apply_weather_location_context(schema, collected, message, calendar_context)
+    schema = _apply_weather_time_scope(schema, collected, message, calendar_context)
+
+    # Loop brake: same weather city ask ≥2 times + affirm/demand → force best place.
+    if (
+        schema.tool in _WEATHER_TOOLS
+        and not collected.get("location")
+        and int(calendar_context.get("weather_location_ask_count") or 0) >= 2
+        and (
+            location_mod.is_location_affirmation(message)
+            or location_mod.message_wants_current_location(message)
+            or location_mod.is_bare_weather_demand(message)
+        )
+    ):
+        if user_location:
+            collected["location"] = location_mod.coords_str(user_location)
+        elif calendar_context.get("active_weather_location"):
+            collected["location"] = calendar_context["active_weather_location"]
+        else:
+            collected["location"] = "my location"
+
     if _resolve_here(schema, collected, message, user_location,
                      config=config, client_ip=client_ip) == "needs_location":
+        calendar_context["pending_location_repair"] = {
+            "tool": schema.tool,
+            "intent": schema.intent,
+            "message": message,
+        }
+        _remember_calendar_context(conversation_id, calendar_context)
         return {"matched": False, "reply": "needs_location",
                 "message": "To answer that from your current location, I need to use your "
                            "location. Please allow location access and try again.",
+                "state": _build_state(None, {}, [], calendar_context),
                 "referenced_attachment": referenced}
 
     svc = scope_registry.get_service(connector_key) if connector_key else None
@@ -5726,6 +5965,15 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
         questions = schema.questions_for(collected)
         next_asked = [f for q in questions for f in q.get("fields", [q["field"]])]
         missing_fields = [q["field"] for q in questions]
+        # Count weather city asks so a repeated "which place?" + affirm can force-complete.
+        if (
+            schema.tool in _WEATHER_TOOLS
+            and "location" in missing_fields
+            and not calendar_context.get("weather_clarification_resolved")
+        ):
+            calendar_context["weather_location_ask_count"] = (
+                int(calendar_context.get("weather_location_ask_count") or 0) + 1
+            )
         ask = None
         # A create/meet request missing ONLY the time (a date is already
         # known) gets real free-time gaps computed from the calendar instead
@@ -5999,6 +6247,17 @@ def _collect_impl(user, config, message: str, state: dict | None, now: datetime 
     # This action is now fully collected — drop any stashed copy of the same
     # action so a later "continue …" doesn't resurrect a finished one.
     _clear_pending_action(conversation_id, only_intent=schema.intent)
+
+    # Remember the weather place for follow-ups ("How about tomorrow?").
+    if schema.tool in _WEATHER_TOOLS:
+        loc = collected.get("location")
+        if loc and not location_mod.is_here_token(loc):
+            # Prefer a human place label over raw coords when we have one; coords
+            # still work for follow-up geocode.
+            calendar_context["active_weather_location"] = loc
+            calendar_context["weather_clarification_resolved"] = True
+            calendar_context["weather_location_ask_count"] = 0
+        calendar_context.pop("pending_location_repair", None)
 
     # HITL: once every required field is present and the write's provider is
     # connected, return a confirmable preview — never auto-pass confirmed=True.

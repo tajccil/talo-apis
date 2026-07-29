@@ -85,6 +85,9 @@ QUESTIONS: dict[str, list[dict]] = {
     "weather_current": [
         _q("location", "Which place shall I check for you?", "text", "Bengaluru"),
     ],
+    "weather_hourly": [
+        _q("location", "Which place shall I check for you?", "text", "Bengaluru"),
+    ],
     "weather_forecast": [
         _q("location", "Which place would you like the forecast for?", "text", "Bengaluru"),
     ],

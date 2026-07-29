@@ -286,6 +286,9 @@ _RULES = [
     (("temperature",), "weather_current"),
     (("current", "weather"), "weather_current"),
     (("show", "forecast"), "weather_forecast"),
+    (("will", "rain"), "weather_current"),
+    (("is", "rain"), "weather_current"),
+    (("going", "rain"), "weather_current"),
     (("more", "nearby"), "maps_search_places"),
     (("places", "nearby"), "maps_search_places"),
     (("search", "places"), "maps_search_places"),
@@ -425,9 +428,11 @@ def _extract_params(tool: str, text: str) -> dict:
         dest = destination_travel.extract_destination_phrase(text)
         if dest:
             params["destination"] = dest
-    elif tool in ("weather_current", "weather_forecast"):
+    elif tool in ("weather_current", "weather_hourly", "weather_forecast"):
         # Prefer "Bengaluru weather …" (city before the noun) over "weather for
         # mid-morning" which wrongly captures a time phrase as the place.
+        # Never treat sentence lead-ins ("How is the", "Can you tell me the") as
+        # cities — clean_place_text rejects filler-only phrases.
         loc = None
         before = re.search(
             r"\b([A-Za-z][A-Za-z .'-]{1,40}?)\s+(?:weather|forecast|temperature)\b",
@@ -439,12 +444,8 @@ def _extract_params(tool: str, text: str) -> dict:
                 cand = re.sub(
                     r"^(?:give\s+me\s+)?(?:the\s+)?", "", cand, flags=re.I
                 ).strip() or None
-            # Reject interrogative/filler captures from "what's the weather in X".
-            if cand and re.match(
-                r"^(?:what|whats|how's|hows|tell|show|give|me|a|an|is|for)\b",
-                cand, re.I,
-            ):
-                cand = None
+                # Strip left a filler-only remnant ("How is" after dropping "the").
+                cand = _clean_location(cand) if cand else None
             if cand and not location.is_here_token(cand):
                 loc = cand
         if not loc:
@@ -454,8 +455,17 @@ def _extract_params(tool: str, text: str) -> dict:
             )
             if m:
                 loc = _clean_location(m.group(1))
-        if loc:
+        if location.message_wants_current_location(text):
+            # Explicit "my location" / "here" beats a named place and any prior
+            # weather city carried in conversation state.
+            params["location"] = "my location"
+        elif loc:
             params["location"] = loc
+        # Temporal cues → hours/days/scope/focus (orchestration also remaps tool).
+        scope = location.weather_time_scope(text)
+        for key in ("hours", "days", "scope", "focus"):
+            if scope.get(key) is not None:
+                params[key] = scope[key]
     elif tool == "tasks_create_task":
         # "add a task buy groceries due friday" -> title "Buy groceries".
         m = re.search(r"\b(?:task|todo|to-do)\b[:\s]+(.+)$", text, re.I)

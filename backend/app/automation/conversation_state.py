@@ -47,6 +47,12 @@ _CALENDAR_SCALAR_KEYS = (
     "lastWindow",
     # Email → calendar link (PR6): source message preserved across create HITL.
     "source_email",
+    "active_weather_location",
+    "weather_clarification_resolved",
+    "weather_location_ask_count",
+    "weather_time_scope",
+    "weather_forecast_granularity",
+    "pending_location_repair",
 )
 
 
